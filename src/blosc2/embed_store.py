@@ -29,6 +29,8 @@ from blosc2 import embed_store_ext
 from blosc2.msgpack_utils import msgpack_packb, msgpack_unpackb
 from blosc2.deserialization import DeserializeMode, set_deserialize, get_deserialize
 
+from types import TracebackType
+
 _Store = namedtuple("_store", ["mode"])
 
 class EmbedStorePythonBackend:
@@ -52,6 +54,7 @@ class EmbedStorePythonBackend:
         _serialize_version = kwargs.get("_serialize_version", 1)
         del kwargs["_serialize_version"]
 
+        self._with_context = False
         self._embed_map_saver: Callable[[], None]
         self._embed_map_loader: Callable[[], None]
         if _serialize_version == 1:
@@ -250,7 +253,8 @@ class EmbedStorePythonBackend:
                     self._store[offset : offset + data_len] = np.frombuffer(serialized_data, dtype=np.uint8)
                 self._current_offset += data_len
                 self._embed_map[key] = {"offset": offset, "length": data_len}
-            self._save_metadata()
+            if not self._with_context:
+                self._save_metadata()
 
     def __getitem__(self, key: str) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
         """Retrieve a node from the embed store."""
@@ -299,7 +303,8 @@ class EmbedStorePythonBackend:
             if key not in self._embed_map:
                 raise KeyError(f"Key '{key}' not found in the embed store.")
             del self._embed_map[key]
-            self._save_metadata()
+            if not self._with_context:
+                self._save_metadata()
 
     def __contains__(self, key: str) -> bool:
         """Check if a key exists."""
@@ -407,12 +412,16 @@ class EmbedStorePythonBackend:
 
     def __enter__(self):
         """Context manager enter."""
+        self._with_context = True
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         """Context manager exit."""
+        self._with_context = False
+        if self.mode != "r":
+            self._save_metadata()
         # No need to close anything as SChunk/NDArray handles persistence automatically
-        return False
+        return True
 
 
 class EmbedStoreLegacy(EmbedStorePythonBackend):
@@ -541,8 +550,11 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
             raise ValueError("For EmbedStore containers, mmap_mode must be None or 'r'")
         if mmap_mode == "r" and mode != "r":
             raise ValueError("For EmbedStore containers, mmap_mode='r' requires mode='r'")
+        self._with_context = False
 
-        # TODO: For the moment, this will be relegated to Python, even if _c_api is True
+        # TODO: For the moment, this will be relegated to Python, even if _c_api is True. This is because there is not (yet)
+        # a proper way to ensure that ownership will be respected
+
         #if _from_schunk is not None:
         #    if deserialize is not None:
         #        set_deserialize(_from_schunk, deserialize)
@@ -633,6 +645,26 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
             self._mmap_mode = super().get_mmap_mode()
         return self._mmap_mode
 
+    def __setitem__(self, key: str, value: blosc2.SChunk | blosc2.NDArray | blosc2.C2Array):
+        super().__setitem__(key, value)
+        if not self._with_context:
+            self.close()
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        if not self._with_context:
+            self.close()
+
+    def __enter__(self):
+        self._with_context = True
+        return self
+
+    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None):
+        self._with_context = False
+        if self.mode != "r":
+            self.close()
+        return False
+
 class EmbedStore:
 
     def __init__(
@@ -705,6 +737,7 @@ class EmbedStore:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self._backend.__exit__(exc_type, exc_val, exc_tb)
+        return False
 
     @property
     def urlpath(self):
@@ -753,6 +786,6 @@ def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = 
         -------
         estore : EmbedStore
             The deserialized EmbedStore object.
-        """
+    """
     schunk = blosc2.schunk_from_cframe(cframe, copy=copy, deserialize=deserialize)
     return EmbedStore(_from_schunk=schunk, deserialize=deserialize, **kwargs)

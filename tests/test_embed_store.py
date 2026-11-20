@@ -25,7 +25,8 @@ def cleanup_files():
 @pytest.fixture(params=[1, 2, True])
 def populate_nodes(cleanup_files, request):
     serialize_version = request.param if request.param in (1, 2) else None
-    estore = blosc2.EmbedStore(urlpath="test_estore.b2e", mode="w", _c_api=request.param is True, _serialize_version=serialize_version)
+    c_api = request.param is True
+    estore = blosc2.EmbedStore(urlpath="test_estore.b2e", mode="w", _c_api=c_api, _serialize_version=serialize_version)
     estore["/node1"] = np.array([1, 2, 3])
     arr_embedded = blosc2.arange(3, dtype=np.int32)
     arr_embedded.vlmeta["description"] = "This is vlmeta for /node2"
@@ -33,7 +34,8 @@ def populate_nodes(cleanup_files, request):
     arr_embedded = blosc2.arange(4, dtype=np.int32, urlpath="external_node3.b2nd", mode="w")
     arr_embedded.vlmeta["description"] = "This is vlmeta for /node3"
     estore["/node3"] = arr_embedded
-    yield estore, request.param is True, serialize_version
+    print(f"Test(c_api='{c_api}', serialize_version='{serialize_version}')")
+    yield estore, c_api, serialize_version
 
 def test_basic(populate_nodes):
     estore, c_api, serialize_version = populate_nodes
@@ -131,8 +133,16 @@ def test_vlmeta_get(populate_nodes):
     print(f"estore['/node3'] type: {type(estore['/node3'])}")
     print(f"Same object? {node3 is estore['/node3']}")
     assert node3.vlmeta["description"] == "This is vlmeta for /node3"
-    # TODO: this assertion style is failing, investigate why
-    # assert estore["/node3"].vlmeta["description"] == "This is vlmeta for /node3"
+    # The problem comes from the reference count mechanism. When the temporal object estore["/node3"]
+    # is created the number of references to it is 0. This makes it a suitable deallocation target
+    # for the gc. After that, .vlmeta is called which returns self._vlmeta (where self is the temporal object).
+    # When __getitem__ is called it checks for the reference of the parent object, the problem begins here.
+    # The gc frees the temporal object because the reference in the vlmeta object is weak (this weak reference comes
+    # from the weakref module). Then, the vlmeta object checks if its referent is alive, because it is not, it throws
+    # an exception
+    # TODO: This problem should be solved by changing the reference type (and checking possible side effects
+    #  or documenting this behavior
+    #assert estore["/node3"].vlmeta["description"] == "This is vlmeta for /node3"
 
 # TODO
 def _test_embedded_value_set_raise(populate_nodes):

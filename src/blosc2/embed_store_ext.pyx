@@ -206,7 +206,7 @@ cdef class EmbedStore:
 
         cdef b2_es_open_mode open_mode = <b2_es_open_mode> to_open_mode(mode)
         cdef bytes encoded_urlpath = urlpath.encode("utf-8")
-        print(f"EmbedStore.init_open(urlpath='{urlpath}', open_mode='{open_mode}', mode='{mode}', mmap_mode='{mmap_mode}')")
+        #print(f"EmbedStore.init_open(urlpath='{urlpath}', open_mode='{open_mode}', mode='{mode}', mmap_mode='{mmap_mode}')")
         cdef blosc2_io io
         cdef blosc2_stdio_mmap* mmap_file = NULL
         if mmap_mode is None:
@@ -226,12 +226,12 @@ cdef class EmbedStore:
 
             io.id = BLOSC2_IO_FILESYSTEM_MMAP
             io.params = mmap_file
-            print("EmbedStore.init_open(MMAP ACTIVATED)")
+            #print("EmbedStore.init_open(MMAP ACTIVATED)")
             try:
                 check_no_error( blosc2_embed_store_open_udio(&self.estore, encoded_urlpath, open_mode, &io), "Could not open EmbedStore with mmap_mode = 'r'" )
-                print("EmbedStore.init_open(MMAP ACTIVATED) -- PASSED")
+                #print("EmbedStore.init_open(MMAP ACTIVATED) -- PASSED")
             except:
-                print("EmbedStore.init_open(MMAP_ACTIVATED) -- Exception raised !! 0o0")
+                #print("EmbedStore.init_open(MMAP_ACTIVATED) -- Exception raised !! 0o0")
                 if io.params != NULL:
                     free(io.params)
                 raise # Propagate the exception
@@ -301,19 +301,16 @@ cdef class EmbedStore:
         else:
             raise TypeError(f"Unsupported type detected: {type(value)}")
 
-        check_no_error( blosc2_embed_store_close(self.estore), f"Could not serialize metadata after setting the item with key {key}" )
-
     def __delitem__(self, key):
         cdef bytes encoded_key = key.encode("utf-8")
         check_no_error( blosc2_embed_store_remove(self.estore, encoded_key), f"Could not remove element with key {key} " )
-        check_no_error( blosc2_embed_store_close(self.estore) )
 
     def __contains__(self, key):
         cdef bytes encoded_key = key.encode("utf-8")
         cdef c_bool contains = blosc2_embed_store_contains_key(self.estore, encoded_key)
         return <bint>contains
 
-    def close(self):
+    cpdef close(self):
         check_no_error(blosc2_embed_store_close(self.estore), "Could not serialize metadata in EmbedStore")
 
     def get_storage(self):
@@ -397,9 +394,3 @@ cdef class EmbedStore:
             return (<char*>buffer)[:buffer_size]
         finally:
             free(buffer)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        return False
