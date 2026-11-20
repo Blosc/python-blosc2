@@ -79,6 +79,9 @@ target/
 # Jupyter Notebook
 .ipynb_checkpoints
 
+# uv
+uv.lock
+
 # IPython
 profile_default/
 ipython_config.py
