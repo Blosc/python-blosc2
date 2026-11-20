@@ -1,0 +1,405 @@
+#######################################################################
+# Copyright (c) 2019-present, Blosc Development Team <blosc@blosc.org>
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+#######################################################################
+
+#cython: language_level=3
+import cython
+from .blosc2_ext cimport (
+    SChunk,
+    NDArray,
+    b2nd_array_t,
+    BLOSC2_STORAGE_DEFAULTS,
+    create_cparams_from_kwargs,
+    create_dparams_from_kwargs,
+    blosc2_dparams,
+    blosc2_cparams,
+    blosc2_meta_exists,
+    b2nd_from_schunk,
+    blosc2_io,
+    BLOSC2_IO_DEFAULTS,
+    blosc2_stdio_mmap,
+    BLOSC2_STDIO_MMAP_DEFAULTS,
+    BLOSC2_IO_FILESYSTEM_MMAP,
+    BLOSC2_MAX_FILTERS,
+)
+from .blosc2_ext cimport (
+    BLOSC2_ERROR_SUCCESS,
+    BLOSC2_ERROR_FAILURE,
+    BLOSC2_ERROR_SCHUNK_COPY,
+    BLOSC2_ERROR_MEMORY_ALLOC,
+    BLOSC2_ERROR_NULL_POINTER,
+    BLOSC2_ERROR_FILE_OPEN,
+    BLOSC2_ERROR_INVALID_PARAM,
+)
+import blosc2
+from typing import NamedTuple
+
+from cpython.pycapsule cimport PyCapsule_New, PyCapsule_GetPointer
+from libc.stdlib cimport malloc, free
+from libc.string cimport memcpy
+cimport numpy as np
+
+class RemoteItem(NamedTuple):
+    urlbase: str
+    path: str
+
+cdef int to_open_mode(mode) except -1: # The return type here is a b2_es_open_mode, but int is used to handle exceptions properly
+    if mode == "r":
+        return B2_ES_RDONLY
+    if mode == "w":
+        return B2_ES_WRONLY
+    if mode == "a":
+        return B2_ES_RDWR
+    raise ValueError(f"The supplied mode is incorrect, it was '{mode}' when it should had been 'r', 'w', 'a'")
+
+cdef str to_py_open_mode(b2_es_open_mode open_mode):
+    if open_mode == B2_ES_RDONLY:
+        return "r"
+    if open_mode == B2_ES_WRONLY:
+        return "w"
+    if open_mode == B2_ES_RDWR:
+        return "a"
+    raise ValueError("Could not get a valid open mode from the blosc2_embed_store inner struct")
+
+cdef get_python_container_from_schunk(blosc2_schunk* schunk, mode: str):
+    cdef b2nd_array_t* array = NULL
+    if schunk_is_ndarray(schunk):
+        check_no_error( b2nd_from_schunk(schunk, &array), "Could not obtain NDArray from SChunk" )
+        return blosc2.NDArray( _schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), _array=PyCapsule_New(<void*>array, "b2nd_array_t*", NULL), mode=mode )
+
+    return blosc2.SChunk(_schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), mode=mode)
+
+cdef object get_value_from_item(b2_es_item item, b2_es_open_mode open_mode):
+    mode = to_py_open_mode(open_mode)
+    if item.tag == B2_ES_VALUE_LOCAL:
+        return get_python_container_from_schunk(item.schunk, mode)
+    elif item.tag == B2_ES_VALUE_REMOTE:
+        return RemoteItem( urlbase=item.remote.urlbase.decode("utf-8"), path=item.remote.path.decode("utf-8") )
+    else:
+        raise ValueError(f"Found invalid tag in item. Tag number: {item.tag}")
+
+cdef class EmbedStore_Iterator:
+    cdef blosc2_embed_store_iter* iterator
+    cdef EmbedStore _owner
+
+    def __cinit__(self, EmbedStore store not None):
+        self._owner = store
+        self.iterator = blosc2_embed_store_iter_new(store.estore)
+        if self.iterator == NULL:
+            raise RuntimeError("Could not allocate memory for the EmbedStore iterator")
+
+    def __dealloc__(self):
+        if self.iterator != NULL:
+            blosc2_embed_store_iter_free(self.iterator)
+            self.iterator = NULL
+
+    cdef int _do_next(self) except -1:
+        cdef c_bool do_next = blosc2_embed_store_iter_next(self.iterator)
+        if not do_next:
+            raise StopIteration
+
+    cdef str _get_key(self):
+        cdef const char* key = <const char*> blosc2_embed_store_iter_get_key(self.iterator)
+        cdef str decoded = key.decode("utf-8")
+        return decoded
+
+    cdef object _get_container(self):
+        cdef b2_es_item item
+        cdef int rc = blosc2_embed_store_iter_get_container(self.iterator, &item)
+        if rc < 0:
+            raise RuntimeError(f"Could not get container from iterator, error code {rc}")
+
+        value = get_value_from_item(item, blosc2_embed_store_get_open_mode(self._owner.estore))
+        if isinstance(value, RemoteItem):
+            # Obtain a C2Array
+            if self._owner.deserialize is blosc2.DeserializeMode.SAFE:
+                raise blosc2.UnsafeDeserializationError("c2array", location=f"EmbedStore")
+            return blosc2.open(
+                blosc2.URLPath(value.path, urlbase=value.urlbase,), mode="r", deserialize="full"
+            )
+        return value # This is either a SChunk or a NDArray
+
+    def __iter__(self):
+        return self
+
+cdef class EmbedStore_KeyIterator(EmbedStore_Iterator):
+
+    def __next__(self):
+        self._do_next()
+        return self._get_key()
+
+cdef class EmbedStore_ValueIterator(EmbedStore_Iterator):
+
+    def __next__(self):
+        self._do_next()
+        return self._get_container()
+
+cdef class EmbedStore_ItemsIterator(EmbedStore_Iterator):
+
+    def __next__(self):
+        self._do_next()
+        return self._get_key(), self._get_container()
+
+cdef str create_blosc_err(int blosc_error, error_msg: str | None):
+    return f"<BloscError: '{blosc_error}'> -> {error_msg}"
+
+cdef int check_no_error(int rc, error_msg: str | None = None) except -1:
+    msg = create_blosc_err(rc, error_msg)
+    if rc == BLOSC2_ERROR_FAILURE or rc == BLOSC2_ERROR_SCHUNK_COPY:
+        raise RuntimeError(msg)
+    if rc == BLOSC2_ERROR_MEMORY_ALLOC:
+        raise MemoryError(msg)
+    if rc == BLOSC2_ERROR_INVALID_PARAM or rc == BLOSC2_ERROR_NULL_POINTER:
+        raise ValueError(msg)
+    if rc == BLOSC2_ERROR_FILE_OPEN:
+        raise IOError(msg)
+    if rc < BLOSC2_ERROR_SUCCESS:
+        raise RuntimeError(msg)
+
+    return BLOSC2_ERROR_SUCCESS
+
+cdef c_bool schunk_is_ndarray(blosc2_schunk* schunk):
+    meta = "b2nd".encode("utf-8")
+    return blosc2_meta_exists(schunk, meta) >= 0
+
+cdef class EmbedStore:
+    cdef blosc2_embed_store* estore
+
+    def __cinit__(self):
+        self.estore = NULL
+
+    def __dealloc__(self):
+        if self.estore != NULL:
+            blosc2_embed_store_free(self.estore)
+            self.estore = NULL
+
+    def __init__(self):
+        pass
+
+    def init_new(self, storage, cparams, dparams, *, chunksize: int | None = None):
+        cdef int32_t c_chunksize = -1 if chunksize is None else <int32_t>chunksize
+        print(f"EmbedStore.init_new(storage='{storage}', cparams='{cparams}', c_chunksize='{c_chunksize}')")
+        if storage is None and cparams is None and dparams is None:
+            check_no_error( blosc2_embed_store_new(&self.estore, NULL, c_chunksize), "Could not create EmbedStore" )
+            return
+
+        cdef blosc2_cparams ccparams
+        cdef blosc2_dparams cdparams
+        cdef blosc2_storage cstorage = BLOSC2_STORAGE_DEFAULTS
+        cstorage.cparams = &ccparams
+        cstorage.dparams = &cdparams
+        cstorage.io = NULL
+        create_cparams_from_kwargs(&ccparams, cparams.__dict__)
+        create_dparams_from_kwargs(&cdparams, dparams.__dict__)
+
+        check_no_error( blosc2_embed_store_new(&self.estore, &cstorage, c_chunksize), "Could not create EmbedStore with storage different from NULL" )
+
+    def init_open(self, urlpath, mode, mmap_mode = None, *, initial_mapping_size = None):
+        if urlpath is None or mode is None:
+            raise ValueError("Arguments cannot be None")
+
+        if mmap_mode is not None and mmap_mode != "r":
+            raise ValueError("If mmap_mode is not None, then it must be equal to 'r'")
+
+        cdef b2_es_open_mode open_mode = <b2_es_open_mode> to_open_mode(mode)
+        cdef bytes encoded_urlpath = urlpath.encode("utf-8")
+        print(f"EmbedStore.init_open(urlpath='{urlpath}', open_mode='{open_mode}', mode='{mode}', mmap_mode='{mmap_mode}')")
+        cdef blosc2_io io
+        cdef blosc2_stdio_mmap* mmap_file = NULL
+        if mmap_mode is None:
+            check_no_error( blosc2_embed_store_open(&self.estore, encoded_urlpath, open_mode), f"Could not open EmbedStore with urlpath: '{urlpath}'" )
+        else:
+            io = BLOSC2_IO_DEFAULTS
+            mmap_file = <blosc2_stdio_mmap*>malloc(sizeof(blosc2_stdio_mmap))
+            if mmap_file == NULL:
+                raise MemoryError("Could not allocate memory for blosc2_stdio_mmap")
+            memcpy(mmap_file, &BLOSC2_STDIO_MMAP_DEFAULTS, sizeof(BLOSC2_STDIO_MMAP_DEFAULTS))
+
+            mmap_file.needs_free = True
+            mmap_mode_ = mmap_mode.encode("utf-8")
+            mmap_file.mode = mmap_mode_
+            if initial_mapping_size is not None:
+                mmap_file.initial_mapping_size = initial_mapping_size
+
+            io.id = BLOSC2_IO_FILESYSTEM_MMAP
+            io.params = mmap_file
+            print("EmbedStore.init_open(MMAP ACTIVATED)")
+            try:
+                check_no_error( blosc2_embed_store_open_udio(&self.estore, encoded_urlpath, open_mode, &io), "Could not open EmbedStore with mmap_mode = 'r'" )
+                print("EmbedStore.init_open(MMAP ACTIVATED) -- PASSED")
+            except:
+                print("EmbedStore.init_open(MMAP_ACTIVATED) -- Exception raised !! 0o0")
+                if io.params != NULL:
+                    free(io.params)
+                raise # Propagate the exception
+
+    #def init_from_schunk(self, schunk: SChunk):
+    #    cdef blosc2_schunk* backing_schunk = <blosc2_schunk*> schunk.schunk
+    #    if backing_schunk.contiguous is False:
+    #        raise ValueError("The _from_schunk must be contiguous. This stucture stores data in a signle inode")
+    #    self.owned = schunk
+    #    check_no_error( blosc2_embed_store_from_schunk(&self.estore, backing_schunk, False) )
+
+    def version(self):
+        cdef int rc = blosc2_embed_store_get_version(self.estore)
+        check_no_error( rc, "Could not retrieve EmbedStore's verison" )
+        return rc
+
+    cpdef _get(self, key, default=None):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef b2_es_item item
+        cdef int rc = blosc2_embed_store_get(self.estore, encoded_key, &item)
+        if rc < 0: # This also includes BLOSC2_ERROR_NOT_FOUND
+            return default
+        value = get_value_from_item(item, blosc2_embed_store_get_open_mode(self.estore))
+
+        if isinstance(value, RemoteItem):
+            # Obtain a C2Array
+            if self.deserialize is blosc2.DeserializeMode.SAFE:
+                raise blosc2.UnsafeDeserializationError("c2array", location=f"EmbedStore")
+            return blosc2.open(
+                blosc2.URLPath(value.path, urlbase=value.urlbase,), mode="r", deserialize="full"
+            )
+
+        return value
+
+    def __getitem__(self, key):
+        result = self._get(key)
+        if result is None:
+            raise KeyError(f"Could not get item with key {key}")
+        return result
+
+    cdef _set_schunk(self, key, blosc2_schunk* schunk):
+        cdef bytes encoded_key = key.encode("utf-8")
+        check_no_error( blosc2_embed_store_set(self.estore, encoded_key, schunk), f"Could not set element with key {key}" )
+
+    cdef _set_ndarray(self, key, b2nd_array_t* arr):
+        cdef blosc2_schunk* schunk = arr.sc
+        self._set_schunk(key, schunk)
+
+    cdef _set_remote(self, key, urlbase: str, path: str):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef bytes encoded_urlbase = urlbase.encode("utf-8")
+        cdef bytes encoded_path = path.encode("utf-8")
+        check_no_error( blosc2_embed_store_set_remote(self.estore, encoded_key, encoded_urlbase, encoded_path), "Could not set C2Array in EmbedStore" )
+
+    def __setitem__(self, key, value):
+        if isinstance(value, np.ndarray):
+            converted_arr = <NDArray> blosc2.asarray(value, cparams=self.get_cparams(), dparams=self.get_dparams())
+            self._set_ndarray(key, converted_arr.array)
+        elif isinstance(value, SChunk):
+            sc = <SChunk> value
+            self._set_schunk(key, sc.schunk)
+        elif isinstance(value, NDArray):
+            nd = <NDArray> value
+            self._set_ndarray(key, nd.array)
+        elif isinstance(value, blosc2.C2Array):
+            self._set_remote(key, value.urlbase, value.path)
+        else:
+            raise TypeError(f"Unsupported type detected: {type(value)}")
+
+        check_no_error( blosc2_embed_store_close(self.estore), f"Could not serialize metadata after setting the item with key {key}" )
+
+    def __delitem__(self, key):
+        cdef bytes encoded_key = key.encode("utf-8")
+        check_no_error( blosc2_embed_store_remove(self.estore, encoded_key), f"Could not remove element with key {key} " )
+        check_no_error( blosc2_embed_store_close(self.estore) )
+
+    def __contains__(self, key):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef c_bool contains = blosc2_embed_store_contains_key(self.estore, encoded_key)
+        return <bint>contains
+
+    def close(self):
+        check_no_error(blosc2_embed_store_close(self.estore), "Could not serialize metadata in EmbedStore")
+
+    def get_storage(self):
+        raise NotImplementedError
+
+    def get_cparams(self):
+        cdef blosc2_cparams* c_cparams = NULL
+        check_no_error( blosc2_embed_store_get_cparams(self.estore, &c_cparams), "Could not get cparams" )
+
+        if c_cparams.compcode in blosc2.Codec._value2member_map_:
+            codec = blosc2.Codec(c_cparams.compcode)
+        else:
+            # User codec
+            codec = c_cparams.compcode
+
+        filters = [0] * BLOSC2_MAX_FILTERS
+        filters_meta = [0] * BLOSC2_MAX_FILTERS
+        for i in range(BLOSC2_MAX_FILTERS):
+            if c_cparams.filters[i] in blosc2.Filter._value2member_map_:
+                filters[i] = blosc2.Filter(c_cparams.filters[i])
+            else:
+                # User filter
+                filters[i] = c_cparams.filters[i]
+            filters_meta[i] = c_cparams.filters_meta[i]
+
+        cparams = blosc2.CParams(
+            codec=codec,
+            codec_meta=c_cparams.compcode_meta,
+            clevel=c_cparams.clevel,
+            use_dict=bool(c_cparams.use_dict),
+            typesize=c_cparams.typesize,
+            nthreads=c_cparams.nthreads,
+            blocksize=c_cparams.blocksize,
+            splitmode=blosc2.SplitMode(c_cparams.splitmode),
+            tuner=blosc2.Tuner(c_cparams.tuner_id),
+            filters=filters,
+            filters_meta=filters_meta,
+        )
+
+        free(c_cparams)
+        return cparams
+
+    def get_dparams(self):
+        cdef blosc2_dparams* c_dparams = NULL
+        check_no_error( blosc2_embed_store_get_dparams(self.estore, &c_dparams), "Could not get dparams" )
+        dparams = blosc2.DParams(nthreads=c_dparams.nthreads)
+        free(c_dparams)
+        return dparams
+
+    def get_mode(self):
+        return to_py_open_mode( blosc2_embed_store_get_open_mode(self.estore) )
+
+    def get_mmap_mode(self):
+        cdef char* c_mode = NULL
+        check_no_error( blosc2_embed_store_get_mmap_mode(self.estore, &c_mode), "Could not get c_mode" )
+        mode = c_mode.decode("utf-8")
+        free(c_mode)
+        return mode
+
+    def __len__(self):
+        return blosc2_embed_store_get_length(self.estore)
+
+    def __iter__(self):
+        return EmbedStore_KeyIterator(self)
+
+    def keys(self):
+        return EmbedStore_KeyIterator(self)
+
+    def values(self):
+        return EmbedStore_ValueIterator(self)
+
+    def items(self):
+        return EmbedStore_ItemsIterator(self)
+
+    def to_cframe(self):
+        check_no_error( blosc2_embed_store_close(self.estore), "Could not serialize EmbedStore's metadata when converting to cframe" )
+        cdef uint8_t* buffer = NULL
+        cdef size_t buffer_size = 0
+        check_no_error( blosc2_embed_store_to_buffer(self.estore, &buffer, &buffer_size), "Could not convert EmbedStore to cframe" )
+        try:
+            return (<char*>buffer)[:buffer_size]
+        finally:
+            free(buffer)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return False

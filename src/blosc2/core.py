@@ -2416,7 +2416,7 @@ def ndarray_from_cframe(
 
 
 def from_cframe(
-    cframe: bytes | str, copy: bool = True, *, deserialize: str = "safe"
+    cframe: bytes | str, copy: bool = True, *, deserialize: str = "safe", **kwargs
 ) -> (
     blosc2.EmbedStore
     | blosc2.NDArray
@@ -2461,11 +2461,13 @@ def from_cframe(
     from blosc2.deserialization import DeserializeMode, normalize_deserialize
     from blosc2.exceptions import UnsafeDeserializationError
 
+    # The kwargs extra argument for this specific function was originally thought for the EmbedStore _c_api params and _serialize_version
+
     deserialize = normalize_deserialize(deserialize)
     schunk = schunk_from_cframe(cframe, copy=False, deserialize=deserialize)
     # Check the metalayer to determine the type
     if "b2embed" in schunk.meta:
-        return blosc2.estore_from_cframe(cframe, copy=copy, deserialize=deserialize)
+        return blosc2.estore_from_cframe(cframe, copy=copy, deserialize=deserialize, **kwargs)
     if "listarray" in schunk.meta:
         return blosc2.ListArray(_from_schunk=schunk_from_cframe(cframe, copy=copy, deserialize=deserialize))
     if "batcharray" in schunk.meta:
