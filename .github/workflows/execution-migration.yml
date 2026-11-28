@@ -55,7 +55,7 @@ jobs:
           - {os: ubuntu-latest, cc: clang, cxx: clang++, mode: sanitizer}
           # MiniExpr requires clang-cl; MSVC independently compiles installed C
           # consumers and the compression-only library, not the numerical core.
-          - {os: windows-latest, cc: clang-cl, cxx: cl, consumer_cc: cl, mode: release}
+          - {os: windows-latest, cc: clang-cl, cxx: clang-cl, consumer_cc: cl, mode: release}
           - {os: windows-latest, cc: clang-cl, cxx: clang-cl, mode: release}
           - {os: macos-latest, cc: clang, cxx: clang++, mode: release}
     env:

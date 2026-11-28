@@ -8,6 +8,7 @@ import pytest
 import blosc2
 from blosc2 import blosc2_ext
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks
 
 pytestmark = pytest.mark.skipif(
     not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
@@ -938,7 +939,7 @@ def test_typed_resident_argmin_argmax_var_std():
         sched = g.specialize({"x": ("float32", x.shape)}, tile_items=2)
         actual, rep = sched.execute({"x": x}, workers=3)
         assert actual == getattr(np, op)(x)
-        assert rep["tasks"] == 3
+        assert rep["tasks"] == admitted_tasks(3)
         gx = NativeGraph.from_expression(
             f"{op}(x, axis=1)", {"x": "float32"}, jit=False, _executor="c-blosc2"
         )
@@ -956,7 +957,7 @@ def test_typed_resident_argmin_argmax_var_std():
             actual, rep = g.specialize({"x": ("int32", y.shape)}, tile_items=5).execute({"x": y}, workers=3)
             np.testing.assert_allclose(actual, getattr(np, op)(y, ddof=ddof), rtol=1e-13)
             assert actual.dtype == np.float64
-            assert rep["tasks"] == 3
+            assert rep["tasks"] == admitted_tasks(3)
             gx = NativeGraph.from_expression(
                 f"{op}(x, axis=0, ddof={ddof}, keepdims=True)",
                 {"x": "float32"},

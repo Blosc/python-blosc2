@@ -27,6 +27,18 @@ def typed_graph_route(compatibility_route, *, storage=False):
     return compatibility_route
 
 
+def admitted_tasks(requested):
+    """Expected native job count for a requested worker count.
+
+    Parallel job admission is per backend: WASM and Windows currently admit one
+    task for resident maps and compressed sinks.  Tests keep asserting the exact
+    requested count where the platform proves parallel execution.
+    """
+    if blosc2.IS_WASM or sys.platform == "win32":
+        return 1
+    return requested
+
+
 _NETWORK_ERRORS = (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound

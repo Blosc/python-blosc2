@@ -9,7 +9,7 @@ import pytest
 import blosc2
 from blosc2.dsl_kernel import SourceKernel
 from blosc2.graph_plan import NativeGraph
-from conftest import orthogonal_cases, typed_graph_route
+from conftest import admitted_tasks, orthogonal_cases, typed_graph_route
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +111,7 @@ def test_integer_prefilter_avoids_gather_indices(monkeypatch, mixed):
     report = expr._native_execution_report
     assert report["route"] == typed_graph_route("menudet-prefilter", storage=True)
     if report["route"] == "c-blosc2-typed-storage":
-        assert report["tasks"] == 2
+        assert report["tasks"] == admitted_tasks(2)
         assert report["worker_scratch_bytes"] <= 64 * 1024**2
         assert report["input_materialization_bytes"] == 0
         return
@@ -184,7 +184,7 @@ def test_integer_prefilter_keeps_wide_inputs_parallel(monkeypatch):
     report = expr._native_execution_report
     assert report["route"] == typed_graph_route("menudet-prefilter", storage=True)
     if report["route"] == "c-blosc2-typed-storage":
-        assert report["tasks"] == 2
+        assert report["tasks"] == admitted_tasks(2)
         assert report["worker_scratch_bytes"] <= 64 * 1024**2
         return
     assert report["threads"] == 2

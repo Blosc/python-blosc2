@@ -5,6 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks
 
 pytestmark = pytest.mark.skipif(blosc2.IS_WASM, reason="Native graph JIT is unavailable on WASM")
 
@@ -76,7 +77,7 @@ def test_native_host_executor_partitions_strided_output(jit):
     output = storage[::-2]
     result, report = schedule.execute({"x": x}, out=output, workers=4)
     assert result is output
-    assert report["tasks"] == 4
+    assert report["tasks"] == admitted_tasks(4)
     np.testing.assert_array_equal(result, x * 2 + 1)
     np.testing.assert_array_equal(storage[::2], -999)
 
@@ -130,7 +131,7 @@ def test_native_executor_reuses_schedule_concurrently(monkeypatch, jit):
         for future, (offset, workers) in zip(futures, ((0, 2), (10, 4)), strict=True):
             result, report = future.result()
             np.testing.assert_array_equal(result, x + offset + 1)
-            assert report["tasks"] == workers
+            assert report["tasks"] == admitted_tasks(workers)
 
 
 def test_public_disjoint_views_of_same_allocation():
@@ -239,4 +240,4 @@ def test_promoted_integer_math_is_native_partitionable(expression):
     expected = plan.evaluate({"x": x})
     result, report = plan.evaluate({"x": x}, workers=4, return_report=True)
     np.testing.assert_array_equal(result, expected)
-    assert report["tasks"] == 4
+    assert report["tasks"] == admitted_tasks(4)

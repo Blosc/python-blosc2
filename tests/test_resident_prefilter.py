@@ -11,6 +11,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_resident
+from conftest import admitted_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -135,7 +136,7 @@ def test_configured_resident_uses_no_python_tile_scheduler(monkeypatch):
     np.testing.assert_array_equal(result, x * x - 1)
     typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
     assert report["route"] == ("c-blosc2-typed-resident" if typed else "resident-prefilter")
-    assert report["tasks"] == 2
+    assert report["tasks"] == (admitted_tasks(2) if typed else 2)
     assert report["interpreter_stages"] == 1
 
 

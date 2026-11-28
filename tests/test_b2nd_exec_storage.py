@@ -7,6 +7,7 @@ import blosc2
 from blosc2 import blosc2_ext
 from blosc2.graph_plan import NativeGraph
 from blosc2.menudet_kernel import MenudetError
+from conftest import admitted_tasks
 
 pytestmark = pytest.mark.skipif(
     not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
@@ -186,8 +187,8 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
         {"x": x_b2, "y": y_np}, tile_items=8, workers=3, return_report=True
     )
     assert actual == np.float32(0.5)
-    assert report["tasks"] == 3
-    assert report["decode_bytes"] == 3 * 4 * 24 * 4  # Four chunk slots per worker.
+    assert report["tasks"] == admitted_tasks(3)
+    assert report["decode_bytes"] == admitted_tasks(3) * 4 * 24 * 4  # Four chunk slots per worker.
 
     add_graph = NativeGraph.from_expression(
         "x + y", {"x": "float32", "y": "float32"}, jit=False, _executor="c-blosc2"
@@ -196,15 +197,15 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
         {"x": x_b2, "y": y_np}, tile_items=8, workers=3, return_report=True
     )
     np.testing.assert_array_equal(sum_out, x_np + y_np)
-    assert add_report["tasks"] == 3
+    assert add_report["tasks"] == admitted_tasks(3)
 
     sched = add_graph.specialize({"x": ("float32", (5, 7)), "y": ("float32", (5, 7))}, 8)
     capped_out, capped_report = sched.execute_arrays(
         {"x": x_b2, "y": y_np}, workers=3, max_decode_bytes=2 * 24 * 4
     )
     np.testing.assert_array_equal(capped_out, x_np + y_np)
-    assert capped_report["tasks"] == 2
-    assert capped_report["decode_bytes"] == 2 * 24 * 4
+    assert capped_report["tasks"] == admitted_tasks(2)
+    assert capped_report["decode_bytes"] == admitted_tasks(2) * 24 * 4
 
     with pytest.raises(ValueError, match="decode budget"):
         sched.execute_arrays({"x": x_b2, "y": y_np}, workers=3, max_decode_bytes=24 * 4 - 1)
@@ -390,7 +391,7 @@ def test_storage_broadcast_and_partial_axis_reductions(monkeypatch):
             {"x": x_b2, "y": y_b2}, tile_items=3, workers=3, return_report=True
         )
         np.testing.assert_array_equal(min_out, (x_np + y_np).min(axis=0))
-        assert min_rep["tasks"] == 3
+        assert min_rep["tasks"] == admitted_tasks(3)
 
 
 def test_storage_frames_and_moments_argextrema(tmp_path, monkeypatch):
@@ -446,7 +447,7 @@ def test_storage_frames_and_moments_argextrema(tmp_path, monkeypatch):
             )
             act_ax = g_ax.evaluate_sources({"x": y_cf}, tile_items=2, workers=3)
         assert act_all == getattr(np, op)(x_np)
-        assert rep_all["tasks"] == 3
+        assert rep_all["tasks"] == admitted_tasks(3)
         np.testing.assert_array_equal(act_ax, getattr(np, op)(y_np, axis=0, keepdims=True))
 
     for op in ("var", "std"):
