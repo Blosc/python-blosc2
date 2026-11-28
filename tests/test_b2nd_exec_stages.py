@@ -10,6 +10,7 @@ import pytest
 import blosc2
 from blosc2.graph_plan import NativeGraph
 from blosc2.typed_exec import lower_typed_graph, prepare_typed_plan
+from conftest import requires_fp_observation, requires_parallel_threads
 
 pytestmark = pytest.mark.skipif(
     not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
@@ -61,6 +62,7 @@ def test_general_stages_adapter_parity_and_budget(expression, dtype, monkeypatch
     assert len(report["stage_reports"]) == report["entered_stages"] == baseline.stages
 
 
+@requires_parallel_threads
 def test_general_stages_concurrent_schedule_and_error_diagnostics():
     graph = NativeGraph.from_expression(
         "sum(y) + sqrt(x)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
@@ -266,6 +268,7 @@ def test_imported_scalar_shared_and_staged_output_reject_with_diagnostics():
     "expression",
     ["sum(sqrt(x), where=m)", "prod(sqrt(x), where=m)", "max(sqrt(x), where=m, initial=5)"],
 )
+@requires_fp_observation
 def test_resident_masked_region_adapter_parity(expression):
     x = np.array([-9.0, 4, -1, 16])
     for m in (np.array([False, True, False, True]), np.zeros(4, dtype=bool)):
@@ -280,6 +283,7 @@ def test_resident_masked_region_adapter_parity(expression):
         assert typed.reduction_info()["where"]
 
 
+@requires_fp_observation
 def test_late_stage_fp_recovery_and_unary_pos():
     graph = NativeGraph.from_expression(
         "sum(y) + sqrt(x)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
@@ -318,6 +322,7 @@ def test_staged_map_export_and_jit_policy_parity():
     assert report["jit_stages"] + report["interpreter_stages"] == 2
 
 
+@requires_fp_observation
 def test_explicit_typed_masked_stage_binding_and_capability():
     def plan(expression, signature):
         nodes, names, root, _ = lower_typed_graph(expression, {}, input_dtypes=signature, allow_stages=True)
@@ -447,6 +452,7 @@ def test_imported_shared_computed_region_and_final_cast():
     assert report["stages"] == baseline.stages
 
 
+@requires_fp_observation
 def test_imported_masked_stage_adapter_parity():
     first = json.loads(NativeGraph.from_expression("x * 2", {"x": "float64"}, jit=False).to_json())
     second = json.loads(

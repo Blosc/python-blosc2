@@ -39,6 +39,20 @@ def admitted_tasks(requested):
     return requested
 
 
+# WASM/Pyodide lacks an observable FP environment, worker threads, and the
+# compressed prefilter sink.  Tests for those capabilities keep running on
+# native platforms and state the missing capability where they are skipped.
+requires_fp_observation = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM cannot observe floating-point exception flags"
+)
+requires_parallel_threads = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM runtime cannot start parallel worker threads"
+)
+requires_compressed_prefilter_sink = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM has no compressed prefilter sink"
+)
+
+
 _NETWORK_ERRORS = (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound

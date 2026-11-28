@@ -8,7 +8,7 @@ import pytest
 import blosc2
 from blosc2 import blosc2_ext
 from blosc2.graph_plan import NativeGraph
-from conftest import admitted_tasks
+from conftest import admitted_tasks, requires_fp_observation, requires_parallel_threads
 
 pytestmark = pytest.mark.skipif(
     not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
@@ -69,6 +69,7 @@ def test_typed_errors_and_metadata_only_specialization():
         plan.specialize([("int64", (1,) * 17), ("int64", (1,) * 17)])
 
 
+@requires_parallel_threads
 def test_typed_backend_reports_and_concurrent_schedule():
     from concurrent.futures import ThreadPoolExecutor
 
@@ -215,6 +216,7 @@ def test_typed_multiple_inputs_map_min_and_no_old_executor(monkeypatch):
         inputs["x"][:] -= 1
 
 
+@requires_fp_observation
 def test_typed_float_capture_and_fp_failure():
     nodes = descriptor("float32")
     plan = blosc2_ext._TypedExecPlan(nodes, 2, 5)
@@ -274,6 +276,7 @@ def test_typed_failure_never_replays_adapter(monkeypatch):
         expr.compute(jit=False)
 
 
+@requires_fp_observation
 def test_typed_shared_dag_and_unreachable_arithmetic():
     nodes = descriptor()[:-1]
     nodes[4]["args"] = [3, 3]
@@ -849,6 +852,7 @@ def test_typed_pairwise_sum_opt_in_invariance():
         min_plan.specialize({"x": ("float64", (4,))}, pairwise_sum=True)
 
 
+@requires_fp_observation
 def test_typed_disjoint_strided_outputs_and_alias_staging():
     x = np.arange(12, dtype="int32").reshape(3, 4)
     y = np.arange(10, 22, dtype="int32").reshape(3, 4)

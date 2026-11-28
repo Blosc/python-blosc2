@@ -7,6 +7,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
+from conftest import requires_compressed_prefilter_sink, requires_fp_observation
 
 
 def _exec_available():
@@ -216,6 +217,7 @@ def test_m8_accuracy_preference_fallback_and_cache(monkeypatch):
 
 
 @pytest.mark.parametrize("fp", ["contract", "fast"])
+@requires_fp_observation
 def test_m8_fp_policy_required_system_jit(monkeypatch, fp):
     if not _exec_available():
         pytest.skip("Requires C-Blosc2 typed executor")
@@ -356,6 +358,7 @@ def test_m8_retires_single_case_pilots():
     )
 
 
+@requires_compressed_prefilter_sink
 def test_m8_core_menudet_v1_parity_and_execution():
     if not _exec_available():
         pytest.skip("Requires opt-in C-Blosc2 core executor")

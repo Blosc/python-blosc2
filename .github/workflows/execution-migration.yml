@@ -273,6 +273,7 @@ jobs:
         {project}/tests/test_b2nd_exec_m6.py
         {project}/tests/test_b2nd_exec_m8.py
         {project}/tests/test_b2nd_exec_stages.py
+        {project}/tests/test_b2nd_exec_wasm_contract.py
         {project}/tests/test_execution_cleanup.py
         {project}/tests/test_resident_prefilter.py
     steps:

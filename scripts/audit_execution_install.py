@@ -53,18 +53,25 @@ def audit(prefix, results, numerical, wasm=False):
     )
     pc_files = list(prefix.rglob("blosc2.pc"))
     assert pc_files, "Missing installed blosc2.pc"
+    metadata = None
     if shutil.which("pkg-config"):
         environment = dict(os.environ, PKG_CONFIG_PATH=str(pc_files[0].parent))
-        metadata = subprocess.check_output(
-            ["pkg-config", "--modversion", "--cflags", "--libs", "blosc2"],
-            env=environment,
-            text=True,
-        )
-        (results / "pkg-config.txt").write_text(metadata)
-    else:
-        (results / "pkg-config.txt").write_text(
-            "pkg-config unavailable; CMake consumer checked separately\n"
-        )
+        try:
+            metadata = subprocess.check_output(
+                ["pkg-config", "--modversion", "--cflags", "--libs", "blosc2"],
+                env=environment,
+                text=True,
+            )
+        except OSError as error:
+            # A non-executable shim on PATH must not fail packaging evidence;
+            # CMake package discovery is verified independently by the consumer.
+            metadata = None
+            print(f"pkg-config could not be executed: {error}", flush=True)
+    (results / "pkg-config.txt").write_text(
+        metadata
+        if metadata is not None
+        else "pkg-config unavailable or not executable; CMake consumer checked separately\n"
+    )
     report = {
         "prefix": str(prefix),
         "library": str(library),

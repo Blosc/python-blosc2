@@ -11,7 +11,12 @@ import blosc2.resident_execution as resident
 import blosc2.storage_readers as readers
 from blosc2.graph_plan import NativeGraph
 from blosc2.typed_graph import TypedGraphSchedule
-from conftest import admitted_tasks
+from conftest import (
+    admitted_tasks,
+    requires_compressed_prefilter_sink,
+    requires_fp_observation,
+    requires_parallel_threads,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -56,6 +61,7 @@ def test_ordinary_resident_owner(expression, jit):
 
 
 @pytest.mark.parametrize("expression", ["x + 1", "min(x + 1)"])
+@requires_compressed_prefilter_sink
 def test_ordinary_compressed_owner(expression, monkeypatch):
     # Preserve public admission gates; lower their size constants for this routing
     # check, not the native budgets or effective worker-count assertions.
@@ -106,6 +112,7 @@ def test_ordered_reduction_stays_in_c():
     assert expr._native_execution_report["tasks"] == 1
 
 
+@requires_parallel_threads
 def test_configured_borrowed_kernel_retains_policy_and_owner():
     x = np.arange(524_291, dtype=np.float64)
     with blosc2.compute_options(jit_backend="cc", math_backend="system"):
@@ -205,6 +212,7 @@ def test_storage_admission_falls_back_for_postfilter_bytedelta_and_generator():
 
 
 @pytest.mark.parametrize(("chunk", "block"), [(5, 2), (4, 4)])
+@requires_fp_observation
 def test_authored_block_scalar_persisted_partitions_fp_and_empty(chunk, block, tmp_path):
     @blosc2.menudet(jit=False, cardinality="block_scalar")
     def partition_sum(x):
