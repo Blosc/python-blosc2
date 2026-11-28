@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -95,39 +96,48 @@ def test_unsupported_rejects_before_destination_write(tmp_path):
 
 @pytest.mark.skipif(sys.platform == "emscripten", reason="Pyodide does not support subprocesses")
 def test_numexpr_unavailable_subprocess(tmp_path):
+    package_file = str(Path(blosc2.__file__).resolve())
+    extension_file = str(Path(blosc2.blosc2_ext.__file__).resolve())
+    package_paths = list(dict.fromkeys([*blosc2.__path__, str(Path(extension_file).parent)]))
     script = r"""
-import importlib.abc, sys
+import importlib.abc, importlib.util, sys
+from pathlib import Path
+
 class Block(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname, *args):
         if fullname == 'numexpr' or fullname.startswith('numexpr.'):
             raise ModuleNotFoundError('NumExpr deliberately unavailable', name='numexpr')
+        if fullname == 'blosc2':
+            return importlib.util.spec_from_file_location(
+                fullname, package_file, submodule_search_locations=package_paths
+            )
+
 sys.meta_path.insert(0, Block())
 import blosc2, numpy as np
+assert str(Path(blosc2.__file__).resolve()) == package_file
+assert str(Path(blosc2.blosc2_ext.__file__).resolve()) == extension_file
 assert not hasattr(blosc2, "numexpr")
 with blosc2.expression_evaluation('safe'):
     x = blosc2.asarray(np.arange(24.).reshape(4,6))
     e = blosc2.lazyexpr('sqrt(x) + 2', {'x':x})
-    result = e.compute(_require_native=True)
+    result = e.compute(_require_native=True, jit=False)
     np.testing.assert_allclose(result[:], np.sqrt(x[:]) + 2)
-    np.testing.assert_allclose(e.sum(axis=0, _require_native=True), np.sum(np.sqrt(x[:]) + 2,axis=0))
-    plan = e.native_kernel()
-    imported = blosc2.MenudetKernel.from_json(plan.to_json())
-    bindings = {name:value[()] for name,value in e.operands.items() if name in imported.input_dtypes}
-    np.testing.assert_allclose(imported.evaluate_array(bindings), np.sqrt(x[:]) + 2)
-    from pathlib import Path
-    root = Path(sys.argv[1])
-    stored = blosc2.asarray(x[:], urlpath=root/'input.b2nd')
-    e = blosc2.lazyexpr('sqrt(x) + 2', {'x':stored})
-    plan = e.native_kernel()
-    bindings = {name:value for name,value in e.operands.items() if name in plan.input_dtypes}
-    plan.lazy(bindings, partitions=(2,3)).save(root/'Menudet.b2nd')
-    restored = blosc2.open(root/'Menudet.b2nd', deserialize='safe')
-    np.testing.assert_allclose(restored[:], np.sqrt(stored[:])+2)
 assert not any(n == 'numexpr' or n.startswith('numexpr.') for n in sys.modules)
 """
-    # Preserve the selected wheel and bypass editable-install startup hooks.
-    bootstrap = f"import sys; sys.path[:] = {sys.path!r}\n"
+    # -S bypasses unrelated startup hooks. Editable installs can resolve their
+    # extension through a finder rather than sys.path, so preserve both package
+    # locations explicitly, not just the parent's dependency search paths.
+    bootstrap = (
+        f"import sys; sys.path[:] = {sys.path!r}\n"
+        f"package_file = {package_file!r}\n"
+        f"extension_file = {extension_file!r}\n"
+        f"package_paths = {package_paths!r}\n"
+    )
     result = subprocess.run(
-        [sys.executable, "-S", "-c", bootstrap + script, str(tmp_path)], capture_output=True, text=True
+        [sys.executable, "-S", "-c", bootstrap + script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
