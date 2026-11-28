@@ -190,7 +190,8 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
     assert report["tasks"] == admitted_storage_tasks(3)
     # One base decode slot per admitted storage task, within the request.
     assert report["decode_bytes"] % (24 * 4) == 0
-    assert 24 * 4 <= report["decode_bytes"] <= admitted_storage_tasks(3) * 4 * 24 * 4
+    # Four slots per requested worker, distributed over the admitted tasks.
+    assert 24 * 4 <= report["decode_bytes"] <= 3 * 4 * 24 * 4
 
     add_graph = NativeGraph.from_expression(
         "x + y", {"x": "float32", "y": "float32"}, jit=False, _executor="c-blosc2"
@@ -207,7 +208,7 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
     )
     np.testing.assert_array_equal(capped_out, x_np + y_np)
     assert capped_report["tasks"] == admitted_storage_tasks(2)
-    assert 24 * 4 <= capped_report["decode_bytes"] <= admitted_storage_tasks(2) * 24 * 4
+    assert 24 * 4 <= capped_report["decode_bytes"] <= 2 * 24 * 4
 
     with pytest.raises(ValueError, match="decode budget"):
         sched.execute_arrays({"x": x_b2, "y": y_np}, workers=3, max_decode_bytes=24 * 4 - 1)

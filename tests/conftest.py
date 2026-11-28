@@ -28,20 +28,30 @@ def typed_graph_route(compatibility_route, *, storage=False):
 
 
 def admitted_tasks(requested):
-    """Resident C-owned job count; Windows admits one resident task.
+    """Expected job count for a requested worker count.
 
-    WASM keeps the logical job count but runs the jobs inline, so the reported
-    task number still matches the request.
+    Only Windows serializes the resident and storage job admission; WASM keeps
+    the logical job count while running each job inline.
     """
     return 1 if sys.platform == "win32" else requested
 
 
-def admitted_storage_tasks(requested):
-    """Compressed workers that entered a codec prefilter.
+# Storage reports reuse the same admitted count; the name documents intent.
+admitted_storage_tasks = admitted_tasks
 
-    Windows forces one storage worker; WASM runs storage jobs inline.
+
+def check_tasks(report, requested):
+    """Assert the admitted task count, allowing WASM to collapse caller routes.
+
+    The ordinary lazy-expression caller may admit a single whole-domain task on
+    WASM; explicit schedules keep the logical count.
     """
-    return 1 if sys.platform == "win32" or blosc2.IS_WASM else requested
+    value = report["tasks"]
+    expected = admitted_tasks(requested)
+    if blosc2.IS_WASM:
+        assert 1 <= value <= expected, (value, expected)
+    else:
+        assert value == expected, (value, expected)
 
 
 # WASM/Pyodide lacks an observable FP environment, worker threads, and the

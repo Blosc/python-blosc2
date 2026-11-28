@@ -26,6 +26,8 @@ target_compile_definitions(execution_consumer PRIVATE EXPECT_EXECUTION=$<BOOL:${
 foreach(target header_c99 header_c11 header_cpp execution_consumer)
     set_property(TARGET ${target} PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
     if(MSVC)
+        # Installed blosc2.h inline helpers use getenv; MSVC deprecates it.
+        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS)
         target_compile_options(${target} PRIVATE /W4 /WX)
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Werror)

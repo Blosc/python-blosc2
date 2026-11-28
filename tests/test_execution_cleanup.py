@@ -14,6 +14,7 @@ from blosc2.typed_graph import TypedGraphSchedule
 from conftest import (
     admitted_storage_tasks,
     admitted_tasks,
+    check_tasks,
     requires_compressed_prefilter_sink,
     requires_fp_observation,
     requires_jit,
@@ -58,7 +59,7 @@ def test_ordinary_resident_owner(expression, jit):
     actual = expr.compute(jit=jit, _getitem=True)
     np.testing.assert_array_equal(actual, x + 1 if expression == "x + 1" else 1.0)
     report = expr._native_execution_report
-    assert report["tasks"] == admitted_tasks(4)
+    check_tasks(report, 4)
     assert report.get("discarded_output_bytes", 0) == 0
 
 
@@ -138,7 +139,7 @@ def test_authored_kernel_uses_borrowed_traversal():
     lazy = mapped(x)
     np.testing.assert_array_equal(lazy[:], x + 1)
     assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage"
-    assert lazy._source_execution_report["tasks"] == admitted_tasks(4)
+    check_tasks(lazy._source_execution_report, 4)
 
 
 def test_authored_partition_context_and_selection():
