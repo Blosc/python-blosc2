@@ -33,7 +33,8 @@ def admitted_tasks(requested):
     Only Windows serializes the resident and storage job admission; WASM keeps
     the logical job count while running each job inline.
     """
-    return 1 if sys.platform == "win32" else requested
+    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
+    return 1 if sys.platform == "win32" and typed else requested
 
 
 # Storage reports reuse the same admitted count; the name documents intent.
