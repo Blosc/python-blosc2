@@ -256,6 +256,8 @@ def main():  # noqa: C901 - sequential build phases share the invocation's isola
                     kind,
                     "--junit",
                     results / ("wheel-" + kind + ".xml"),
+                    "--capabilities",
+                    results / ("wheel-" + kind + "-capabilities.json"),
                 ],
                 log,
                 sources / "python-blosc2",

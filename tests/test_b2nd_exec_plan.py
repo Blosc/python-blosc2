@@ -545,6 +545,7 @@ def test_named_typed_graph_rejects_unreachable_signature():
 
 
 @pytest.mark.usefixtures("legacy_graph_adapter")
+@requires_fp_observation
 def test_named_typed_graph_fp_raise_parity():
     from blosc2.menudet_kernel import MenudetError
 
@@ -674,6 +675,7 @@ def test_typed_truth_reductions_and_empty_domains(reducer, dtype):
 
 
 @pytest.mark.usefixtures("legacy_graph_adapter")
+@requires_fp_observation
 def test_typed_truth_non_short_circuit_fp_flags():
     for reducer, init_val in (("any", 1.0), ("all", 0.0)):
         x = np.full(16, init_val, dtype="float64")
