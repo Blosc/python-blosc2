@@ -6,6 +6,7 @@ import pytest
 import blosc2
 from blosc2.dsl_kernel import SourceKernel
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks
 
 
 @blosc2.menudet
@@ -345,7 +346,9 @@ def test_arithmetic_resident_rebinds_and_reuses_schedule(native_graph_runtime, m
     monkeypatch.setattr(blosc2, "nthreads", 4)
     second = lazy[:]
     assert (lazy._borrowed_native[1] if typed else lazy._resident_native[2]) is schedule
-    assert lazy._source_execution_report["tasks" if typed else "threads"] == 4
+    assert lazy._source_execution_report["tasks" if typed else "threads"] == (
+        admitted_tasks(4) if typed else 4
+    )
     assert not np.shares_memory(first, second)
     np.testing.assert_array_equal(first, x + (y - 1))
     np.testing.assert_array_equal(second, x + 10 + (y - 1))

@@ -45,21 +45,33 @@ def main():
         symbols = next(args.build.rglob("blosc2_ext*.map")).read_text()
         dependencies = subprocess.check_output(["dumpbin", "/dependents", str(extension)], text=True)
     else:
-        symbols = subprocess.check_output(["nm", "-g", str(extension)], text=True)
+        # `nm -g` is empty for a hidden-visibility extension; the full symbol
+        # table (including local object symbols) is the evidence we need.
+        symbols = subprocess.check_output(["nm", str(extension)], text=True)
         dependencies = subprocess.check_output(
             ["otool", "-L", str(extension)] if platform.system() == "Darwin" else ["ldd", str(extension)],
             text=True,
         )
     (args.results / "symbols.txt").write_text(symbols)
     (args.results / "dependencies.txt").write_text(dependencies)
-    providers = re.findall(r"\b_?me_prepare_formula\b", symbols)
-    assert providers, "Core preparation provider missing from symbol evidence"
-    if args.artifact == "off":
+    provider_evidence = "symbols"
+    if not re.search(r"\b_?me_prepare_formula\b", symbols):
+        # Stripped binaries keep the link-input proof instead.
+        assert re.search(r"libminiexpr\.a", link), "Core preparation provider has no evidence"
+        provider_evidence = "link-inputs"
+    if args.artifact == "off" and symbols:
         assert not forbidden.search(symbols), "Unexpected native artifact/JSON symbols"
+    if args.artifact == "off":
         assert "miniexpr_artifact" not in link
         assert "yyjson" not in link
         assert not any("yyjson" in path.name.lower() for path in (args.build / "_deps").glob("*"))
-    report = {"extension": str(extension), "artifact": args.artifact, "core_inputs": core_inputs}
+    report = {
+        "extension": str(extension),
+        "artifact": args.artifact,
+        "core_inputs": core_inputs,
+        "provider_evidence": provider_evidence,
+        "symbol_evidence_bytes": len(symbols),
+    }
     (args.results / "audit.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 

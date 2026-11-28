@@ -39,10 +39,12 @@ def test_unavailable_flags_are_reported_and_raise_mask_rejected():
     np.testing.assert_array_equal(output, np.full_like(x, -7.0))
 
 
-def test_parallel_request_is_admitted_but_runs_inline():
+def test_parallel_request_keeps_logical_jobs_while_running_inline():
     x = np.arange(524_291, dtype=np.float64)
     plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=False, _executor="c-blosc2")
     schedule = plan.specialize({"x": (x.dtype, x.shape)})
     result, report = schedule.execute({"x": x}, workers=4)
     np.testing.assert_array_equal(result, x + 1)
-    assert report["tasks"] == 1
+    # No worker threads exist, but the executor still splits and combines the
+    # same logical jobs in order.
+    assert report["tasks"] == 4

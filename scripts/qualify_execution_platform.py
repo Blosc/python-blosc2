@@ -146,6 +146,10 @@ def main():  # noqa: C901 - sequential build phases share the invocation's isola
             else args.compiler
         )
         options = ["-DCMAKE_C_STANDARD=11", *options, *toolchain_options(compiler, args.sanitizers)]
+        if args.consumer_compiler and compiler == args.consumer_compiler:
+            # CMake rejects mixing a clang-cl C++ toolchain from the environment
+            # with an MSVC C compiler; pin both languages to the consumer's.
+            options.append("-DCMAKE_CXX_COMPILER=" + compiler)
         options += wasm_options(args.wasm_toolchain)
         run(["cmake", "-S", source, "-B", directory, "-G", "Ninja", *options], log)
         run(["cmake", "--build", directory, "--parallel", args.jobs], log)

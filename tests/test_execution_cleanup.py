@@ -12,6 +12,7 @@ import blosc2.storage_readers as readers
 from blosc2.graph_plan import NativeGraph
 from blosc2.typed_graph import TypedGraphSchedule
 from conftest import (
+    admitted_storage_tasks,
     admitted_tasks,
     requires_compressed_prefilter_sink,
     requires_fp_observation,
@@ -76,7 +77,7 @@ def test_ordinary_compressed_owner(expression, monkeypatch):
     np.testing.assert_array_equal(actual, x + 1 if expression == "x + 1" else 1.0)
     report = expr._native_execution_report
     assert report["route"] == "c-blosc2-typed-storage"
-    assert report["tasks"] == admitted_tasks(8)
+    assert report["tasks"] == admitted_storage_tasks(8)
     assert report["input_materialization_bytes"] == 0
     assert report["worker_scratch_bytes"] <= 64 * 1024 * 1024
     assert report.get("discarded_output_bytes", 0) == 0
@@ -163,7 +164,7 @@ def test_mismatched_storage_aggregate_and_decode_budgets():
     plan = NativeGraph.from_expression("x + y", {"x": "float64", "y": "float64"}, jit=True)
     schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in inputs.items()}, 16)
     _, baseline = schedule.execute_arrays(inputs, workers=8, max_worker_scratch=65536)
-    tasks = admitted_tasks(8)
+    tasks = admitted_storage_tasks(8)
     assert baseline["tasks"] == tasks
     per_worker = baseline["worker_scratch_bytes"] // tasks
     assert per_worker > 0
@@ -181,7 +182,7 @@ def test_mismatched_storage_aggregate_and_decode_budgets():
     )
     assert result is output
     np.testing.assert_array_equal(result, x + x + 1)
-    assert report["tasks"] == admitted_tasks(3)
+    assert report["tasks"] == admitted_storage_tasks(3)
     assert report["worker_scratch_bytes"] <= 3 * per_worker
 
 
@@ -281,7 +282,7 @@ def test_compressed_sink_scales_workers_without_explicit_scratch_cap():
     assert report["route"] == "c-blosc2-typed-storage-sink"
     # This counter counts workers that actually entered a codec prefilter, not
     # allocated worker slots. Short jobs need not wake every admitted worker.
-    assert 1 <= report["tasks"] <= admitted_tasks(8)
+    assert 1 <= report["tasks"] <= admitted_storage_tasks(8)
 
     out_capped = blosc2.uninit(x.shape, dtype=x.dtype, chunks=(65536,), blocks=(4096,))
     res_capped, report_capped = schedule.execute_arrays(
@@ -289,8 +290,8 @@ def test_compressed_sink_scales_workers_without_explicit_scratch_cap():
     )
     assert res_capped is out_capped
     np.testing.assert_array_equal(out_capped[:], x + 1)
-    assert 1 <= report_capped["tasks"] <= admitted_tasks(2)
+    assert 1 <= report_capped["tasks"] <= admitted_storage_tasks(2)
     assert report_capped["worker_scratch_bytes"] <= 65536
-    if admitted_tasks(8) > 1:
+    if admitted_storage_tasks(8) > 1:
         # Four admitted slots versus two; serial platforms have no such ratio.
         assert report["worker_scratch_bytes"] == 4 * report_capped["worker_scratch_bytes"]

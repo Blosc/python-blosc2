@@ -28,15 +28,20 @@ def typed_graph_route(compatibility_route, *, storage=False):
 
 
 def admitted_tasks(requested):
-    """Expected native job count for a requested worker count.
+    """Resident C-owned job count; Windows admits one resident task.
 
-    Parallel job admission is per backend: WASM and Windows currently admit one
-    task for resident maps and compressed sinks.  Tests keep asserting the exact
-    requested count where the platform proves parallel execution.
+    WASM keeps the logical job count but runs the jobs inline, so the reported
+    task number still matches the request.
     """
-    if blosc2.IS_WASM or sys.platform == "win32":
-        return 1
-    return requested
+    return 1 if sys.platform == "win32" else requested
+
+
+def admitted_storage_tasks(requested):
+    """Compressed workers that entered a codec prefilter.
+
+    Windows forces one storage worker; WASM runs storage jobs inline.
+    """
+    return 1 if sys.platform == "win32" or blosc2.IS_WASM else requested
 
 
 # WASM/Pyodide lacks an observable FP environment, worker threads, and the

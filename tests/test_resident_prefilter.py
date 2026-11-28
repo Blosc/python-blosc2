@@ -159,7 +159,8 @@ def test_contexts_are_per_calling_thread():
         return cold["context_reused"], warm["context_reused"]
 
     with ThreadPoolExecutor(max_workers=3) as pool:
-        assert list(pool.map(run, [2, 3, 4])) == ([(2, 2)] * 3 if typed else [(False, True)] * 3)
+        expected_pair = (admitted_tasks(2), admitted_tasks(2))
+        assert list(pool.map(run, [2, 3, 4])) == ([expected_pair] * 3 if typed else [(False, True)] * 3)
 
 
 def test_native_workspaces_are_bounded_per_caller():
