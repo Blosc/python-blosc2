@@ -114,7 +114,8 @@ def test_storage_identity_reduction_with_special_chunks():
     assert report["map_calls"] == 0
     assert report["direct_tiles"] == 3
     assert report["temporary_bytes"] == 0
-    assert report["gathered_bytes"] == 17 * 8
+    # Only [8:16] crosses the chunk boundary; the other tiles borrow decoded spans.
+    assert report["gathered_bytes"] == 8 * 8
 
 
 @pytest.mark.parametrize("contiguous", [False, True])
