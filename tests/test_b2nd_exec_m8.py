@@ -7,7 +7,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import requires_compressed_prefilter_sink, requires_fp_observation
+from conftest import requires_compressed_prefilter_sink, requires_fp_observation, requires_jit
 
 
 def _exec_available():
@@ -61,6 +61,7 @@ def test_m8_native_auto_policy(monkeypatch):
         assert not plan.info()["has_jit"]  # Native expression-only AUTO heuristic.
 
 
+@requires_jit
 def test_m8_direct_handle_auto_jit(monkeypatch):
     if not _exec_available() or _adapter_available():
         pytest.skip("Requires artifact-off typed handle delegation")
@@ -218,6 +219,7 @@ def test_m8_accuracy_preference_fallback_and_cache(monkeypatch):
 
 @pytest.mark.parametrize("fp", ["contract", "fast"])
 @requires_fp_observation
+@requires_jit
 def test_m8_fp_policy_required_system_jit(monkeypatch, fp):
     if not _exec_available():
         pytest.skip("Requires C-Blosc2 typed executor")

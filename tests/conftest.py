@@ -53,6 +53,17 @@ requires_compressed_prefilter_sink = pytest.mark.skipif(
 )
 
 
+def jit_available():
+    """Whether this platform exposes a usable native JIT backend."""
+    plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True)
+    return bool(plan.info().get("has_jit"))
+
+
+requires_jit = pytest.mark.skipif(
+    not jit_available(), reason="No JIT backend is available for this platform"
+)
+
+
 _NETWORK_ERRORS = (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound

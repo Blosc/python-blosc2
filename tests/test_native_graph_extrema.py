@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_native_first
-from conftest import typed_graph_route
+from conftest import admitted_tasks, typed_graph_route
 
 
 @pytest.fixture(autouse=True)
@@ -64,7 +64,7 @@ def test_parallel_resident_extrema(op, dtype, backend, keepdims, monkeypatch):
         assert result.shape == expected.shape
         assert result.dtype == expected.dtype
         assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
-        assert expr._native_execution_report["threads"] == 2
+        assert expr._native_execution_report["threads"] == admitted_tasks(2)
         serial = getattr(expr, op)(axis=(0, 1), keepdims=keepdims, _require_native=True, jit=True)
         assert result.tobytes() == serial.tobytes()
         assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
@@ -155,7 +155,7 @@ def test_parallel_compressed_extrema(op, dtype, backend, root_expression, case, 
             "parallel-prefilter-reduction" if shared else "parallel-graph-bounded-readers", storage=True
         )
         assert report["fp_flags"] == serial_flags
-        assert report["threads"] == 2
+        assert report["threads"] == admitted_tasks(2)
         assert report["input_materialization_bytes"] == 0
         if shared:
             assert report["reduction_buffer_bytes"] <= 1024 * 1024

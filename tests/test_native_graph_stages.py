@@ -9,7 +9,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import orthogonal_cases
+from conftest import orthogonal_cases, requires_jit
 
 pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
@@ -238,6 +238,7 @@ def test_staged_dependency_validation(mutation):
         NativeGraph(document)
 
 
+@requires_jit
 def test_staged_map_export_and_required_jit():
     expression = "x - sum(x)"
     plan = NativeGraph.from_expression(expression, {"x": "float32"}, jit=True)
