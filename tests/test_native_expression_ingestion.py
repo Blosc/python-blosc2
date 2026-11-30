@@ -8,6 +8,108 @@ import blosc2.native_graph as native
 from blosc2.graph_plan import NativeGraph
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    "source", ["min(x + 1)", "(x + 1).max()", "any(x > 2)", "all(x == x)", "sum(x + 1)"]
+)
+def test_reduction_construction_without_execution(native_graph_runtime, monkeypatch, compressed, source):
+    import importlib
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
+        pytest.skip("Requires typed metadata discovery")
+    values = np.arange(12, dtype=np.float32).reshape(3, 4)
+    array = blosc2.asarray(values) if compressed else values
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Metadata discovery executed synthetic data or prepared an execution plan")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(lazy, "_numpy_eval_expr", forbidden)
+        patch.setattr(native, "lower_native_graph", forbidden)
+        patch.setattr(blosc2.LazyExpr, "compute", forbidden)
+        expr = blosc2.lazyexpr(source, {"x": array})
+    expected = {
+        "min(x + 1)": np.min(values + 1),
+        "(x + 1).max()": np.max(values + 1),
+        "any(x > 2)": np.any(values > 2),
+        "all(x == x)": np.all(values == values),
+        "sum(x + 1)": np.sum(values + 1),
+    }[source]
+    assert expr.shape == ()
+    assert expr.dtype == expected.dtype
+    assert expr.operands_tosave["x"] is array
+    np.testing.assert_equal(expr.compute(jit=False, _getitem=True), expected)
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["min(x + 300)", "min(x + 1, axis=0)", "sum(x, axis=0)", "min(x + c)", "min(x[0])"],
+)
+def test_reduction_metadata_retains_fallback(native_graph_runtime, source):
+    import importlib
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    operands = {"x": np.arange(6, dtype=np.uint8)}
+    if "c" in source:
+        operands["c"] = 1
+    assert lazy._simple_reduction_metadata(source, operands) is None
+
+
+@pytest.mark.parametrize(
+    ("dtype", "expected"),
+    [("float32", "float32"), ("int16", "int64"), ("uint32", "uint64"), ("bool", "int64")],
+)
+def test_sum_metadata_accumulator_promotion(native_graph_runtime, monkeypatch, dtype, expected):
+    import importlib
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
+        pytest.skip("Requires typed metadata discovery")
+    values = blosc2.asarray(np.arange(7).astype(dtype))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Sum metadata executed a dummy reduction")
+
+    monkeypatch.setattr(lazy, "_numpy_eval_expr", forbidden)
+    expr = blosc2.lazyexpr("sum(x)", {"x": values})
+    assert expr.dtype == np.dtype(expected)
+    assert expr.shape == ()
+
+
+def test_reduction_metadata_broadcast_alias_and_cache(native_graph_runtime):
+    import importlib
+    import weakref
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
+        pytest.skip("Requires typed metadata discovery")
+    x = np.arange(6, dtype=np.float64).reshape(2, 3)
+    y = np.ones((1, 3))
+    expr = blosc2.lazyexpr("min(x + alias + y)", {"x": x, "alias": x, "y": y})
+    assert len(expr.operands) == 2
+    assert expr.compute(jit=False, _getitem=True) == 1
+    reference = weakref.ref(x)
+    del expr, x
+    assert reference() is None
+    with pytest.raises(ValueError):
+        blosc2.lazyexpr("min(x + y)", {"x": np.ones((2, 3)), "y": np.ones((4,))})
+
+
+@pytest.mark.parametrize("source", ["min(x + 0x10)", "min(x + 1_000)", "min((x +\n 1))"])
+def test_reduction_metadata_source_spans(native_graph_runtime, source):
+    import importlib
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
+        pytest.skip("Requires typed metadata discovery")
+    values = np.arange(6, dtype=np.float64)
+    assert lazy._simple_reduction_metadata(source, {"x": values}) is not None
+    expr = blosc2.lazyexpr(source, {"x": values})
+    expected = 16 if "0x10" in source else 1000 if "1_000" in source else 1
+    assert expr.compute(jit=False, _getitem=True) == expected
+
+
 @pytest.mark.parametrize("dtype", ["int8", "uint64", "float32", "float64", "bool"])
 @pytest.mark.parametrize("backend", ["tcc", "cc"])
 def test_native_expression_ingestion_bypasses_adapter(native_graph_runtime, monkeypatch, dtype, backend):

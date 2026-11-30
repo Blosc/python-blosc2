@@ -494,7 +494,7 @@ def test_named_typed_backend_policy_and_cache_separation():
         assert report["jit_calls"] == 5
 
 
-def test_named_typed_graph_has_no_adapter_prepare_or_borrow(monkeypatch):
+def test_named_typed_graph_has_no_adapter_prepare(monkeypatch):
     from blosc2 import graph_plan
     from blosc2.typed_exec import prepare_typed_plan
 
@@ -504,7 +504,12 @@ def test_named_typed_graph_has_no_adapter_prepare_or_borrow(monkeypatch):
     monkeypatch.setattr(graph_plan, "NativeGraphHandle", forbidden)
     plan = NativeGraph.from_expression("sum(x * 2)", {"x": "int16"}, jit=False, _executor="c-blosc2")
     assert plan._handle.resident_artifact() is None
-    assert plan._handle.reduction_artifact() is None
+    artifact = plan._handle.reduction_artifact()
+    if getattr(blosc2.blosc2_ext, "_b2nd_map_borrow_available", lambda: False)():
+        assert artifact is not None
+        assert artifact.descriptor_info()["output_dtype"] == np.dtype("int16")
+    else:
+        assert artifact is None
     assert plan.info()["map_dtype"] == np.dtype("int16")
     schedule = plan.specialize({"x": ("int16", (3,))}, 2)
     prepare_typed_plan.cache_clear()

@@ -557,7 +557,18 @@ class TypedGraphHandle:
         return None
 
     def reduction_artifact(self):
-        return None
+        # Reuse the native map rather than round-tripping through a recipe and
+        # compiling it again. The adapter pins the native plan, not this Python
+        # wrapper, so caching it cannot create an ownership cycle.
+        if hasattr(self, "_cached_reduction_artifact"):
+            return self._cached_reduction_artifact
+        if self.reduction_info() is None or not hasattr(self._plan, "borrow_map"):
+            return None
+        artifact = self._plan.borrow_map(self._names)
+        if artifact is not None and self._plan.info()["identity"] and len(self._names) == 1:
+            artifact._identity_input = self._names[0]
+        self._cached_reduction_artifact = artifact
+        return artifact
 
     def _prefilter_artifact(self):
         if hasattr(self, "_cached_prefilter_artifact"):

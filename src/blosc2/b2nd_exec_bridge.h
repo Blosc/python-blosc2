@@ -6,6 +6,38 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* Data-free discovery for the Python frontend's reviewed numeric recipes.
+ * This temporary interpreter kernel is never an execution-policy snapshot:
+ * ignore compiler/math environment preferences and never evaluate any lanes. */
+static int b2_exec_expression_metadata(const char *source, const me_input_spec *inputs,
+    size_t ninputs, me_dtype *dtype, int *partitionable, me_error *error) {
+#ifdef B2_HAVE_B2ND_EXEC
+    me_signature signature = ME_SIGNATURE_INITIALIZER;
+    signature.inputs = inputs;
+    signature.ninputs = ninputs;
+    me_prepare_options options = ME_PREPARE_OPTIONS_INITIALIZER;
+    options.execution = ME_EXEC_INTERPRET;
+    options.fp_mode = ME_FP_STRICT;
+    options.math_backend = ME_MATH_SYSTEM;
+    me_kernel *kernel = NULL;
+    int rc = me_prepare_menudet("0.2", source, &signature, &options, &kernel, error);
+    if (rc == ME_SUCCESS) {
+        me_kernel_info info = ME_KERNEL_INFO_INITIALIZER;
+        rc = me_describe(kernel, &info);
+        if (rc == ME_SUCCESS) {
+            *dtype = info.output_dtype;
+            *partitionable = me_kernel_is_partitionable(kernel);
+        }
+    }
+    me_kernel_free(kernel);
+    return rc;
+#else
+    (void)source; (void)inputs; (void)ninputs;
+    (void)dtype; (void)partitionable; (void)error;
+    return ME_ERR_UNSUPPORTED;
+#endif
+}
+
 typedef struct {
     int op, dtype, slot, args[3], nargs, weak;
     size_t itemsize, scalar_size;
@@ -1010,4 +1042,30 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
 }
 #endif
 #include "b2nd_exec_stages_bridge.h"
+static int b2_exec_map_borrow_available(void) {
+#if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_PLAN_BORROW_MAP_KERNEL_API)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static int b2_exec_borrow_map_handle(const void *plan, const char *const *names,
+    size_t ninputs, void **out, me_error *error) {
+    *out = NULL;
+#if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_PLAN_BORROW_MAP_KERNEL_API)
+    const me_kernel *kernel = b2nd_plan_borrow_map_kernel(plan);
+    if (!kernel) return ME_ERR_UNSUPPORTED;
+    b2_artifact_error native_error = {0};
+    int rc = b2_core_kernel_borrow(kernel, names, ninputs, out, &native_error);
+    if (rc && error) {
+        snprintf(error->message, sizeof(error->message), "%s",
+                 native_error.message[0] ? native_error.message : "Cannot borrow prepared map kernel");
+    }
+    return rc;
+#else
+    (void)plan; (void)names; (void)ninputs; (void)error;
+    return ME_ERR_UNSUPPORTED;
+#endif
+}
 #endif

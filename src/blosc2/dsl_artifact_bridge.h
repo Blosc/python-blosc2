@@ -371,6 +371,7 @@ static int b2_artifact_eval_status(const void *handle, const b2_artifact_buffer 
 #ifdef B2_HAVE_B2ND_EXEC
 typedef struct {
     me_kernel *kernel;
+    bool borrowed_kernel;
     char *source;
     char *schema_version;
     char **input_names;
@@ -440,7 +441,7 @@ static void b2_core_kernel_free(void *handle) {
     if (!h) {
         return;
     }
-    if (h->kernel) {
+    if (h->kernel && !h->borrowed_kernel) {
         me_kernel_free(h->kernel);
     }
     free(h->source);
@@ -452,6 +453,51 @@ static void b2_core_kernel_free(void *handle) {
         free(h->input_names);
     }
     free(h);
+}
+
+/* Execution-only adapter over an already-prepared typed map. The Python
+ * wrapper pins the native plan; this adapter owns its names, never the kernel.
+ * Runtime inputs are ordinal in MiniExpr, so host aliases need not match the
+ * internal lowering's generated parameter names. */
+static inline int b2_core_kernel_borrow(const me_kernel *kernel, const char *const *names,
+    size_t ninputs, void **out, b2_artifact_error *error) {
+    *out = NULL;
+    size_t count = 0;
+    if (!kernel || ninputs > ME_MAX_VARS || (ninputs && !names) ||
+        me_describe_input_count(kernel, &count) != ME_SUCCESS || count != ninputs) {
+        b2_core_set_error(error, NULL, "invalid borrowed map signature", ME_ERR_SIGNATURE);
+        return -4;
+    }
+    b2_core_kernel_handle *h = calloc(1, sizeof(*h));
+    if (!h) return -6;
+    h->kernel = (me_kernel *)kernel;
+    h->borrowed_kernel = true;
+    h->info = (me_kernel_info)ME_KERNEL_INFO_INITIALIZER;
+    if (me_describe(kernel, &h->info) != ME_SUCCESS) {
+        b2_core_kernel_free(h);
+        return -4;
+    }
+    h->ninputs = ninputs;
+    h->source = b2_core_strdup("");
+    h->schema_version = b2_core_strdup("0.2");
+    h->input_names = ninputs ? calloc(ninputs, sizeof(*h->input_names)) : NULL;
+    if (!h->source || !h->schema_version || (ninputs && !h->input_names)) {
+        b2_core_kernel_free(h);
+        return -6;
+    }
+    for (size_t i = 0; i < ninputs; i++) {
+        if (!names[i] || me_describe_input(kernel, i, &h->inputs[i]) != ME_SUCCESS) {
+            b2_core_kernel_free(h);
+            return -4;
+        }
+        h->input_names[i] = b2_core_strdup(names[i]);
+        if (!h->input_names[i]) {
+            b2_core_kernel_free(h);
+            return -6;
+        }
+    }
+    *out = h;
+    return 0;
 }
 
 static int b2_core_kernel_prepare(const char *version, const char *display_source,

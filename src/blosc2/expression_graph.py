@@ -1519,7 +1519,10 @@ def validate_operand(value):  # noqa: C901
         finally:
             _active_operands.reset(token)
         return
-    if type(value) is np.ndarray or type(value) in _NP_SCALARS:
+    # Concrete arrays are leaves: they need dtype validation, not imports and
+    # recursive dependency checks for remote/table/proxy operand families.
+    # Keep exact-type checks so subclasses cannot introduce metadata hooks.
+    if type(value) in (np.ndarray, blosc2.NDArray) or type(value) in _NP_SCALARS:
         if _validated_dtype(value.dtype).hasobject:
             _reject("object-dtype expression operand")
         return

@@ -341,7 +341,7 @@ def test_lazy_partition_reader_not_implemented_is_not_replayed():
 
 
 @pytest.mark.parametrize("binding", ["bytedelta", "postfilter"])
-def test_lazy_partition_unsupported_storage_falls_back_before_execution(binding):
+def test_lazy_partition_bytedelta_admission_and_postfilter_fallback(binding):
     from test_menudet_descriptor import manifest
 
     values = np.arange(11, dtype="int64")
@@ -368,12 +368,16 @@ def test_lazy_partition_unsupported_storage_falls_back_before_execution(binding)
         jit=False,
     )
     lazy = kernel.lazy({"x": array}, partitions=(3,))
-    # Admission reads metadata/headers only; no postfilter or kernel is entered.
-    assert lazy._cblosc2_partition_values((slice(None),)) is None
-    assert not postfilter_calls
     expected = np.array([values[start : start + 3].sum() for start in range(0, 11, 3)])
+    if binding == "postfilter":
+        # Rejection reads metadata/headers only; no postfilter is entered.
+        assert lazy._cblosc2_partition_values((slice(None),)) is None
+        assert not postfilter_calls
+    else:
+        np.testing.assert_array_equal(lazy._cblosc2_partition_values((slice(None),)), expected)
     np.testing.assert_array_equal(lazy[:], expected)
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "c-blosc2-logical-partitions"
+    route = getattr(lazy, "_source_execution_report", {}).get("route")
+    assert (route == "c-blosc2-logical-partitions") is (binding == "bytedelta")
     if binding == "postfilter":
         assert postfilter_calls
 

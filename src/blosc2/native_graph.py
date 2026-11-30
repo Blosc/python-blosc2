@@ -2461,13 +2461,33 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     typed = plan.info()["executor"] == "c-blosc2"
     compressed = any(type(value) is blosc2.NDArray for value in inputs.values())
     # The typed native array binding excludes postfilters, non-native endianness,
-    # and plugin codecs/filters. Keep compatibility readers for those arrays.
+    # and unreviewed codecs/filters. Bundled BYTEDELTA inputs are admitted.
     storage_ok = (not compressed) or typed_storage_inputs_eligible(inputs)
     full_selection = not selection or all(
         isinstance(s, slice) and s.indices(n) == (0, n, 1) for s, n in zip(selection, shape, strict=True)
     )
+    # Decoder capability must not force a serial sum when the existing fixed
+    # pairwise prefilter can preserve its qualified summation contract in
+    # parallel. These are metadata-only checks; execution errors never replay.
+    prefer_pairwise = (
+        typed
+        and compressed
+        and reduction
+        and not selection
+        and parallel_reductions
+        and not plan.partitionable
+        and (plan.reduction_info() or {}).get("op") == "sum"
+        and _compressed_execution_layout(plan, inputs, shape) is not None
+        and _pairwise_prefilter_kernel(plan, inputs, shape) is not None
+    )
     typed_result = None
-    if typed and full_selection and storage_ok and not (compressed and plan.stages > 1):
+    if (
+        typed
+        and full_selection
+        and storage_ok
+        and not prefer_pairwise
+        and not (compressed and plan.stages > 1)
+    ):
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
         count = math.prod(shape)

@@ -9,6 +9,11 @@ cdef extern from "b2nd_exec_bridge.h":
         pass
     int b2_exec_fp_begin(b2_exec_fp_scope *, me_fp_status *, me_error *)
     int b2_exec_fp_end(b2_exec_fp_scope *, me_error *)
+    int b2_exec_borrow_map_handle(const void *, const char *const *, size_t,
+                                 void **, me_error *) nogil
+    int b2_exec_map_borrow_available()
+    int b2_exec_expression_metadata(const char *, const me_input_spec *, size_t,
+                                    me_dtype *, int *, me_error *) nogil
     ctypedef struct b2_exec_node:
         int op, dtype, slot, nargs, weak
         int args[3]
@@ -137,6 +142,10 @@ cdef extern from "b2nd_exec_bridge.h":
 
 def _b2nd_exec_available():
     return bool(b2_exec_available())
+
+
+def _b2nd_map_borrow_available():
+    return bool(b2_exec_map_borrow_available())
 
 cdef extern from "b2nd_exec_bridge.h":
     ctypedef struct b2_st_diag:
@@ -427,6 +436,33 @@ cdef int _typed_sink_write_cb(void *context, size_t offset_items, size_t count,
         return -5
 
 
+def _b2nd_expression_metadata(bytes source, inputs):
+    """Private data-free dtype discovery; checked/unadmitted maps retain fallback."""
+    cdef me_input_spec slots[128]
+    cdef me_dtype dtype
+    cdef me_error error
+    cdef size_t n = len(inputs), i
+    cdef int rc, partitionable = 0
+    cdef const char *text = source
+    if n > 128 or b"\x00" in source:
+        raise ValueError("Invalid metadata source/signature")
+    names = [name.encode("ascii") for name in inputs]
+    for i, input_dtype in enumerate(inputs.values()):
+        input_dtype = np.dtype(input_dtype)
+        slots[i].name = names[i]
+        slots[i].dtype = _me_dtype_from_numpy_dtype(input_dtype)
+        slots[i].itemsize = input_dtype.itemsize
+    memset(&error, 0, sizeof(error))
+    with _TypedFPScope():
+        with nogil:
+            rc = b2_exec_expression_metadata(text, slots, n, &dtype, &partitionable, &error)
+    if rc == -6:
+        raise MemoryError("Cannot allocate expression metadata kernel")
+    if rc or not partitionable:
+        return None
+    return _numpy_dtype_from_me_dtype(dtype)
+
+
 cdef class _TypedExecPlan:
     cdef void *_plan
     cdef b2_exec_info _info
@@ -660,6 +696,34 @@ cdef class _TypedExecPlan:
             children.append(child)
             bindings.append(tuple(sources[i] for i in range(count)))
         return tuple(children), tuple(bindings)
+
+    def borrow_map(self, names):
+        """Execution-only map adapter retaining this plan and its exact policy."""
+        cdef const char *aliases[128]
+        cdef size_t i, count = len(names)
+        cdef me_error error
+        cdef int rc
+        cdef MenudetArtifactHandle result
+        if self._staged:
+            return None
+        if count != self._info.ninputs or count > 128 or len(set(names)) != count:
+            raise ValueError("Borrowed map input aliases do not match the plan")
+        encoded = [name.encode("utf-8") for name in names]
+        for i in range(count):
+            if b"\x00" in encoded[i]:
+                raise ValueError("Input names cannot contain NUL")
+            aliases[i] = encoded[i]
+        result = MenudetArtifactHandle()
+        memset(&error, 0, sizeof(error))
+        with nogil:
+            rc = b2_exec_borrow_map_handle(self._plan, aliases, count, &result._handle, &error)
+        if rc == -2:
+            return None
+        if rc:
+            raise_exec_error(rc, &error)
+        result._is_core = True
+        result._owner = self
+        return result
 
     def info(self):
         axes = (

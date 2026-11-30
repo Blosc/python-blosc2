@@ -21,7 +21,16 @@ def typed_storage_inputs_eligible(inputs):
     if not inputs:
         return False
     max_codec = blosc2.Codec.ZSTD.value
-    max_filter = blosc2.Filter.DELTA.value
+    # Mirror the native input-decoder capability set, not filter numbering.
+    # BYTEDELTA is bundled and block-local despite having a plugin-range ID.
+    supported_filters = {
+        blosc2.Filter.NOFILTER.value,
+        blosc2.Filter.SHUFFLE.value,
+        blosc2.Filter.BITSHUFFLE.value,
+        blosc2.Filter.DELTA.value,
+        blosc2.Filter.TRUNC_PREC.value,
+        blosc2.Filter.BYTEDELTA.value,
+    }
     for value in inputs.values():
         if type(value) is np.ndarray:
             continue
@@ -33,7 +42,7 @@ def typed_storage_inputs_eligible(inputs):
         codec = getattr(cparams.codec, "value", cparams.codec)
         if codec > max_codec:
             return False
-        if any(getattr(flt, "value", flt) > max_filter for flt in cparams.filters):
+        if any(getattr(flt, "value", flt) not in supported_filters for flt in cparams.filters):
             return False
     return True
 

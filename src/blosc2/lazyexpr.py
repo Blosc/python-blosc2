@@ -4145,6 +4145,106 @@ def _arithmetic_recipe_text(expression, operands):
     return ast.unparse(tree.body)
 
 
+@lru_cache(maxsize=128)
+def _numeric_recipe_dtype(source, signature):
+    # Cache signatures only, never operand objects or their values. This query
+    # does not select the execution kernel's compiler, FP or math policy.
+    return blosc2.blosc2_ext._b2nd_expression_metadata(source, dict(signature))
+
+
+def _simple_reduction_metadata(expression, operands):  # noqa: C901 -- explicit metadata admission
+    """Data-free whole-domain metadata for a narrow, reviewed arithmetic recipe."""
+    if (
+        not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
+        or not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata")
+        or "#" in expression
+        or _blacklist_re.search(expression)
+    ):
+        return None
+    try:
+        tree, nodes = expression_syntax(expression)
+    except (SyntaxError, RecursionError):
+        return None
+    call = tree.body
+    if not isinstance(call, ast.Call) or call.keywords:
+        return None
+    if any(
+        isinstance(node, ast.Constant)
+        and type(node.value) is int
+        and not -(1 << 63) <= node.value < (1 << 63)
+        for node in nodes
+    ):
+        return None
+    reducers = {"min", "max", "any", "all", "sum"}
+    if isinstance(call.func, ast.Name) and call.func.id in reducers and len(call.args) == 1:
+        if call.func.id in operands:
+            return None
+        reducer, value = call.func.id, call.args[0]
+    elif isinstance(call.func, ast.Attribute) and call.func.attr in reducers and not call.args:
+        reducer, value = call.func.attr, call.func.value
+    else:
+        return None
+    # Preserve the reviewed source span rather than importing ast's unparser
+    # on the first construction. Parentheses also retain multiline arithmetic.
+    text = f"({ast.get_source_segment(expression, value)})"
+    names = arithmetic_names(text)
+    if (
+        names is None
+        or not names
+        or not all(type(name) is str for name in operands)
+        or names != tuple(sorted(operands))
+        or not all(name.isascii() and name not in {"true", "false", "null"} for name in names)
+    ):
+        return None
+    for value in operands.values():
+        if type(value) not in (np.ndarray, blosc2.NDArray):
+            return None
+        dtype = value.dtype
+        if (
+            dtype.kind not in "biuf"
+            or dtype.itemsize > 8
+            or dtype == np.dtype("float16")
+            or not dtype.isnative
+            or dtype.metadata is not None
+            or not value.size
+            or value.ndim > 16
+        ):
+            return None
+    # Validate broadcasting without touching array data, even though the
+    # whole-domain reduction's output is scalar.
+    shape = np.broadcast_shapes(*(value.shape for value in operands.values()))
+    if math.prod(shape) > sys.maxsize // 8:
+        return None
+    bindings, aliases = {}, {}
+
+    def rebase(match):
+        name = match[0]
+        if name not in operands:
+            return name
+        value = operands[name]
+        key = aliases.get(id(value))
+        if key is None:
+            key = aliases[id(value)] = f"o{len(bindings)}"
+            bindings[key] = value
+        return key
+
+    text = _IDENTIFIER_RE.sub(rebase, text)
+    if len(bindings) > 128:
+        return None
+    source = f"def mapped({', '.join(bindings)}):\n    return {text}\n".encode("ascii")
+    signature = tuple((name, value.dtype) for name, value in bindings.items())
+    dtype = _numeric_recipe_dtype(source, signature)
+    if dtype is None or dtype.kind not in "biuf":
+        return None
+    if reducer in {"any", "all"}:
+        dtype = np.dtype(bool)
+    elif reducer == "sum":
+        # Apply the existing public accumulator promotion without executing a
+        # dummy sum (which otherwise prepares another throwaway map kernel).
+        dtype = np.dtype(infer_reduction_dtype(dtype, ReduceOp.SUM))
+    return f"({reducer}({text}))", bindings, dtype
+
+
 def can_cast(from_: blosc2.dtype | blosc2.NDArray, to: blosc2.dtype) -> bool:
     """
     Determines if one data type can be cast to another data type according to (NumPy) type promotion rules.
@@ -5696,6 +5796,15 @@ class LazyExpr(LazyArray):
             and eval_kwargs is None
             and evaluation_mode() == "full"
         )
+        metadata = _simple_reduction_metadata(expression, operands) if native_metadata else None
+        if metadata is not None:
+            renamed, bindings, dtype = metadata
+            result = cls(None)
+            result.expression, result.operands = renamed, bindings
+            result.expression_tosave, result.operands_tosave = expression, operands
+            result._eval_kwargs, result._evaluation = eval_kwargs, "full"
+            result._dtype, result._shape = dtype, ()
+            return result
         text = _arithmetic_recipe_text(expression, operands) if native_metadata else None
         if text is None or "#" in expression or _blacklist_re.search(expression):
             validate_expr(expression)
