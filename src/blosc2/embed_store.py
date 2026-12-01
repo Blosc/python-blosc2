@@ -1,5 +1,5 @@
 #######################################################################
-# Copyright (c) 2019-present, Blosc Development Team <blosc@blosc.org>
+# Copyright (c) 2026-present, Blosc Development Team <blosc@blosc.org>
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -16,39 +16,41 @@ the storage format, the key map and the backing SChunk are owned by the C layer.
 from __future__ import annotations
 
 import copy
-import struct
-from contextlib import contextmanager, nullcontext
-from collections import namedtuple
-from collections.abc import Mapping, Callable
-from typing import Any, Iterator, KeysView, Literal
 import os
+import struct
+from collections import namedtuple
+from collections.abc import Callable, Iterator, KeysView, Mapping
+from contextlib import contextmanager, nullcontext
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import blosc2
-from blosc2 import embed_store_ext
-from blosc2.msgpack_utils import msgpack_packb, msgpack_unpackb
-from blosc2.deserialization import DeserializeMode, set_deserialize, get_deserialize
 
-from types import TracebackType
+import blosc2
+from blosc2 import stores_ext
+from blosc2.deserialization import DeserializeMode, get_deserialize, set_deserialize
+from blosc2.msgpack_utils import msgpack_packb, msgpack_unpackb
+
+if TYPE_CHECKING:
+    from types import TracebackType
 
 _Store = namedtuple("_store", ["mode"])
 
-class EmbedStorePythonBackend:
 
+class EmbedStorePythonBackend:
     def __init__(
-            self,
-            urlpath: str | None = None,
-            mode: str = "a",
-            cparams: blosc2.CParams | None = None,
-            dparams: blosc2.CParams | None = None,
-            storage: blosc2.Storage | None = None,
-            chunksize: int | None = 2**13,
-            _from_schunk: blosc2.SChunk | None = None,
-            *,
-            mmap_mode: str | None = None,
-            meta: dict | None = None,
-            deserialize: str | None = None,
-            **kwargs # Extra arguments
+        self,
+        urlpath: str | None = None,
+        mode: str = "a",
+        cparams: blosc2.CParams | None = None,
+        dparams: blosc2.CParams | None = None,
+        storage: blosc2.Storage | None = None,
+        chunksize: int | None = 2**13,
+        _from_schunk: blosc2.SChunk | None = None,
+        *,
+        mmap_mode: str | None = None,
+        meta: dict | None = None,
+        deserialize: str | None = None,
+        **kwargs,  # Extra arguments
     ):
         """Initialize EmbedStore."""
         _serialize_version = kwargs.get("_serialize_version", 1)
@@ -60,7 +62,7 @@ class EmbedStorePythonBackend:
         if _serialize_version == 1:
             self._embed_map_saver = self._embed_map_saver_v1
             self._embed_map_loader = self._embed_map_loader_v1
-        else: # _serialize_version is 2
+        else:  # _serialize_version is 2
             self._embed_map_saver = self._embed_map_saver_v2
             self._embed_map_loader = self._embed_map_loader_v2
 
@@ -133,7 +135,7 @@ class EmbedStorePythonBackend:
                 cparams=_cparams,
                 dparams=self.dparams,
                 storage=_storage,
-                **kwargs
+                **kwargs,
             )
         else:
             self._store = blosc2.zeros(
@@ -227,7 +229,7 @@ class EmbedStorePythonBackend:
             self._store.resize((new_size,))
 
     def __setitem__(
-            self, key: str, value: blosc2.Array | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray
+        self, key: str, value: blosc2.Array | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray
     ) -> None:
         """Add a node to the embed store."""
         from blosc2.b2objects import preflight_persistence
@@ -256,7 +258,9 @@ class EmbedStorePythonBackend:
             if not self._with_context:
                 self._save_metadata()
 
-    def __getitem__(self, key: str) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
+    def __getitem__(
+        self, key: str
+    ) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
         """Retrieve a node from the embed store."""
         # Only a shared store needs the lock: it is the only mode where
         # _sync_metadata() does real work and where the index/data race exists.
@@ -287,7 +291,7 @@ class EmbedStorePythonBackend:
         )
 
     def get(
-            self, key: str, default: Any = None
+        self, key: str, default: Any = None
     ) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray | Any:
         """Retrieve a node, or default if not found."""
         try:
@@ -333,7 +337,7 @@ class EmbedStorePythonBackend:
             yield self[key]
 
     def items(
-            self,
+        self,
     ) -> Iterator[tuple[str, blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]]:
         """Iterate over (key, value) pairs."""
         self._sync_metadata()
@@ -351,15 +355,17 @@ class EmbedStorePythonBackend:
         # b"\xdf" refers to a map32
         buf = (
             b"\x92"
-            + b"\xcf" + struct.pack(">Q", self._current_offset)
-            + b"\xdf" + struct.pack(">I", len(self._embed_map))
+            + b"\xcf"
+            + struct.pack(">Q", self._current_offset)
+            + b"\xdf"
+            + struct.pack(">I", len(self._embed_map))
         )
         for k, v in self._embed_map.items():
-            buf += msgpack_packb(k) # String packing
+            buf += msgpack_packb(k)  # String packing
             if v.get("offset") is not None:
-                buf += msgpack_packb( ( v["offset"], v["length"] ) )
+                buf += msgpack_packb((v["offset"], v["length"]))
             else:
-                buf += msgpack_packb( ( v["urlbase"], v["path"] ) )
+                buf += msgpack_packb((v["urlbase"], v["path"]))
         # The following code segment was extracted from schunk.py
         # class vlmeta, method def __setitem__(self, name, content)
         cparams = {"typesize": 1}
@@ -368,7 +374,6 @@ class EmbedStorePythonBackend:
     def _save_metadata(self) -> None:
         self._embed_map_saver()
         self._meta_tick = self._backing_schunk.change_tick
-
 
     def _embed_map_loader_v1(self):
         if "estore_metadata" in self._store.vlmeta:
@@ -425,7 +430,6 @@ class EmbedStorePythonBackend:
 
 
 class EmbedStoreLegacy(EmbedStorePythonBackend):
-
     def __init__(
         self,
         urlpath: str | None = None,
@@ -439,7 +443,7 @@ class EmbedStoreLegacy(EmbedStorePythonBackend):
         mmap_mode: str | None = None,
         meta: dict | None = None,
         deserialize: str | None = None,
-        **kwargs
+        **kwargs,
     ):
         super().__init__(
             urlpath,
@@ -453,11 +457,11 @@ class EmbedStoreLegacy(EmbedStorePythonBackend):
             meta=meta,
             deserialize=deserialize,
             _serialize_version=1,
-            **kwargs
+            **kwargs,
         )
 
-class EmbedStorePython(EmbedStorePythonBackend):
 
+class EmbedStorePython(EmbedStorePythonBackend):
     def __init__(
         self,
         urlpath: str | None = None,
@@ -471,7 +475,7 @@ class EmbedStorePython(EmbedStorePythonBackend):
         mmap_mode: str | None = None,
         meta: dict | None = None,
         deserialize: str | None = None,
-        **kwargs
+        **kwargs,
     ):
         super().__init__(
             urlpath,
@@ -485,11 +489,11 @@ class EmbedStorePython(EmbedStorePythonBackend):
             meta=meta,
             deserialize=deserialize,
             _serialize_version=2,
-            **kwargs
+            **kwargs,
         )
 
-class CWrapMeta(Mapping):
 
+class CWrapMeta(Mapping):
     def __init__(self, estore):
         self.estore = estore
 
@@ -514,12 +518,17 @@ class CWrapMeta(Mapping):
     def __setitem__(self, key: str, value):
         raise KeyError("Cannot do that m8")
 
-class EmbedStoreC(embed_store_ext.EmbedStore):
 
+class EmbedStoreC(stores_ext.EmbedStore):
     """This EmbedStore implementation uses the C implementation"""
 
-    def _helper_init_new(self, storage: blosc2.Storage | None, cparams: blosc2.CParams | None,
-                         dparams: blosc2.DParams | None, chunksize: int | None):
+    def _helper_init_new(
+        self,
+        storage: blosc2.Storage | None,
+        cparams: blosc2.CParams | None,
+        dparams: blosc2.DParams | None,
+        chunksize: int | None,
+    ):
         if storage is None:
             self.init_new(None, None, None, chunksize=chunksize)
             return
@@ -532,18 +541,18 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
         self.init_new(storage, cparams, dparams, chunksize=chunksize)
 
     def __init__(
-            self,
-            urlpath: str | None = None,
-            mode: str = "a",
-            cparams: blosc2.CParams | None = None,
-            dparams: blosc2.DParams | None = None,
-            storage: blosc2.Storage | None = None,
-            chunksize: int | None = 2 ** 13,
-            _from_schunk: blosc2.SChunk | None = None,
-            *,
-            mmap_mode: str | None = None,
-            meta: dict | None = None,
-            deserialize: str | None = None,
+        self,
+        urlpath: str | None = None,
+        mode: str = "a",
+        cparams: blosc2.CParams | None = None,
+        dparams: blosc2.DParams | None = None,
+        storage: blosc2.Storage | None = None,
+        chunksize: int | None = 2**13,
+        _from_schunk: blosc2.SChunk | None = None,
+        *,
+        mmap_mode: str | None = None,
+        meta: dict | None = None,
+        deserialize: str | None = None,
     ):
         self.deserialize = deserialize
         if mmap_mode not in (None, "r"):
@@ -555,7 +564,7 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
         # TODO: For the moment, this will be relegated to Python, even if _c_api is True. This is because there is not (yet)
         # a proper way to ensure that ownership will be respected
 
-        #if _from_schunk is not None:
+        # if _from_schunk is not None:
         #    if deserialize is not None:
         #        set_deserialize(_from_schunk, deserialize)
         #    self._urlpath = _from_schunk.urlpath
@@ -609,7 +618,21 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
         self._store = _Store(self._mode)
 
     def get(self, key: str, default: Any = None):
-        return self._get(key, default)
+        return super().get(key, default)
+
+    def __getitem__(self, key: str):
+        value = super().get(key)
+        if value is None:
+            raise KeyError(f"There is no element associated with key {key}")
+
+    def __setitem__(self, key: str, value: Any):
+        super().set(key, value)  # If this fails an exception is thrown
+
+    def __contains__(self, key: str) -> bool:
+        return self.contains_key(key)
+
+    def __delitem__(self, key: str):
+        self.remove(key)
 
     @property
     def urlpath(self):
@@ -645,28 +668,23 @@ class EmbedStoreC(embed_store_ext.EmbedStore):
             self._mmap_mode = super().get_mmap_mode()
         return self._mmap_mode
 
-    def __setitem__(self, key: str, value: blosc2.SChunk | blosc2.NDArray | blosc2.C2Array):
-        super().__setitem__(key, value)
-        if not self._with_context:
-            self.close()
-
-    def __delitem__(self, key):
-        super().__delitem__(key)
-        if not self._with_context:
-            self.close()
-
     def __enter__(self):
         self._with_context = True
         return self
 
-    def __exit__(self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None):
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ):
         self._with_context = False
         if self.mode != "r":
-            self.close()
-        return False
+            self.flush()
+        return False  # Propagate any exception thrown y self.flush()
+
 
 class EmbedStore:
-
     def __init__(
         self,
         urlpath: str | None = None,
@@ -680,31 +698,99 @@ class EmbedStore:
         mmap_mode: str | None = None,
         meta: dict | None = None,
         deserialize: str | None = None,
-        **kwargs
+        **kwargs,
     ):
         _c_api = kwargs.get("_c_api", False)
         _serialize_version = kwargs.get("_serialize_version", 1)
         # This is a workaround to prevemt the C implementation to take ownership of the _from_schunk
         if _from_schunk is not None:
             if _c_api:
-                self._backend = EmbedStorePython(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize) # This is the like EmbedStoreLegacy, but using serialization V2
+                self._backend = EmbedStorePython(
+                    urlpath,
+                    mode,
+                    cparams,
+                    dparams,
+                    storage,
+                    chunksize,
+                    _from_schunk,
+                    mmap_mode=mmap_mode,
+                    meta=meta,
+                    deserialize=deserialize,
+                )  # This is the like EmbedStoreLegacy, but using serialization V2
             elif _serialize_version == 1:
-                self._backend = EmbedStoreLegacy(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize) # This conserves the prevous serialization method
+                self._backend = EmbedStoreLegacy(
+                    urlpath,
+                    mode,
+                    cparams,
+                    dparams,
+                    storage,
+                    chunksize,
+                    _from_schunk,
+                    mmap_mode=mmap_mode,
+                    meta=meta,
+                    deserialize=deserialize,
+                )  # This conserves the prevous serialization method
             else:
-                self._backend = EmbedStorePython(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize) # This is the like EmbedStoreLegacy, but using serialization V2
+                self._backend = EmbedStorePython(
+                    urlpath,
+                    mode,
+                    cparams,
+                    dparams,
+                    storage,
+                    chunksize,
+                    _from_schunk,
+                    mmap_mode=mmap_mode,
+                    meta=meta,
+                    deserialize=deserialize,
+                )  # This is the like EmbedStoreLegacy, but using serialization V2
         elif _c_api:
-            self._backend = EmbedStoreC(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize)
+            self._backend = EmbedStoreC(
+                urlpath,
+                mode,
+                cparams,
+                dparams,
+                storage,
+                chunksize,
+                _from_schunk,
+                mmap_mode=mmap_mode,
+                meta=meta,
+                deserialize=deserialize,
+            )
         elif _serialize_version == 1:
-            self._backend = EmbedStoreLegacy(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize) # This conserves the prevous serialization method
+            self._backend = EmbedStoreLegacy(
+                urlpath,
+                mode,
+                cparams,
+                dparams,
+                storage,
+                chunksize,
+                _from_schunk,
+                mmap_mode=mmap_mode,
+                meta=meta,
+                deserialize=deserialize,
+            )  # This conserves the prevous serialization method
         elif _serialize_version == 2:
-            self._backend = EmbedStorePython(urlpath, mode, cparams, dparams, storage, chunksize, _from_schunk, mmap_mode=mmap_mode, meta=meta, deserialize=deserialize) # This is the like EmbedStoreLegacy, but using serialization V2
+            self._backend = EmbedStorePython(
+                urlpath,
+                mode,
+                cparams,
+                dparams,
+                storage,
+                chunksize,
+                _from_schunk,
+                mmap_mode=mmap_mode,
+                meta=meta,
+                deserialize=deserialize,
+            )  # This is the like EmbedStoreLegacy, but using serialization V2
         else:
             raise ValueError("_serialize_version must be either 1 or 2")
 
     def __setitem__(self, key: str, value: blosc2.Array | blosc2.SChunk) -> None:
         self._backend.__setitem__(key, value)
 
-    def __getitem__(self, key: str) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
+    def __getitem__(
+        self, key: str
+    ) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
         return self._backend.__getitem__(key)
 
     def __delitem__(self, key: str) -> None:
@@ -725,7 +811,9 @@ class EmbedStore:
     def values(self) -> Iterator[blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]:
         return self._backend.values()
 
-    def items(self) -> Iterator[tuple[str, blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]]:
+    def items(
+        self,
+    ) -> Iterator[tuple[str, blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]]:
         return self._backend.items()
 
     def to_cframe(self):
@@ -767,25 +855,26 @@ class EmbedStore:
     def _store(self):
         return self._backend._store
 
+
 def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = "safe", **kwargs):
     """
-        Deserialize a CFrame to an EmbedStore object.
+    Deserialize a CFrame to an EmbedStore object.
 
-        Parameters
-        ----------
-        cframe : bytes
-            CFrame data to deserialize.
-        copy : bool, optional
-            If True, copy the data. Default is False.
-        deserialize: str
-            Deserialize mode
-        **kwargs:
-            Thought for _c_api and _serialize_version
+    Parameters
+    ----------
+    cframe : bytes
+        CFrame data to deserialize.
+    copy : bool, optional
+        If True, copy the data. Default is False.
+    deserialize: str
+        Deserialize mode
+    **kwargs:
+        Thought for _c_api and _serialize_version
 
-        Returns
-        -------
-        estore : EmbedStore
-            The deserialized EmbedStore object.
+    Returns
+    -------
+    estore : EmbedStore
+        The deserialized EmbedStore object.
     """
     schunk = blosc2.schunk_from_cframe(cframe, copy=copy, deserialize=deserialize)
     return EmbedStore(_from_schunk=schunk, deserialize=deserialize, **kwargs)

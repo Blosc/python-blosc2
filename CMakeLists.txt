@@ -94,13 +94,11 @@ add_custom_command(
   VERBATIM)
 
 add_custom_command(
-  OUTPUT embed_store_ext.c
+  OUTPUT stores_ext.c
   COMMAND Python::Interpreter -m cython
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/embed_store_ext.pyx" --output-file embed_store_ext.c
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/embed_store_ext.pyx"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/embed_store_ext.pxd"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx" --output-file stores_ext.c
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx"
   VERBATIM)
 
 # ...and add it to the target
@@ -117,15 +115,15 @@ Python_add_library(utf8_ext MODULE ${B2_SABI} WITH_SOABI utf8_ext.c)
 # explicitly since numpy/*.h otherwise targets an older API version by
 # default for source compatibility.
 target_compile_definitions(utf8_ext PRIVATE NPY_TARGET_VERSION=NPY_2_0_API_VERSION)
-Python_add_library(embed_store_ext MODULE ${B2_SABI} WITH_SOABI embed_store_ext.c)
+Python_add_library(stores_ext MODULE ${B2_SABI} WITH_SOABI stores_ext.c)
 
 # We need to link against NumPy
 target_link_libraries(blosc2_ext PRIVATE Python::NumPy)
 target_link_libraries(indexing_ext PRIVATE Python::NumPy)
 target_link_libraries(groupby_ext PRIVATE Python::NumPy)
 target_link_libraries(utf8_ext PRIVATE Python::NumPy)
-target_link_libraries(embed_store_ext PRIVATE Python::NumPy)
-target_include_directories(embed_store_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2
+target_link_libraries(stores_ext PRIVATE Python::NumPy)
+target_include_directories(stores_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2
     $<TARGET_PROPERTY:miniexpr_static,INTERFACE_INCLUDE_DIRECTORIES>
 )
 
@@ -248,7 +246,7 @@ if(USE_SYSTEM_BLOSC2)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(Blosc2 REQUIRED IMPORTED_TARGET blosc2>=${BLOSC2_MIN_VERSION})
     target_link_libraries(blosc2_ext PRIVATE PkgConfig::Blosc2)
-    target_link_libraries(embed_store_ext PRIVATE PkgConfig::Blosc2)
+    target_link_libraries(stores_ext PRIVATE PkgConfig::Blosc2)
 else()
     set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
     set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
@@ -276,7 +274,7 @@ else()
     FetchContent_MakeAvailable(blosc2)
     include_directories("${blosc2_SOURCE_DIR}/include")
     target_link_libraries(blosc2_ext PRIVATE blosc2_static)
-    target_link_libraries(embed_store_ext PRIVATE blosc2_static)
+    target_link_libraries(stores_ext PRIVATE blosc2_static)
 
     # scikit-build-core's wheel writer follows symlinks, so each of the three
     # names C-Blosc2 installs for the shared library (the VERSION real file
@@ -336,7 +334,7 @@ endif()
 
 # Python extension -> site-packages/blosc2
 install(
-  TARGETS blosc2_ext indexing_ext groupby_ext utf8_ext embed_store_ext
+  TARGETS blosc2_ext indexing_ext groupby_ext utf8_ext stores_ext
   LIBRARY DESTINATION ${SKBUILD_PLATLIB_DIR}/blosc2
 )
 

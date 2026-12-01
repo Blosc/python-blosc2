@@ -206,7 +206,6 @@ cdef class EmbedStore:
 
         cdef b2_es_open_mode open_mode = <b2_es_open_mode> to_open_mode(mode)
         cdef bytes encoded_urlpath = urlpath.encode("utf-8")
-        #print(f"EmbedStore.init_open(urlpath='{urlpath}', open_mode='{open_mode}', mode='{mode}', mmap_mode='{mmap_mode}')")
         cdef blosc2_io io
         cdef blosc2_stdio_mmap* mmap_file = NULL
         if mmap_mode is None:
@@ -235,13 +234,6 @@ cdef class EmbedStore:
                 if io.params != NULL:
                     free(io.params)
                 raise # Propagate the exception
-
-    #def init_from_schunk(self, schunk: SChunk):
-    #    cdef blosc2_schunk* backing_schunk = <blosc2_schunk*> schunk.schunk
-    #    if backing_schunk.contiguous is False:
-    #        raise ValueError("The _from_schunk must be contiguous. This stucture stores data in a signle inode")
-    #    self.owned = schunk
-    #    check_no_error( blosc2_embed_store_from_schunk(&self.estore, backing_schunk, False) )
 
     def version(self):
         cdef int rc = blosc2_embed_store_get_version(self.estore)
