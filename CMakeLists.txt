@@ -97,7 +97,7 @@ add_custom_command(
   OUTPUT stores_ext.c
   COMMAND Python::Interpreter -m cython
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx" --output-file stores_ext.c
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
   VERBATIM)
 

@@ -2865,6 +2865,10 @@ cdef _check_dparams(blosc2_dparams* dparams, blosc2_cparams* cparams=NULL):
 
 
 cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
+    # Start from the C defaults so that every field (including ones this binding does not
+    # know about, like the wrapper codec `compcode2`) is initialized before we override the
+    # ones we do support.  Leaving a field unset passes stack garbage to blosc2_create_cctx.
+    memcpy(cparams, &BLOSC2_CPARAMS_DEFAULTS, sizeof(BLOSC2_CPARAMS_DEFAULTS))
     if "compcode" in kwargs:
         raise NameError("`compcode` has been renamed to `codec`. Please go update your code.")
     if "shuffle" in kwargs:

@@ -260,7 +260,7 @@ cdef class EmbedStore:
     cdef _set_schunk(self, key, blosc2_schunk* schunk):
         cdef bytes encoded_key = key.encode("utf-8")
         cdef blosc2_store_value value
-        value.tag = BLOSC2_STORE_VALUE_REMOTE
+        value.tag = BLOSC2_STORE_VALUE_SCHUNK
         value.schunk = schunk
         check_no_error( blosc2_embed_store_set(self.estore, encoded_key, &value), f"Could not set element with key {key}" )
 

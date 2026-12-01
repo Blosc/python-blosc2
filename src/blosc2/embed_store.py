@@ -624,6 +624,7 @@ class EmbedStoreC(stores_ext.EmbedStore):
         value = super().get(key)
         if value is None:
             raise KeyError(f"There is no element associated with key {key}")
+        return value
 
     def __setitem__(self, key: str, value: Any):
         super().set(key, value)  # If this fails an exception is thrown
