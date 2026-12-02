@@ -270,6 +270,7 @@ def test_compressed_reduction_capability_and_route_preference(monkeypatch, filte
 
 
 @pytest.mark.allow_compat_fallback
+@requires_compressed_prefilter_sink
 def test_bytedelta_storage_execution_failure_never_replays(monkeypatch):
     monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 500_000)
     array = blosc2.asarray(
