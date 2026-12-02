@@ -184,7 +184,7 @@ static void b2_exec_fill_plan_info(b2_exec_info *out, const b2nd_plan_info_t *in
     out->has_jit = info->has_jit ? 1 : 0;
     out->fp_mode = info->fp_mode;
     out->math_backend = info->math_backend;
-    out->sleef_accuracy = info->sleef_accuracy;
+    out->sleef_accuracy = info->math_accuracy;
     out->plan_metadata_bytes = info->plan_metadata_bytes;
     out->has_axes = info->has_axes ? 1 : 0;
     out->naxes = info->naxes;
@@ -363,7 +363,7 @@ static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size
 
 static int b2_exec_schedule_describe(const void *schedule, b2_exec_info *out) {
     b2nd_schedule_info_t info = B2ND_SCHEDULE_INFO_INITIALIZER;
-    b2nd_exec_status_t st = b2nd_schedule_describe((const b2nd_schedule_t *)schedule, &info, NULL, 0);
+    b2nd_exec_status_t st = b2nd_schedule_describe((const b2nd_schedule_t *)schedule, &info);
     if (st == B2ND_EXEC_SUCCESS) {
         b2_exec_fill_schedule_info(out, &info);
     }
@@ -508,7 +508,7 @@ static void b2_exec_init_view_output(const b2_exec_output_view *output, size_t s
 static int b2_exec_init_buffer_output(const void *schedule, void *output, size_t output_bytes,
                                       b2nd_output_t *out_op) {
     b2nd_schedule_info_t sinfo = B2ND_SCHEDULE_INFO_INITIALIZER;
-    if (b2nd_schedule_describe((const b2nd_schedule_t *)schedule, &sinfo, NULL, 0) != B2ND_EXEC_SUCCESS) {
+    if (b2nd_schedule_describe((const b2nd_schedule_t *)schedule, &sinfo) != B2ND_EXEC_SUCCESS) {
         return ME_ERR_INVALID_ARG;
     }
     if (!sinfo.output_itemsize || sinfo.output_ndim > B2ND_EXEC_MAX_RANK) {
@@ -751,8 +751,8 @@ static int b2_exec_prepare_borrowed_common(const me_kernel *kernel, int reducer,
         return ME_ERR_UNSUPPORTED;
     }
     me_kernel *borrowed = (me_kernel *)kernel;
-    b2nd_exec_reduce_opts_t ropts = B2ND_EXEC_REDUCE_OPTS_INITIALIZER;
-    const b2nd_exec_reduce_opts_t *ropts_ptr = NULL;
+    b2nd_exec_reduce_options_t ropts = B2ND_EXEC_REDUCE_OPTIONS_INITIALIZER;
+    const b2nd_exec_reduce_options_t *ropts_ptr = NULL;
     if (reducer != 0 || opts != NULL) {
         ropts.reduction = (b2nd_reduction_kind_t)reducer;
         if (opts) {

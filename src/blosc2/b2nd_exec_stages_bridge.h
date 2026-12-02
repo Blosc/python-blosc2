@@ -160,20 +160,18 @@ static int b2_st_stage(const void *schedule, size_t stage, b2_st_info *out) {
     if (!schedule || !out || stage >= B2ND_EXEC_MAX_STAGES) {
         return ME_ERR_INVALID_ARG;
     }
+    b2nd_stage_info_t st_info = B2ND_STAGE_INFO_INITIALIZER;
+    b2nd_plan_info_t pinfo = B2ND_PLAN_INFO_INITIALIZER;
     b2nd_schedule_info_t sinfo = B2ND_SCHEDULE_INFO_INITIALIZER;
-    b2nd_stage_info_t stages[B2ND_EXEC_MAX_STAGES];
-    for (size_t i = 0; i <= stage; i++) {
-        stages[i] = (b2nd_stage_info_t)B2ND_STAGE_INFO_INITIALIZER;
-    }
-    if (b2nd_schedule_describe((const b2nd_schedule_t *)schedule, &sinfo, stages, stage + 1) != B2ND_EXEC_SUCCESS ||
-        stage >= sinfo.nstages) {
+    if (b2nd_schedule_describe_stage((const b2nd_schedule_t *)schedule, stage,
+                                     &st_info, &pinfo, &sinfo) != B2ND_EXEC_SUCCESS) {
         return ME_ERR_INVALID_ARG;
     }
-    b2_exec_fill_plan_info(&out->info, &stages[stage].plan);
-    b2_exec_fill_schedule_info(&out->info, &stages[stage].schedule);
-    out->node = stages[stage].node;
-    out->last_consumer = stages[stage].last_consumer;
-    out->output_bytes = stages[stage].output_bytes;
+    b2_exec_fill_plan_info(&out->info, &pinfo);
+    b2_exec_fill_schedule_info(&out->info, &sinfo);
+    out->node = st_info.node;
+    out->last_consumer = st_info.last_consumer;
+    out->output_bytes = st_info.output_bytes;
     return 0;
 }
 

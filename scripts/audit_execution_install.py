@@ -16,7 +16,7 @@ def audit(prefix, results, numerical, wasm=False):
     companion = list(prefix.rglob("b2nd_exec_kernel.h"))
     assert bool(companion) == numerical, companion
     public = set(re.findall(r"BLOSC_EXPORT\s+\w+\s+(b2nd_\w+)\s*\(", header.read_text()))
-    assert len(public) == 14, sorted(public)
+    assert len(public) == 15, sorted(public)
     libraries = [
         p
         for p in prefix.rglob("*")
