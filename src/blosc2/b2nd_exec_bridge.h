@@ -751,8 +751,8 @@ static int b2_exec_prepare_borrowed_common(const me_kernel *kernel, int reducer,
         return ME_ERR_UNSUPPORTED;
     }
     me_kernel *borrowed = (me_kernel *)kernel;
-    b2nd_exec_reduce_options_t ropts = B2ND_EXEC_REDUCE_OPTIONS_INITIALIZER;
-    const b2nd_exec_reduce_options_t *ropts_ptr = NULL;
+    b2nd_reduce_options_t ropts = B2ND_REDUCE_OPTIONS_INITIALIZER;
+    const b2nd_reduce_options_t *ropts_ptr = NULL;
     if (reducer != 0 || opts != NULL) {
         ropts.reduction = (b2nd_reduction_kind_t)reducer;
         if (opts) {
