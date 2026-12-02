@@ -4884,6 +4884,7 @@ cdef _one_thread_for_python_callbacks(blosc2_schunk *sc):
 
 
 cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
+    memcpy(cparams, &BLOSC2_CPARAMS_DEFAULTS, sizeof(BLOSC2_CPARAMS_DEFAULTS))
     if "compcode" in kwargs:
         raise NameError("`compcode` has been renamed to `codec`. Please go update your code.")
     if "shuffle" in kwargs:
