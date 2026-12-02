@@ -15,6 +15,7 @@ the storage format, the key map and the backing SChunk are owned by the C layer.
 
 from __future__ import annotations
 
+import abc
 import copy
 import os
 import struct
@@ -53,8 +54,7 @@ class EmbedStorePythonBackend:
         **kwargs,  # Extra arguments
     ):
         """Initialize EmbedStore."""
-        _serialize_version = kwargs.get("_serialize_version", 1)
-        del kwargs["_serialize_version"]
+        _serialize_version = kwargs.pop("_serialize_version", 1)
 
         self._with_context = False
         self._embed_map_saver: Callable[[], None]
@@ -430,67 +430,15 @@ class EmbedStorePythonBackend:
 
 
 class EmbedStoreLegacy(EmbedStorePythonBackend):
-    def __init__(
-        self,
-        urlpath: str | None = None,
-        mode: str = "a",
-        cparams: blosc2.CParams | None = None,
-        dparams: blosc2.DParams | None = None,
-        storage: blosc2.Storage | None = None,
-        chunksize: int | None = 2**13,
-        _from_schunk: blosc2.SChunk | None = None,
-        *,
-        mmap_mode: str | None = None,
-        meta: dict | None = None,
-        deserialize: str | None = None,
-        **kwargs,
-    ):
-        super().__init__(
-            urlpath,
-            mode,
-            cparams,
-            dparams,
-            storage,
-            chunksize,
-            _from_schunk,
-            mmap_mode=mmap_mode,
-            meta=meta,
-            deserialize=deserialize,
-            _serialize_version=1,
-            **kwargs,
-        )
+    def __init__(self, *args, **kwargs):
+        kwargs["_serialize_version"] = 1
+        super().__init__(*args, **kwargs)
 
 
 class EmbedStorePython(EmbedStorePythonBackend):
-    def __init__(
-        self,
-        urlpath: str | None = None,
-        mode: str = "a",
-        cparams: blosc2.CParams | None = None,
-        dparams: blosc2.DParams | None = None,
-        storage: blosc2.Storage | None = None,
-        chunksize: int | None = 2**13,
-        _from_schunk: blosc2.SChunk | None = None,
-        *,
-        mmap_mode: str | None = None,
-        meta: dict | None = None,
-        deserialize: str | None = None,
-        **kwargs,
-    ):
-        super().__init__(
-            urlpath,
-            mode,
-            cparams,
-            dparams,
-            storage,
-            chunksize,
-            _from_schunk,
-            mmap_mode=mmap_mode,
-            meta=meta,
-            deserialize=deserialize,
-            _serialize_version=2,
-            **kwargs,
-        )
+    def __init__(self, *args, **kwargs):
+        kwargs["_serialize_version"] = 2
+        super().__init__(*args, **kwargs)
 
 
 class CWrapMeta(Mapping):
@@ -689,183 +637,38 @@ class EmbedStoreC(stores_ext.EmbedStore):
         return False  # Propagate any exception thrown y self.flush()
 
 
-class EmbedStore:
-    def __init__(
-        self,
-        urlpath: str | None = None,
-        mode: str = "a",
-        cparams: blosc2.CParams | None = None,
-        dparams: blosc2.DParams | None = None,
-        storage: blosc2.Storage | None = None,
-        chunksize: int | None = 2**13,
-        _from_schunk: blosc2.SChunk | None = None,
-        *,
-        mmap_mode: str | None = None,
-        meta: dict | None = None,
-        deserialize: str | None = None,
-        **kwargs,
-    ):
-        _c_api = kwargs.get("_c_api", False)
-        _serialize_version = kwargs.get("_serialize_version", 1)
-        # This is a workaround to prevemt the C implementation to take ownership of the _from_schunk
-        if _from_schunk is not None:
-            if _c_api:
-                self._backend = EmbedStorePython(
-                    urlpath,
-                    mode,
-                    cparams,
-                    dparams,
-                    storage,
-                    chunksize,
-                    _from_schunk,
-                    mmap_mode=mmap_mode,
-                    meta=meta,
-                    deserialize=deserialize,
-                )  # This is the like EmbedStoreLegacy, but using serialization V2
-            elif _serialize_version == 1:
-                self._backend = EmbedStoreLegacy(
-                    urlpath,
-                    mode,
-                    cparams,
-                    dparams,
-                    storage,
-                    chunksize,
-                    _from_schunk,
-                    mmap_mode=mmap_mode,
-                    meta=meta,
-                    deserialize=deserialize,
-                )  # This conserves the prevous serialization method
-            else:
-                self._backend = EmbedStorePython(
-                    urlpath,
-                    mode,
-                    cparams,
-                    dparams,
-                    storage,
-                    chunksize,
-                    _from_schunk,
-                    mmap_mode=mmap_mode,
-                    meta=meta,
-                    deserialize=deserialize,
-                )  # This is the like EmbedStoreLegacy, but using serialization V2
-        elif _c_api:
-            self._backend = EmbedStoreC(
-                urlpath,
-                mode,
-                cparams,
-                dparams,
-                storage,
-                chunksize,
-                _from_schunk,
-                mmap_mode=mmap_mode,
-                meta=meta,
-                deserialize=deserialize,
-            )
-        elif _serialize_version == 1:
-            self._backend = EmbedStoreLegacy(
-                urlpath,
-                mode,
-                cparams,
-                dparams,
-                storage,
-                chunksize,
-                _from_schunk,
-                mmap_mode=mmap_mode,
-                meta=meta,
-                deserialize=deserialize,
-            )  # This conserves the prevous serialization method
-        elif _serialize_version == 2:
-            self._backend = EmbedStorePython(
-                urlpath,
-                mode,
-                cparams,
-                dparams,
-                storage,
-                chunksize,
-                _from_schunk,
-                mmap_mode=mmap_mode,
-                meta=meta,
-                deserialize=deserialize,
-            )  # This is the like EmbedStoreLegacy, but using serialization V2
-        else:
-            raise ValueError("_serialize_version must be either 1 or 2")
+class EmbedStore(EmbedStorePythonBackend, metaclass=abc.ABCMeta):
+    """Public factory for an embed store.
 
-    def __setitem__(self, key: str, value: blosc2.Array | blosc2.SChunk) -> None:
-        self._backend.__setitem__(key, value)
+    ``EmbedStore(...)`` builds a :class:`EmbedStoreC` (the C-backed implementation) when
+    ``_c_api=True``, and the Python implementation otherwise.  ``EmbedStoreC`` is registered
+    as a virtual subclass, so ``isinstance(store, EmbedStore)`` is true for both backends.
+    """
 
-    def __getitem__(
-        self, key: str
-    ) -> blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray:
-        return self._backend.__getitem__(key)
+    def __new__(cls, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
+        # `_c_api`/`_serialize_version` are captured here so they are never forwarded to a
+        # backend's __init__ (the C backend takes neither).
+        # `_from_schunk` always uses the Python backend: the C one does not adopt a
+        # caller-owned SChunk yet (see the TODO in EmbedStoreC.__init__).
+        if cls is EmbedStore and _c_api and kwargs.get("_from_schunk") is None:
+            # Build the C backend in full: calling it runs its cdef __cinit__ (and __init__)
+            # exactly once.  The virtual-subclass registration makes isinstance() true, but
+            # CPython's type_call() uses the real MRO (PyObject_TypeCheck), which does not
+            # count virtual subclasses, so __init__ is not invoked a second time.
+            return EmbedStoreC(*args, **kwargs)
+        return super().__new__(cls)
 
-    def __delitem__(self, key: str) -> None:
-        self._backend.__delitem__(key)
+    def __init__(self, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
+        if _c_api and kwargs.get("_from_schunk") is not None:
+            # The C backend serializes metadata in the v2 layout, so rehydrating it through
+            # the Python backend must use v2 (the C backend still cannot adopt a caller-owned
+            # SChunk).  This mirrors the previous factory's `_c_api` + `_from_schunk` branch.
+            _serialize_version = 2
+        # Only reached for the Python backend (the factory already consumed `_c_api`).
+        super().__init__(*args, _serialize_version=_serialize_version, **kwargs)
 
-    def __contains__(self, key: str) -> bool:
-        return self._backend.__contains__(key)
 
-    def __len__(self) -> int:
-        return self._backend.__len__()
-
-    def __iter__(self) -> Iterator[str]:
-        return self._backend.__iter__()
-
-    def keys(self) -> KeysView[str]:
-        return self._backend.keys()
-
-    def values(self) -> Iterator[blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]:
-        return self._backend.values()
-
-    def items(
-        self,
-    ) -> Iterator[tuple[str, blosc2.NDArray | blosc2.SChunk | blosc2.ObjectArray | blosc2.BatchArray]]:
-        return self._backend.items()
-
-    def to_cframe(self):
-        return self._backend.to_cframe()
-
-    def __enter__(self):
-        self._backend.__enter__()
-        return self
-
-    def __exit__(self, exc_type, exc_val, exc_tb):
-        self._backend.__exit__(exc_type, exc_val, exc_tb)
-        return False
-
-    @property
-    def urlpath(self):
-        return self._backend.urlpath
-
-    @property
-    def storage(self):
-        return self._backend.storage
-
-    @property
-    def cparams(self):
-        return self._backend.cparams
-
-    @property
-    def dparams(self):
-        return self._backend.dparams
-
-    @property
-    def mode(self):
-        return self._backend.mode
-
-    @property
-    def mmap_mode(self):
-        return self._backend.mmap_mode
-
-    @property
-    def _store(self):
-        return self._backend._store
-
-    @property
-    def _backing_schunk(self):
-        return self._backend._backing_schunk
-
-    def _write_bracket(self):
-        return self._backend._write_bracket()
+EmbedStore.register(EmbedStoreC)
 
 
 def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = "safe", **kwargs):
