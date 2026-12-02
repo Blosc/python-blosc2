@@ -41,7 +41,7 @@ def test_pairwise_storage_and_thread_invariance(automatic_pairwise, dtype, mappe
             assert result.shape == ()
             assert result.dtype == np.dtype(dtype)
             report = expr._native_execution_report
-            assert report["route"] == "parallel-prefilter-pairwise-sum"
+            assert report["route"] == "c-blosc2-typed-storage"
             assert report["summation"] == "fixed-pairwise"
             assert report["identity_map_skipped"] == (not mapped)
             assert report["input_materialization_bytes"] == 0
@@ -62,24 +62,22 @@ def test_pairwise_large_accumulator(automatic_pairwise):
         result = expr.sum(keepdims=keepdims)
         assert result.shape == ((1,) if keepdims else ())
         assert result == float(expected)
-        assert expr._native_execution_report["route"] == "parallel-prefilter-pairwise-sum"
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
 def test_pairwise_execution_failure_never_replays(automatic_pairwise, monkeypatch):
     from blosc2 import native_graph
+    from blosc2.typed_graph import TypedGraphSchedule
 
     arr = blosc2.arange(10000, dtype="float64", chunks=(1000,), blocks=(100,))
-    original = blosc2.NDArray._execute_menudet_prefilter
 
     def fail(self, *args, **kwargs):
-        if kwargs.get("pairwise_sum"):
-            raise RuntimeError("pairwise execution probe")
-        return original(self, *args, **kwargs)
+        raise RuntimeError("pairwise execution probe")
 
     def no_legacy(*args, **kwargs):
         pytest.fail("Execution failures must not replay legacy reductions")
 
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", fail)
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", fail)
     monkeypatch.setattr(native_graph, "evaluate_graph_sources", no_legacy)
     with pytest.raises(RuntimeError, match="pairwise execution probe"):
         arr.sum()
@@ -97,7 +95,7 @@ def test_pairwise_merge_fp_flags(automatic_pairwise, invalid):
     result = expr.sum()
     assert np.isnan(result) if invalid else np.isinf(result)
     report = expr._native_execution_report
-    assert report["route"] == "parallel-prefilter-pairwise-sum"
+    assert report["route"] == "c-blosc2-typed-storage"
     assert report["identity_map_skipped"]
     if report["fp_supported"]:
         assert report["fp_flags"] & (1 if invalid else 4)

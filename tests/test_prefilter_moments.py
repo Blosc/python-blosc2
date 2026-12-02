@@ -132,7 +132,8 @@ def test_mean_uses_accelerated_sum(monkeypatch):
     assert result.shape == (1,)
     assert result.dtype == np.dtype("float32")
     np.testing.assert_allclose(result, values.mean())
-    assert expr._native_execution_report["route"] == "parallel-prefilter-pairwise-sum"
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    assert expr._native_execution_report["summation"] == "fixed-pairwise"
 
 
 @pytest.mark.parametrize("gate", ["dtype", "axis", "accuracy", "scratch"])

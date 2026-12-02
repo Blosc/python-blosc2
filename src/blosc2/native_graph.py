@@ -1170,13 +1170,7 @@ def _compressed_execution_layout(plan, inputs, shape, *, reduction=True):
         return None
     if first.blocks[0] > 65536:
         return None
-    if workers < 2 and not (
-        reduction
-        and (
-            op in PREFILTER_GRAPH_REDUCERS
-            or (op == "sum" and _pairwise_prefilter_kernel(plan, inputs, shape) is not None)
-        )
-    ):
+    if workers < 2 and not (reduction and op in PREFILTER_GRAPH_REDUCERS):
         return None
     return first, workers, op
 
@@ -1187,31 +1181,6 @@ def _reduction_prefilter_artifact(plan):
         return artifact
     fallback = getattr(plan._handle, "_prefilter_artifact", None)
     return None if fallback is None else fallback()
-
-
-def _pairwise_prefilter_kernel(plan, inputs, shape):
-    """Metadata-only admission; execution failures must never replay another route."""
-    import blosc2
-
-    if not getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)():
-        return None
-    first = next(value for value in inputs.values() if type(value) is blosc2.NDArray)
-    if len(shape) != 1 or first.chunks[0] % first.blocks[0]:
-        return None
-    artifact = _reduction_prefilter_artifact(plan)
-    if artifact is None:
-        return None
-    signature = artifact.descriptor_info()
-    dtype = signature["output_dtype"]
-    if dtype not in (np.dtype("float32"), np.dtype("float64")) or set(signature["inputs"]) != set(inputs):
-        return None
-    if not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible(inputs, allow_numpy=True, output_dtype=dtype):
-        return None
-    schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in inputs.items()})
-    info = schedule.info()
-    if info["dtype"] != dtype:
-        return None
-    return artifact, info["shape"]
 
 
 def _prefilter_graph_reduction(plan, inputs, shape, op, first):
@@ -1487,22 +1456,6 @@ def _parallel_compressed_reduction(plan, inputs, shape, tile_items):
     if layout is None:
         return None
     first, workers, op = layout
-    pairwise = _pairwise_prefilter_kernel(plan, inputs, shape) if op == "sum" else None
-    if pairwise is not None:
-        artifact, result_shape = pairwise
-        result = np.empty((), dtype=artifact.descriptor_info()["output_dtype"])
-        result, report = artifact.evaluate_prefilter(
-            inputs, _reduction_op="sum", _reduction_out=result, _pairwise_sum=True
-        )
-        jit = plan.info()["has_jit"]
-        report.update(
-            route="parallel-prefilter-pairwise-sum",
-            stages=1,
-            jit_stages=int(jit),
-            interpreter_stages=int(not jit),
-            input_materialization_bytes=0,
-        )
-        return result.reshape(result_shape), report
     if op in PREFILTER_GRAPH_REDUCERS:
         reduced = _prefilter_graph_reduction(plan, inputs, shape, op, first)
         if reduced is not None:
@@ -2466,40 +2419,39 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     full_selection = not selection or all(
         isinstance(s, slice) and s.indices(n) == (0, n, 1) for s, n in zip(selection, shape, strict=True)
     )
-    # Decoder capability must not force a serial sum when the existing fixed
-    # pairwise prefilter can preserve its qualified summation contract in
-    # parallel. These are metadata-only checks; execution errors never replay.
-    prefer_pairwise = (
+    red_info = plan.reduction_info() or {}
+    pinfo = plan.info()
+    use_pairwise = (
         typed
         and compressed
         and reduction
-        and not selection
-        and parallel_reductions
-        and not plan.partitionable
-        and (plan.reduction_info() or {}).get("op") == "sum"
-        and _compressed_execution_layout(plan, inputs, shape) is not None
-        and _pairwise_prefilter_kernel(plan, inputs, shape) is not None
+        and plan.stages == 1
+        and red_info.get("op") == "sum"
+        and not red_info.get("has_where")
+        and not red_info.get("axes")
+        and pinfo.get("dtype") in (np.dtype("float32"), np.dtype("float64"))
+        and pinfo.get("map_dtype", pinfo.get("dtype")) == pinfo.get("dtype")
     )
     typed_result = None
     if (
         typed
         and full_selection
         and storage_ok
-        and not prefer_pairwise
         and not (compressed and plan.stages > 1)
     ):
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
         count = math.prod(shape)
+        can_parallel = plan.partitionable or use_pairwise
         workers = (
             max(1, min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS))
-            if parallel_reductions and plan.partitionable and plan.stages == 1 and not blosc2.IS_WASM
+            if parallel_reductions and can_parallel and plan.stages == 1 and not blosc2.IS_WASM
             else 1
         )
         # Account for mapped and worst-case gathered widths together. Decode
         # buffers have their own native cap and must not consume this allowance.
         budget = 64 * 1024 * 1024
-        width = np.dtype(plan.info().get("map_dtype", schedule.info()["dtype"])).itemsize
+        width = np.dtype(pinfo.get("map_dtype", schedule.info()["dtype"])).itemsize
         width += sum(value.dtype.itemsize for value in inputs.values())
         target = 4096 if compressed or reduction else 65536
         tile = (
@@ -2507,8 +2459,17 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
             if tile_items == 1024
             else tile_items
         )
+        if use_pairwise and workers > 1:
+            # Parallel pairwise sum requires tile_items = (2^k) * 128.
+            max_tile = min(target, max(128, budget // workers // width))
+            pw_tile = 128
+            while pw_tile * 2 <= max_tile and pw_tile * 2 <= count:
+                pw_tile *= 2
+            tile = pw_tile
         schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in inputs.items()}, tile
+            {name: (value.dtype, value.shape) for name, value in inputs.items()},
+            tile,
+            pairwise_sum=use_pairwise,
         )
         if compressed:
             typed_result = schedule.execute_arrays(
@@ -2527,6 +2488,10 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
             output_copy_bytes=0,
             output_zero_fill_bytes=0,
         )
+        if use_pairwise:
+            report["summation"] = "fixed-pairwise"
+            report["identity_map_skipped"] = bool(pinfo.get("identity", False))
+            report["input_materialization_bytes"] = 0
         if compressed:
             report.update(
                 maximum_reader_items=tile if report.get("decodes", 0) else 0,

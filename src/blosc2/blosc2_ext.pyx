@@ -1384,20 +1384,11 @@ cdef struct menudet_prefilter_worker:
 
 
 cdef extern from "pairwise_sum_bridge.h":
-    enum:
-        B2_PAIRWISE_LEAF_ITEMS
-    ctypedef struct b2_pairwise_state:
-        pass
     ctypedef struct b2_fp_env:
         pass
     int b2_fp_hold(b2_fp_env *) noexcept nogil
     int b2_fp_restore(const b2_fp_env *) noexcept nogil
     int b2_pairwise_available() noexcept nogil
-    int b2_pairwise_init(b2_pairwise_state *, me_dtype) noexcept nogil
-    int b2_pairwise_update(b2_pairwise_state *, const void *, size_t) noexcept nogil
-    int b2_pairwise_append(b2_pairwise_state *, const void *, size_t) noexcept nogil
-    int b2_pairwise_leaves(me_dtype, const void *, size_t, void *, size_t) noexcept nogil
-    int b2_pairwise_finish(b2_pairwise_state *, void *) noexcept nogil
     unsigned b2_pairwise_flags() noexcept nogil
     void b2_pairwise_clear_flags() noexcept nogil
 
@@ -1424,13 +1415,8 @@ cdef struct menudet_prefilter_state:
     int reduction_src_type
     int reduction_acc_type
     int reduction_acc_itemsize
-    bint pairwise_sum
     bint identity_map
     int64_t *arg_indices
-    uint8_t *sum_leaves
-    uint8_t *sum_fragments
-    int64_t sum_leaf_origin
-    int64_t sum_fragment_items
     const uint8_t *candidate_blocks
     int64_t candidate_blocks_len
     const uint8_t *numpy_inputs[128]
@@ -1482,30 +1468,6 @@ cdef extern from "fenv.h":
         pass
     int feholdexcept(fenv_t *) noexcept nogil
     int fesetenv(const fenv_t *) noexcept nogil
-
-
-@cython.cdivision(True)
-cdef int pairwise_store_block(menudet_prefilter_state *state, const uint8_t *values,
-                              int64_t origin, int64_t count, int64_t block,
-                              int itemsize) noexcept nogil:
-    cdef int64_t prefix = min(count, (B2_PAIRWISE_LEAF_ITEMS - origin % B2_PAIRWISE_LEAF_ITEMS)
-                             % B2_PAIRWISE_LEAF_ITEMS)
-    cdef int64_t full = (count - prefix) // B2_PAIRWISE_LEAF_ITEMS * B2_PAIRWISE_LEAF_ITEMS
-    cdef int64_t suffix = count - prefix - full
-    cdef int64_t leaf_offset = (origin + prefix) // B2_PAIRWISE_LEAF_ITEMS - state.sum_leaf_origin
-    if prefix:
-        memcpy(state.sum_fragments + block * 2 * state.sum_fragment_items * itemsize,
-               values, prefix * itemsize)
-    if suffix:
-        memcpy(state.sum_fragments + (block * 2 + 1) * state.sum_fragment_items * itemsize,
-               values + (prefix + full) * itemsize, suffix * itemsize)
-    if full:
-        return b2_pairwise_leaves(
-            b2_core_kernel_output(state.artifact) if state.is_core else b2_artifact_output(state.artifact),
-            values + prefix * itemsize, full,
-            state.sum_leaves + leaf_offset * itemsize,
-            full // B2_PAIRWISE_LEAF_ITEMS * itemsize)
-    return 0
 
 
 @cython.cdivision(True)  # see aux_miniexpr()
@@ -1711,7 +1673,7 @@ cdef int menudet_menudet_prefilter(blosc2_prefilter_params *params) noexcept nog
             descriptor.block_origin = &block_origin
             descriptor.block_extent = &block_extent
         # Decoder/postfilter work must not contribute to numerical FP flags.
-        if state.pairwise_sum or state.reduction_output != NULL:
+        if state.reduction_output != NULL:
             b2_pairwise_clear_flags()
         if state.identity_map:
             destination = <void *>worker.bindings[0].data
@@ -1724,10 +1686,7 @@ cdef int menudet_menudet_prefilter(blosc2_prefilter_params *params) noexcept nog
                 rc = b2_artifact_eval_status(state.artifact, worker.bindings, state.ninputs,
                                             destination, &descriptor, 0, &fp, &error)
         if not rc and state.reduction_output != NULL:
-            if state.pairwise_sum:
-                rc = pairwise_store_block(state, <const uint8_t *>destination,
-                                          origin, count, params.nblock, params.output_typesize)
-            elif state.arg_indices != NULL:
+            if state.arg_indices != NULL:
                 rc = b2_argextrema(state.reduction_src_type, destination, count, origin,
                                   state.reduction_op == B2_REDUCE_NATIVE_MIN,
                                   state.reduction_output + block_id * state.reduction_acc_itemsize,
@@ -1741,7 +1700,7 @@ cdef int menudet_menudet_prefilter(blosc2_prefilter_params *params) noexcept nog
                                 ) * state.reduction_acc_itemsize):
                 rc = -4
                 strcpy(error.message, "Menudet prefilter block reduction failed")
-    if state.pairwise_sum or state.reduction_output != NULL:
+    if state.reduction_output != NULL:
         fp.flags |= b2_pairwise_flags()
     if b2_fp_restore(&environment):
         rc = -5
@@ -3357,7 +3316,7 @@ cdef class MenudetArtifactHandle:
     def evaluate_prefilter(self, inputs, out=None, numpy_out=None, _chunk_range=None,
                            _driver_input=None, _nthreads=None, _block_items=None, _diagonal=None,
                            _chunk_indices=None, _reduction_op=None, _reduction_out=None,
-                           _candidate_blocks=None, _prune_chunks=False, _pairwise_sum=False,
+                           _candidate_blocks=None, _prune_chunks=False,
                            _skip_identity=True, _arg_indices=None):
         """Run an artifact through C-Blosc2 scheduling into Blosc2 or NumPy."""
         if not menudet_prefilter_inputs_eligible(
@@ -3392,16 +3351,15 @@ cdef class MenudetArtifactHandle:
             reduction_op = _menudet_reduce_op_code(_reduction_op)
             reduction_src_type = _menudet_reduce_type_code(self.signature_dtype(-1))
             if (type(_reduction_out) is not np.ndarray
-                    or (_reduction_out.shape != () if _pairwise_sum else (
-                        _reduction_out.ndim != 1
-                        or _reduction_out.size != (4 if reduction_op == B2_REDUCE_MOMENTS
-                                                   else (first.size + block_items - 1) // block_items)))
+                    or _reduction_out.ndim != 1
+                    or _reduction_out.size != (4 if reduction_op == B2_REDUCE_MOMENTS
+                                               else (first.size + block_items - 1) // block_items)
                     or not _reduction_out.flags.c_contiguous or not _reduction_out.flags.aligned
                     or not _reduction_out.flags.writeable):
                 raise ValueError("Prefilter reduction output must be a 1-D writable aligned C-contiguous array")
             reduction_acc_type = _menudet_reduce_type_code(_reduction_out.dtype)
             if reduction_op == B2_REDUCE_MOMENTS and (
-                    first.ndim != 1 or first.chunks[0] % first.blocks[0] or _pairwise_sum):
+                    first.ndim != 1 or first.chunks[0] % first.blocks[0]):
                 raise ValueError("Moments prefilters require aligned 1-D chunks")
             if reduction_op == B2_REDUCE_MOMENTS and any(
                     type(value) is np.ndarray and np.shares_memory(_reduction_out, value)
@@ -3421,13 +3379,6 @@ cdef class MenudetArtifactHandle:
                     or not _arg_indices.flags.writeable or _reduction_out.dtype != self.signature_dtype(-1)
                     or np.shares_memory(_arg_indices, _reduction_out)):
                 raise ValueError("Invalid native index reduction buffers")
-        if _pairwise_sum:
-            if (not b2_pairwise_available() or _reduction_op != "sum" or _reduction_out is None
-                    or first.ndim != 1
-                    or first.chunks[0] % first.blocks[0]
-                    or _reduction_out.dtype != self.signature_dtype(-1)
-                    or _reduction_out.dtype not in (np.dtype("float32"), np.dtype("float64"))):
-                raise ValueError("Pairwise prefilters require a matching floating, 1-D full sum")
         identity_map = (
             bool(_skip_identity) and _reduction_out is not None and len(inputs) == 1
             and self._identity_input in inputs and first.dtype == self.signature_dtype(-1)
@@ -3511,7 +3462,7 @@ cdef class MenudetArtifactHandle:
             reduction_out=_reduction_out, reduction_op=reduction_op,
             reduction_src_type=reduction_src_type, reduction_acc_type=reduction_acc_type,
             candidate_blocks=_candidate_blocks, prune_chunks=bool(_prune_chunks),
-            pairwise_sum=bool(_pairwise_sum), identity_map=identity_map, arg_indices=_arg_indices)
+            identity_map=identity_map, arg_indices=_arg_indices)
 
     cdef object _cblosc2_eval_sources(self, inputs, readers, shape, size_t tile_items):
         cdef void *plan = NULL
@@ -9033,7 +8984,7 @@ cdef class NDArray:
                                     np.ndarray reduction_out=None, int reduction_op=0,
                                     int reduction_src_type=-1, int reduction_acc_type=-1,
                                     np.ndarray candidate_blocks=None, bint prune_chunks=False,
-                                    bint pairwise_sum=False, bint identity_map=False,
+                                    bint identity_map=False,
                                     np.ndarray arg_indices=None):
         cdef menudet_prefilter_state state
         cdef menudet_prefilter_worker *worker
@@ -9049,9 +9000,6 @@ cdef class NDArray:
         cdef int64_t begin = 0, end = self.array.sc.nchunks
         cdef bint disposable_sink = numpy_out is not None or reduction_out is not None
         cdef bint has_candidate
-        cdef b2_pairwise_state sum_state
-        cdef np.ndarray sum_leaves, sum_fragments
-        cdef int64_t sum_origin, sum_count, sum_prefix, sum_full, sum_suffix, sum_block
         cdef b2_fp_env sum_environment
         cdef np.ndarray moments_partials = None
         cdef double moments_state[4]
@@ -9108,22 +9056,8 @@ cdef class NDArray:
                 state.reduction_output = <uint8_t *>moments_partials.data
             else:
                 state.reduction_output = <uint8_t *>reduction_out.data
-        state.pairwise_sum = pairwise_sum
         state.identity_map = identity_map
         state.arg_indices = <int64_t *>arg_indices.data if arg_indices is not None else NULL
-        if pairwise_sum:
-            rc = b2_pairwise_init(&sum_state, kernel._native_output())
-            if rc:
-                raise ValueError("Cannot initialize native pairwise summation")
-            sum_leaves = np.empty(
-                (state.chunk_items + B2_PAIRWISE_LEAF_ITEMS - 1) // B2_PAIRWISE_LEAF_ITEMS + 1,
-                dtype=reduction_out.dtype)
-            state.sum_fragment_items = min(state.block_items, B2_PAIRWISE_LEAF_ITEMS)
-            sum_fragments = np.empty(
-                (state.chunk_items // state.block_items) * 2 * state.sum_fragment_items,
-                dtype=reduction_out.dtype)
-            state.sum_leaves = <uint8_t *>sum_leaves.data
-            state.sum_fragments = <uint8_t *>sum_fragments.data
         if candidate_blocks is not None:
             state.candidate_blocks = <const uint8_t *>candidate_blocks.data
             state.candidate_blocks_len = candidate_blocks.size
@@ -9188,8 +9122,6 @@ cdef class NDArray:
                 # Reuse the native context and scratch over a full range,
                 # selected compressed chunks, or a NumPy worker's chunk queue.
                 for chunk in (range(begin, end) if chunk_indices is None else chunk_indices):
-                    if pairwise_sum:
-                        state.sum_leaf_origin = chunk * state.chunk_items // B2_PAIRWISE_LEAF_ITEMS
                     if chunk < begin or chunk >= end:
                         raise ValueError("Dynamic prefilter chunk is outside the output domain")
                     if prune_chunks and state.candidate_blocks != NULL:
@@ -9237,62 +9169,7 @@ cdef class NDArray:
                         if state.workers[tid].status:
                             menudet_prefilter_merge(&state)
                             raise_artifact_error(state.status, &state.error)
-                    if pairwise_sum:
-                        if b2_fp_hold(&sum_environment):
-                            raise RuntimeError("Cannot isolate pairwise merge floating environment")
-                        rc = 0
-                        with nogil:
-                            sum_origin = chunk * state.chunk_items
-                            sum_count = min(state.chunk_items, state.size - sum_origin)
-                            if (state.block_items % B2_PAIRWISE_LEAF_ITEMS == 0
-                                    and sum_origin % B2_PAIRWISE_LEAF_ITEMS == 0):
-                                if sum_count > 0:
-                                    sum_full = sum_count // B2_PAIRWISE_LEAF_ITEMS
-                                    sum_suffix = sum_count - sum_full * B2_PAIRWISE_LEAF_ITEMS
-                                    if sum_full:
-                                        rc = b2_pairwise_append(&sum_state, state.sum_leaves, sum_full)
-                                    if not rc and sum_suffix:
-                                        sum_block = (sum_count - 1) // state.block_items
-                                        rc = b2_pairwise_update(&sum_state,
-                                            state.sum_fragments + (
-                                                (sum_block * 2 + 1) * state.sum_fragment_items *
-                                                state.reduction_acc_itemsize),
-                                            sum_suffix)
-                            else:
-                                for sum_block in range(state.chunk_items // state.block_items):
-                                    sum_origin = chunk * state.chunk_items + sum_block * state.block_items
-                                    sum_count = min(state.block_items, state.size - sum_origin)
-                                    if sum_count <= 0:
-                                        break
-                                    sum_prefix = min(sum_count, (
-                                        B2_PAIRWISE_LEAF_ITEMS - sum_origin % B2_PAIRWISE_LEAF_ITEMS
-                                    ) % B2_PAIRWISE_LEAF_ITEMS)
-                                    sum_full = (sum_count - sum_prefix) // B2_PAIRWISE_LEAF_ITEMS
-                                    sum_suffix = sum_count - sum_prefix - sum_full * B2_PAIRWISE_LEAF_ITEMS
-                                    if sum_prefix:
-                                        rc = b2_pairwise_update(&sum_state,
-                                            state.sum_fragments + (
-                                                sum_block * 2 * state.sum_fragment_items *
-                                                state.reduction_acc_itemsize),
-                                            sum_prefix)
-                                    if not rc and sum_full:
-                                        rc = b2_pairwise_append(&sum_state, state.sum_leaves + (
-                                            (sum_origin + sum_prefix) // B2_PAIRWISE_LEAF_ITEMS - state.sum_leaf_origin
-                                        ) * state.reduction_acc_itemsize, sum_full)
-                                    if not rc and sum_suffix:
-                                        rc = b2_pairwise_update(&sum_state,
-                                            state.sum_fragments + (
-                                                (sum_block * 2 + 1) * state.sum_fragment_items *
-                                                state.reduction_acc_itemsize),
-                                            sum_suffix)
-                                    if rc:
-                                        break
-                        state.workers[0].fp_flags |= b2_pairwise_flags()
-                        if b2_fp_restore(&sum_environment):
-                            raise RuntimeError("Cannot restore pairwise merge floating environment")
-                        if rc:
-                            raise RuntimeError("Native pairwise merge failed")
-                    elif reduction_op == B2_REDUCE_MOMENTS:
+                    if reduction_op == B2_REDUCE_MOMENTS:
                         if b2_fp_hold(&sum_environment):
                             raise RuntimeError("Cannot isolate moments merge floating environment")
                         rc = 0
@@ -9319,16 +9196,7 @@ cdef class NDArray:
             menudet_prefilter_merge(&state)
             if state.status:
                 raise_artifact_error(state.status, &state.error)
-            if pairwise_sum:
-                if b2_fp_hold(&sum_environment):
-                    raise RuntimeError("Cannot isolate pairwise finalization floating environment")
-                rc = b2_pairwise_finish(&sum_state, state.reduction_output)
-                state.fp_flags |= b2_pairwise_flags()
-                if b2_fp_restore(&sum_environment):
-                    raise RuntimeError("Cannot restore pairwise finalization floating environment")
-                if rc:
-                    raise RuntimeError("Native pairwise finalization failed")
-            elif reduction_op == B2_REDUCE_MOMENTS:
+            if reduction_op == B2_REDUCE_MOMENTS:
                 memcpy(reduction_out.data, moments_state, sizeof(moments_state))
         finally:
             if self.array.sc.cctx != NULL:
@@ -9355,12 +9223,10 @@ cdef class NDArray:
         result = reduction_out if reduction_out is not None else (numpy_out if numpy_out is not None else self)
         return result, {"route": "menudet-prefilter", "evaluated_blocks": state.evaluated_blocks,
                           "identity_map_skipped": bool(identity_map),
-                          "summation": "fixed-pairwise" if pairwise_sum else None,
-                          "logical_leaf_items": B2_PAIRWISE_LEAF_ITEMS if pairwise_sum else None,
+                          "summation": None,
+                          "logical_leaf_items": None,
                           "reduction_buffer_bytes": (
-                              sum_leaves.nbytes + sum_fragments.nbytes + sizeof(b2_pairwise_state)
-                              if pairwise_sum
-                              else (moments_partials.nbytes if reduction_op == B2_REDUCE_MOMENTS else 0)
+                              moments_partials.nbytes if reduction_op == B2_REDUCE_MOMENTS else 0
                           ),
                           "processed_chunks": processed_chunks,
                          "output_destination": ("reduction" if reduction_out is not None

@@ -4,7 +4,6 @@ import numpy as np
 import pytest
 
 import blosc2
-from blosc2.graph_plan import NativeGraph
 
 pytestmark = pytest.mark.skipif(
     blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)(),
@@ -23,26 +22,20 @@ pytestmark = pytest.mark.skipif(
 def test_identity_sum(dtype, chunks, blocks, codec):
     values = np.random.default_rng(42).normal(size=2051).astype(dtype)
     array = blosc2.asarray(values, chunks=(chunks,), blocks=(blocks,), cparams={"codec": codec})
-    plan = NativeGraph.from_expression("sum(a)", {"a": dtype}, jit=False)
-    kernel = plan._handle.reduction_artifact()
     baseline = None
     previous = blosc2.nthreads
     try:
         for threads in (1, 4):
             blosc2.set_nthreads(threads)
-            for skip_identity in (False, True):
-                result, report = kernel.evaluate_prefilter(
-                    {"a": array},
-                    _reduction_op="sum",
-                    _reduction_out=np.empty((), dtype=dtype),
-                    _pairwise_sum=True,
-                    _skip_identity=skip_identity,
-                )
+            for expr_str in ("sum(a)", "sum(a + 0)"):
+                expr = blosc2.lazyexpr(expr_str, {"a": array})
+                result = np.asarray(expr.compute())
+                report = expr._native_execution_report
                 if baseline is None:
                     baseline = result.tobytes()
                 assert result.tobytes() == baseline
-                assert report["identity_map_skipped"] == skip_identity
-                assert report["evaluated_blocks"] == (values.size + blocks - 1) // blocks
+                assert report["route"] == "c-blosc2-typed-storage"
+                assert report["summation"] == "fixed-pairwise"
             np.testing.assert_array_equal(array[:], values)
             assert not array.schunk._has_postfilter
     finally:
@@ -56,16 +49,9 @@ def test_identity_special_chunks(clevel, value):
     array = blosc2.full(
         (2051,), value, dtype="float64", chunks=(1000,), blocks=(100,), cparams={"clevel": clevel}
     )
-    kernel = NativeGraph.from_expression("sum(a)", {"a": "float64"}, jit=False)._handle.reduction_artifact()
     results = []
-    for skip_identity in (False, True):
-        result, _ = kernel.evaluate_prefilter(
-            {"a": array},
-            _reduction_op="sum",
-            _reduction_out=np.empty(()),
-            _pairwise_sum=True,
-            _skip_identity=skip_identity,
-        )
+    for expr_str in ("sum(a)", "sum(a + 0)"):
+        result = np.asarray(blosc2.lazyexpr(expr_str, {"a": array}).compute())
         results.append(result.copy())
     for result in results[1:]:
         np.testing.assert_array_equal(result, results[0])
@@ -79,35 +65,23 @@ def test_identity_delta_filter():
         blocks=(100,),
         cparams={"filters": [blosc2.Filter.DELTA, blosc2.Filter.SHUFFLE]},
     )
-    kernel = NativeGraph.from_expression("sum(a)", {"a": "float64"}, jit=False)._handle.reduction_artifact()
-    for skip_identity in (False, True):
-        result, _ = kernel.evaluate_prefilter(
-            {"a": array},
-            _reduction_op="sum",
-            _reduction_out=np.empty(()),
-            _pairwise_sum=True,
-            _skip_identity=skip_identity,
-        )
+    for expr_str in ("sum(a)", "sum(a + 0)"):
+        result = blosc2.lazyexpr(expr_str, {"a": array}).compute()
         assert result == values.sum()
     np.testing.assert_array_equal(array[:], values)
 
 
 @pytest.mark.parametrize("invalid", [False, True])
 def test_pairwise_fp_flags_with_map_evaluation(invalid):
-    # The automatic pairwise test exercises the same merge with the map skipped.
     values = np.zeros(1024)
     values[0] = np.inf if invalid else np.finfo("float64").max
     values[128] = -np.inf if invalid else np.finfo("float64").max
     array = blosc2.asarray(values, chunks=(256,), blocks=(128,))
-    kernel = NativeGraph.from_expression("sum(a)", {"a": "float64"}, jit=False)._handle.reduction_artifact()
-    result, report = kernel.evaluate_prefilter(
-        {"a": array},
-        _reduction_op="sum",
-        _reduction_out=np.empty(()),
-        _pairwise_sum=True,
-        _skip_identity=False,
-    )
-    assert not report["identity_map_skipped"]
+    expr = blosc2.lazyexpr("sum(a + 0)", {"a": array})
+    result = expr.compute()
+    report = expr._native_execution_report
+    assert report["route"] == "c-blosc2-typed-storage"
+    assert report["summation"] == "fixed-pairwise"
     assert np.isnan(result) if invalid else np.isinf(result)
     if report["fp_supported"]:
         assert report["fp_flags"] & (1 if invalid else 4)

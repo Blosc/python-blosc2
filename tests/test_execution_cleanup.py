@@ -265,9 +265,7 @@ def test_compressed_reduction_capability_and_route_preference(monkeypatch, filte
     expected = np.min(values) if reducer == "min" else np.sum(values)
     np.testing.assert_equal(actual, expected)
     report = expr._native_execution_report
-    assert report["route"] == (
-        "c-blosc2-typed-storage" if reducer == "min" else "parallel-prefilter-pairwise-sum"
-    )
+    assert report["route"] == "c-blosc2-typed-storage"
     assert report["input_materialization_bytes"] == 0
 
 
