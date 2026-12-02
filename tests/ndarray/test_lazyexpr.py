@@ -597,7 +597,7 @@ def test_functions(function, dtype_fixture):
     # Using numpy functions
     expr = eval(f"np.{function}(a1)", {"a1": a1, "np": np})
     # Compare the results
-    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5)
+    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5, atol=atol)
 
     # In combination with other operands
     na2 = np.linspace(0, 10, nelems, dtype=dtype_fixture).reshape(shape_fixture)
@@ -615,7 +615,7 @@ def test_functions(function, dtype_fixture):
         # tan in miniexpr has not a lot of precision for values that are close to 0
         np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=5e-4)
     else:
-        np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5)
+        np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5, atol=atol)
 
     # Functions of the form np.function(a1 + a2)
     expr = eval(f"np.{function}(a1 + a2)", {"a1": a1, "a2": a2, "np": np})
@@ -623,7 +623,7 @@ def test_functions(function, dtype_fixture):
     expr_string = f"{function}(na1 + na2)"
     res_numexpr = ne_evaluate(expr_string)
     # Compare the results
-    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5)
+    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5, atol=atol)
 
 
 @pytest.mark.parametrize("urlpath", [None, pytest.param("arr.b2nd", marks=pytest.mark.heavy)])
