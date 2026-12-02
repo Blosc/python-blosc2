@@ -4040,7 +4040,7 @@ class NDArray(blosc2_ext.NDArray, Operand):
         # Where to store the last read data
         self._last_read = {}
         base = kwargs.pop("_base", None)
-        super().__init__(kwargs["_array"], base=base)
+        super().__init__(kwargs["_array"], base=base, _is_view=kwargs.get("_is_view", False))
         # Accessor to fields
         field_names = tuple(self.dtype.fields) if self.dtype.fields else ()
         self._fields = FieldsAccessor(self, field_names)

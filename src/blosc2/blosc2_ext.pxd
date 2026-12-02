@@ -762,6 +762,7 @@ cdef class SChunk:
 
 cdef class NDArray:
     cdef b2nd_array_t* array
+    cdef c_bool _is_view
     cdef readonly object _handle_lock
 
     cdef Py_ssize_t _classify_basic_key(self, tuple items, char *kinds, int64_t *ints,

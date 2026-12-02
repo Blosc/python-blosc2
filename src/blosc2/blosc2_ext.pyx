@@ -5586,7 +5586,8 @@ cdef object _np_integer = np.integer
 
 cdef class NDArray:
 
-    def __init__(self, array, base=None):
+    def __init__(self, array, base=None, _is_view=False):
+        self._is_view = _is_view
         self._dtype = None
         self.array = <b2nd_array_t *> PyCapsule_GetPointer(array, <char *> "b2nd_array_t*")
         self.base = base # add reference to base if NDArray is a view
@@ -6962,6 +6963,11 @@ cdef class NDArray:
 
     def __dealloc__(self):
         if self.array != NULL:
+            if self._is_view:
+                # Borrowed array: the underlying SChunk belongs to whoever handed us the
+                # pointer (e.g. an in-memory sparse DictStore value), so detach it before
+                # releasing the b2nd wrapper instead of taking it down with b2nd_free().
+                self.array.sc = NULL
             _check_rc(b2nd_free(self.array), "Error while freeing the array")
 
 
