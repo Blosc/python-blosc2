@@ -33,7 +33,7 @@ def test_mandelbrot_captures_iteration_bound(benchmark, dtype):
             result = lazy.compute()
             assert result.dtype == np.dtype(dtype)
             assert result.shape == cr.shape
-            expected_route = "bounded-readers" if blosc2.IS_WASM else "menudet-prefilter"
+            expected_route = "c-blosc2-typed-storage" if blosc2.IS_WASM else "menudet-prefilter"
             assert lazy._source_execution_report["route"] == expected_route
             zr, zi = cr * 0.0, ci * 0.0
             for _ in range(count):

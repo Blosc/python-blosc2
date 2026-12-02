@@ -7,6 +7,8 @@ import blosc2
 import blosc2.native_graph as native
 from blosc2.graph_plan import NativeGraph
 
+pytestmark = pytest.mark.usefixtures("automatic_native_runtime")
+
 
 @pytest.mark.parametrize("compressed", [False, True])
 @pytest.mark.parametrize(

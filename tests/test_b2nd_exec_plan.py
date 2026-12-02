@@ -7,12 +7,13 @@ import pytest
 
 import blosc2
 from blosc2 import blosc2_ext
+from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
 from blosc2.graph_plan import NativeGraph
 from conftest import admitted_tasks, requires_fp_observation, requires_parallel_threads
 
 pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires opt-in C-Blosc2 typed executor",
+    _NUMPY_VALUE_PROMOTION or not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
+    reason="requires opt-in C-Blosc2 typed executor on NumPy >= 2",
 )
 
 

@@ -7,6 +7,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks
 
 pytestmark = [
     pytest.mark.usefixtures("automatic_native_runtime"),
@@ -90,7 +91,7 @@ def test_integral_math_uses_native_parallel_tasks(native_graph_runtime):
         workers = 4 if plan.info()["partitionable"] else 1
         result, report = plan.evaluate({"x": x, "y": y}, out=out, workers=workers, return_report=True)
         assert result is out
-        assert report["tasks"] == workers
+        assert report["tasks"] == admitted_tasks(workers)
         np.testing.assert_array_equal(result, expected)
 
 

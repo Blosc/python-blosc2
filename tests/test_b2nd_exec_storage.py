@@ -83,13 +83,15 @@ def test_storage_preflight_budgets_and_invocation_reuse():
     changed, fresh_report = schedule.execute_arrays(inputs)
     assert changed == 0
     assert fresh_report["decodes"] == report["decodes"]
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        results = list(pool.map(schedule.execute_arrays, [inputs] * 4))
-    for result, concurrent_report in results:
-        assert result == 0
-        assert concurrent_report["decodes"] == report["decodes"]
+    if not blosc2.IS_WASM:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(schedule.execute_arrays, [inputs] * 4))
+        for result, concurrent_report in results:
+            assert result == 0
+            assert concurrent_report["decodes"] == report["decodes"]
 
 
+@pytest.mark.skipif(blosc2.IS_WASM, reason="WASM cannot observe floating-point exception flags")
 def test_storage_fp_failure_does_not_publish_reduction():
     x = np.arange(35, dtype=np.float64) + 10
     x.view(np.uint64).flat[-1] = 0x7FF0000000000001
@@ -317,14 +319,15 @@ def test_storage_compressed_sink_mixed_and_rejections(monkeypatch):
     with pytest.raises(NotImplementedError, match="elementwise"):
         min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out)
 
-    x_snan = np.arange(35, dtype=np.float64).reshape(5, 7) + 1
-    x_snan.view(np.uint64).flat[-1] = 0x7FF0000000000001
-    x_snan_b2 = blosc2.asarray(x_snan, chunks=(3, 4), blocks=(2, 3), contiguous=False)
-    f64_graph = NativeGraph.from_expression("x + x", {"x": "float64"}, jit=False, _executor="c-blosc2")
-    out_snan = blosc2.uninit((5, 7), dtype="float64", chunks=(3, 4), blocks=(2, 3), contiguous=False)
-    with pytest.raises(MenudetError) as err:
-        f64_graph.evaluate_sources({"x": x_snan_b2}, tile_items=8, raise_mask=1, out=out_snan)
-    assert err.value.fp_status["flags"] & 1
+    if not blosc2.IS_WASM:
+        x_snan = np.arange(35, dtype=np.float64).reshape(5, 7) + 1
+        x_snan.view(np.uint64).flat[-1] = 0x7FF0000000000001
+        x_snan_b2 = blosc2.asarray(x_snan, chunks=(3, 4), blocks=(2, 3), contiguous=False)
+        f64_graph = NativeGraph.from_expression("x + x", {"x": "float64"}, jit=False, _executor="c-blosc2")
+        out_snan = blosc2.uninit((5, 7), dtype="float64", chunks=(3, 4), blocks=(2, 3), contiguous=False)
+        with pytest.raises(MenudetError) as err:
+            f64_graph.evaluate_sources({"x": x_snan_b2}, tile_items=8, raise_mask=1, out=out_snan)
+        assert err.value.fp_status["flags"] & 1
 
 
 def test_storage_broadcast_and_partial_axis_reductions(monkeypatch):

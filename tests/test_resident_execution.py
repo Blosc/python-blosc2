@@ -8,6 +8,7 @@ from blosc2.resident_execution import (
     resident_integer_operations_safe,
     resident_scalar_operations_safe,
 )
+from conftest import admitted_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +29,7 @@ def kernel(source="def k(x, y):\n    return x + (y - 1)\n", dtype="float64", out
 def assert_parallel_owner(report):
     if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
         assert report["route"] == "c-blosc2-typed-storage"
-        assert report["tasks"] == 4
+        assert report["tasks"] == admitted_tasks(4)
         assert report["gathered_bytes"] == 0
     else:
         assert report["route"] == "parallel-resident"

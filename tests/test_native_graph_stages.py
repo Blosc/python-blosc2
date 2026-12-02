@@ -170,7 +170,8 @@ def test_late_stage_status_recovery():
     with pytest.raises(blosc2.MenudetError) as failure:
         schedule.execute({"x": np.array([-1.0, 1.0, 4.0]), "y": np.ones(3)}, 1)
     if sys.platform == "emscripten":
-        assert "floating status unavailable" in str(failure.value)
+        msg = str(failure.value).lower()
+        assert "floating status unavailable" in msg or "fp observation unsupported" in msg
         result, _ = schedule.execute({"x": np.array([-1.0, 1.0, 4.0]), "y": np.ones(3)})
         np.testing.assert_array_equal(result, [np.nan, 4, 5])
     else:

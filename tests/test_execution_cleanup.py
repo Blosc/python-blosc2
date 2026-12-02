@@ -21,6 +21,8 @@ from conftest import (
     requires_parallel_threads,
 )
 
+pytestmark = pytest.mark.usefixtures("automatic_native_runtime")
+
 
 @pytest.fixture(autouse=True)
 def typed_runtime(monkeypatch, request):
