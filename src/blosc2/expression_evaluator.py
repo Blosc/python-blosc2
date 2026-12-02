@@ -97,7 +97,7 @@ def _prepare_typed_map_kernel(
     try:
         plan, inputs, reduction = lower_native_graph(
             stub,
-            jit=False if configured else effective_jit,
+            jit=False,
             allow_output=True,
             fp_accuracy=policy["fp_accuracy"],
         )
@@ -111,7 +111,11 @@ def _prepare_typed_map_kernel(
                 _graph_configuration(effective_jit),
             )
             if configured
-            else resident_map_kernel(plan)
+            else resident_map_kernel(
+                plan,
+                jit=effective_jit,
+                configuration=_graph_configuration(effective_jit),
+            )
         )
         if kernel is None or not storage_reader_eligible(kernel):
             return None

@@ -869,14 +869,14 @@ def compute_native_prefilter_if_eligible(  # noqa: C901 -- metadata-only layout/
         # Preserve its NumPy semantic profile and weak captures, then import the
         # validated map artifact through the option-aware Menudet compiler.
         plan, inputs, reduction = lower_native_graph(
-            expr, jit=False if configured else jit, allow_output=True
+            expr, jit=False, allow_output=True
         )
         if reduction or plan.info()["stages"] != 1:
             return None
         kernel = (
             configured_map_kernel(plan, jit, tuple(policy.items()), _graph_configuration(jit))
             if configured
-            else resident_map_kernel(plan)
+            else resident_map_kernel(plan, jit=jit, configuration=_graph_configuration(jit))
         )
     except NotImplementedError:
         return None
@@ -1853,7 +1853,9 @@ def _graph_manifest_to_recipe(manifest):
     return recipe, input_types
 
 
-def _kernel_from_graph_artifact(plan, artifact, manifest, specialize_captures, captures, capture_proof):
+def _kernel_from_graph_artifact(
+    plan, artifact, manifest, specialize_captures, captures, capture_proof, use_jit
+):
     from .menudet_kernel import MenudetError, MenudetKernel
 
     if specialize_captures and captures:
@@ -1862,7 +1864,7 @@ def _kernel_from_graph_artifact(plan, artifact, manifest, specialize_captures, c
         manifest["constants"] = []
     recipe, input_types = _graph_manifest_to_recipe(manifest)
     try:
-        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=plan.has_jit, _retain_recipe=False)
+        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=use_jit, _retain_recipe=False)
     except MenudetError as error:
         if not (specialize_captures and captures) or error.status not in {
             "invalid_source",
@@ -1873,7 +1875,7 @@ def _kernel_from_graph_artifact(plan, artifact, manifest, specialize_captures, c
         raw = json.loads(artifact)
         recipe["source"] = raw["source"]
         recipe["constants"] = raw["constants"]
-        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=plan.has_jit, _retain_recipe=False)
+        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=use_jit, _retain_recipe=False)
     kernel._artifact = kernel._expression_artifact = artifact.encode("utf-8")
     if not specialize_captures:
         kernel._info["source"] = ast.unparse(capture_proof().visit(ast.parse(kernel.source)))
@@ -1900,13 +1902,18 @@ def _extract_weak_map_captures(artifact):
     return captures, specialize_captures
 
 
+_RESIDENT_JIT_UNSET = object()
+
+
 @lru_cache(maxsize=128)
-def resident_map_kernel(plan):
+def resident_map_kernel(plan, *, jit=_RESIDENT_JIT_UNSET, configuration=None):
     from . import blosc2_ext
     from .menudet_kernel import MenudetError, MenudetKernel, menudet_execution_snapshot
 
+    del configuration  # Part of the lru_cache key for environment-sensitive JIT lookups.
+    use_jit = plan.has_jit if jit is _RESIDENT_JIT_UNSET else jit
     handle = getattr(plan._handle, "resident_artifact", lambda: None)()
-    if handle is not None:
+    if handle is not None and jit is _RESIDENT_JIT_UNSET:
         # The borrowed handle retains the plan and its validated weak-capture semantics.
         kernel = MenudetKernel.__new__(MenudetKernel)
         kernel._handle = kernel._expression_handle = handle
@@ -1936,7 +1943,7 @@ def resident_map_kernel(plan):
     manifest = json.loads(artifact)
     if getattr(blosc2_ext, "MenudetArtifactHandle", None) is not None:
         return _kernel_from_graph_artifact(
-            plan, artifact, manifest, specialize_captures, captures, CaptureProof
+            plan, artifact, manifest, specialize_captures, captures, CaptureProof, use_jit
         )
     if specialize_captures:
         tree = ast.fix_missing_locations(CaptureProof().visit(ast.parse(manifest["source"])))
@@ -1945,13 +1952,13 @@ def resident_map_kernel(plan):
     try:
         kernel = MenudetKernel.from_json(
             json.dumps(manifest, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
-            jit=plan.has_jit,
+            jit=use_jit,
         )
     except MenudetError as error:
         if not specialize_captures or error.status not in {"invalid_source", "invalid_signature"}:
             raise
         specialize_captures = False
-        kernel = MenudetKernel.from_json(artifact, jit=plan.has_jit)
+        kernel = MenudetKernel.from_json(artifact, jit=use_jit)
     if not specialize_captures:
         kernel._info["source"] = ast.unparse(CaptureProof().visit(ast.parse(kernel.source)))
     kernel.graph_partitionable = bool(plan.info().get("partitionable", False))
