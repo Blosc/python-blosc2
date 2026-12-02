@@ -82,7 +82,7 @@ cdef object python_object_from_blosc2_store_value(blosc2_store_value* value, blo
     if value.tag == BLOSC2_STORE_VALUE_SCHUNK:
         return schunk_from_blosc2_schunk(value.schunk, py_mode)
     if value.tag == BLOSC2_STORE_VALUE_REMOTE:
-        return RemoteValue( urlbase=item.remote.urlbase.decode("utf-8"), path=item.remote.path.decode("utf-8") )
+        return RemoteValue( urlbase=value.remote.urlbase.decode("utf-8"), path=value.remote.path.decode("utf-8") )
     raise ValueError(f"Found invalid tag in item. Tag number: {value.tag}")
 
 cdef int check_no_error(int rc, error_msg: str | None = None) except -1:
@@ -132,12 +132,12 @@ cdef class EmbedStore_Iterator:
         check_no_error( blosc2_embed_store_iter_get_container(self.iterator, &value), f"Could not get value from iterator" )
 
         item = python_object_from_blosc2_store_value(&value, blosc2_embed_store_get_open_mode(self._owner.estore))
-        if item.tag == BLOSC2_STORE_VALUE_REMOTE:
+        if value.tag == BLOSC2_STORE_VALUE_REMOTE:
             # Obtain a C2Array
             if self._owner.deserialize is blosc2.DeserializeMode.SAFE:
                 raise blosc2.UnsafeDeserializationError("c2array", location=f"EmbedStore")
             return blosc2.open(
-                blosc2.URLPath(item.path, urlbase=item.urlbase,), mode="r", deserialize="full"
+                blosc2.URLPath(item.path, urlbase=item.urlbase), mode="r", deserialize="full"
             )
         return item # This is either a SChunk or a NDArray
 

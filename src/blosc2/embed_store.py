@@ -627,13 +627,17 @@ class EmbedStoreC(stores_ext.EmbedStore):
         return value
 
     def __setitem__(self, key: str, value: Any):
-        super().set(key, value)  # If this fails an exception is thrown
+        super().set(key, value)  # This function checks the mode
+        if not self._with_context:
+            self.flush()
 
     def __contains__(self, key: str) -> bool:
         return self.contains_key(key)
 
     def __delitem__(self, key: str):
-        self.remove(key)
+        self.remove(key)  # This function checks the mode
+        if not self._with_context:
+            self.flush()
 
     @property
     def urlpath(self):
