@@ -114,11 +114,8 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-latest, cc: gcc, cxx: g++, artifact: off}
-          - {os: ubuntu-latest, cc: gcc, cxx: g++, artifact: on}
           - {os: windows-latest, cc: clang-cl, cxx: clang-cl, artifact: off}
-          - {os: windows-latest, cc: clang-cl, cxx: clang-cl, artifact: on}
           - {os: macos-latest, cc: clang, cxx: clang++, artifact: off}
-          - {os: macos-latest, cc: clang, cxx: clang++, artifact: on}
     env:
       CC: ${{ matrix.cc }}
       CXX: ${{ matrix.cxx }}
@@ -260,14 +257,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        artifact: [off, on]
+        artifact: [off]
     env:
       CIBW_BUILD: cp314-*
       CIBW_PYODIDE_VERSION: '314.0.0'
       CIBW_BUILD_VERBOSITY: 1
       CIBW_TEST_COMMAND: >-
         python -c "import blosc2; assert blosc2.blosc2_ext._b2nd_exec_available();
-        assert blosc2.blosc2_ext.menudet_legacy_adapter_available() == ('${{ matrix.artifact }}' == 'on')" &&
+        assert not blosc2.blosc2_ext.menudet_legacy_adapter_available()" &&
         pytest -o addopts= -q
         {project}/tests/test_b2nd_exec_plan.py
         {project}/tests/test_b2nd_exec_m6.py
@@ -298,7 +295,6 @@ jobs:
           from pathlib import Path
           args = [
               "-DB2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON",
-              "-DMINIEXPR_BUILD_ARTIFACT=${{ matrix.artifact }}",
               "-DFETCHCONTENT_SOURCE_DIR_MINIEXPR=" + str(Path("ci-native").resolve()),
               "-DFETCHCONTENT_SOURCE_DIR_BLOSC2=" + str(Path("ci-blosc2").resolve()),
               "-DWITH_ZLIB_OPTIM=OFF", "-DWITH_OPTIM=OFF",
