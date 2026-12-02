@@ -860,6 +860,13 @@ class EmbedStore:
     def _store(self):
         return self._backend._store
 
+    @property
+    def _backing_schunk(self):
+        return self._backend._backing_schunk
+
+    def _write_bracket(self):
+        return self._backend._write_bracket()
+
 
 def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = "safe", **kwargs):
     """
@@ -883,3 +890,39 @@ def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = 
     """
     schunk = blosc2.schunk_from_cframe(cframe, copy=copy, deserialize=deserialize)
     return EmbedStore(_from_schunk=schunk, deserialize=deserialize, **kwargs)
+
+
+if __name__ == "__main__":
+    # Example usage
+    persistent = False
+    if persistent:
+        estore = EmbedStore(urlpath="example_estore.b2e", mode="w")  # , cparams=blosc2.CParams(clevel=0))
+    else:
+        estore = EmbedStore()  # , cparams=blosc2.CParams(clevel=0))
+    # import pdb;  pdb.set_trace()
+    estore["/node1"] = np.array([1, 2, 3])
+    estore["/node2"] = blosc2.ones(2)
+    urlpath = blosc2.URLPath("@public/examples/ds-1d.b2nd", "https://cat2.cloud/demo")
+    arr_remote = blosc2.open(urlpath, mode="r")
+    estore["/dir1/node3"] = arr_remote
+
+    print("EmbedStore keys:", list(estore.keys()))
+    print("Node1 data:", estore["/node1"][:])
+    print("Node2 data:", estore["/node2"][:])
+    print("Node3 data (remote):", estore["/dir1/node3"][:3])
+
+    del estore["/node1"]
+    print("After deletion, keys:", list(estore.keys()))
+
+    # Reading back the estore
+    if persistent:
+        estore_read = EmbedStore(urlpath="example_estore.b2e", mode="r")
+    else:
+        estore_read = blosc2.from_cframe(estore.to_cframe())
+
+    print("Read keys:", list(estore_read.keys()))
+    for key, value in estore_read.items():
+        print(
+            f"shape of {key}: {value.shape}, dtype: {value.dtype}, map: {estore_read._embed_map[key]}, "
+            f"values: {value[:10] if len(value) > 3 else value[:]}"
+        )
