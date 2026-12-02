@@ -171,6 +171,34 @@ static void b2_exec_copy_error(me_error *dst, const b2nd_exec_error_t *src) {
     snprintf(dst->message, sizeof(dst->message), "%s", src->message);
 }
 
+static const char *b2_exec_fp_mode_name(b2nd_fp_mode_t mode) {
+    switch (mode) {
+    case B2ND_FP_MODE_STRICT: return "strict";
+    case B2ND_FP_MODE_CONTRACT: return "contract";
+    case B2ND_FP_MODE_FAST: return "fast";
+    default: return "unknown";
+    }
+}
+
+static const char *b2_exec_math_backend_name(b2nd_math_backend_t backend) {
+    switch (backend) {
+    case B2ND_MATH_AUTO: return "auto";
+    case B2ND_MATH_SYSTEM: return "system";
+    case B2ND_MATH_SLEEF: return "sleef";
+    case B2ND_MATH_ACCELERATE: return "accelerate";
+    case B2ND_MATH_SCALAR: return "scalar";
+    default: return "unknown";
+    }
+}
+
+static const char *b2_exec_math_accuracy_name(b2nd_math_accuracy_t acc) {
+    switch (acc) {
+    case B2ND_ACCURACY_U10: return "u10";
+    case B2ND_ACCURACY_U35: return "u35";
+    default: return "";
+    }
+}
+
 static void b2_exec_fill_plan_info(b2_exec_info *out, const b2nd_plan_info_t *info) {
     memset(out, 0, sizeof(*out));
     out->dtype = (int)info->dtype;
@@ -182,9 +210,9 @@ static void b2_exec_fill_plan_info(b2_exec_info *out, const b2nd_plan_info_t *in
     out->reducer = info->reducer <= B2ND_REDUCTION_ALL ? (int)info->reducer : 0;
     out->partitionable = info->partitionable ? 1 : 0;
     out->has_jit = info->has_jit ? 1 : 0;
-    out->fp_mode = info->fp_mode;
-    out->math_backend = info->math_backend;
-    out->sleef_accuracy = info->math_accuracy;
+    out->fp_mode = b2_exec_fp_mode_name(info->fp_mode);
+    out->math_backend = b2_exec_math_backend_name(info->math_backend);
+    out->sleef_accuracy = b2_exec_math_accuracy_name(info->math_accuracy);
     out->plan_metadata_bytes = info->plan_metadata_bytes;
     out->has_axes = info->has_axes ? 1 : 0;
     out->naxes = info->naxes;
