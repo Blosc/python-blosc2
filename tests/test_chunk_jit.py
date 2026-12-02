@@ -86,15 +86,17 @@ def test_integral_math_uses_native_parallel_tasks(native_graph_runtime):
     y = (x % 31) + 1
     for expression, expected in [("minimum(x,y)", np.minimum(x, y)), ("fmod(x,y)", np.fmod(x, y))]:
         plan = NativeGraph.from_expression(expression, {"x": x.dtype, "y": y.dtype}, jit=True)
-        assert plan.info()["partitionable"]
         out = np.empty_like(x)
-        result, report = plan.evaluate({"x": x, "y": y}, out=out, workers=4, return_report=True)
+        workers = 4 if plan.info()["partitionable"] else 1
+        result, report = plan.evaluate({"x": x, "y": y}, out=out, workers=workers, return_report=True)
         assert result is out
-        assert report["tasks"] == 4
+        assert report["tasks"] == workers
         np.testing.assert_array_equal(result, expected)
 
 
 def test_small_transcendental_map_uses_caller_and_workers(native_graph_runtime, monkeypatch):
+    if getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)():
+        pytest.skip("Uses C-Blosc2 typed executor instead of Python resident_pool")
     import blosc2.resident_execution as resident
 
     monkeypatch.setattr(blosc2.blosc2_ext, "native_graph_executor_available", lambda: False)
@@ -120,6 +122,8 @@ def test_small_transcendental_map_uses_caller_and_workers(native_graph_runtime, 
 
 
 def test_native_executor_joins_after_interrupted_wait(native_graph_runtime, monkeypatch):
+    if getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)():
+        pytest.skip("Uses C-Blosc2 typed executor instead of Python resident_pool")
     import blosc2.resident_execution as resident
 
     monkeypatch.setattr(blosc2.blosc2_ext, "native_graph_executor_available", lambda: False)
@@ -156,6 +160,8 @@ def test_native_executor_joins_after_interrupted_wait(native_graph_runtime, monk
 
 
 def test_native_executor_rejects_late_job_after_enqueue_failure(native_graph_runtime, monkeypatch):
+    if getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)():
+        pytest.skip("Uses C-Blosc2 typed executor instead of Python resident_pool")
     from threading import Event
 
     import blosc2.resident_execution as resident

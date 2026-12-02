@@ -511,6 +511,7 @@ class TypedGraphHandle:
             "sleef_accuracy": native.get("sleef_accuracy"),
             "stages": native["stages"],
             "partitionable": native["partitionable"],
+            "identity": native.get("identity", False),
             "plan_metadata_bytes": native["plan_metadata_bytes"],
             "executor": self._executor,
         }

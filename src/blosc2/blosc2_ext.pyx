@@ -2790,7 +2790,7 @@ cdef class MenudetArtifactHandle:
     @staticmethod
     def prepare_source(bytes version, bytes source, inputs, captures, output_dtype=None,
                        cardinality="elementwise", int ndim=0, casting="unsafe", int jit_mode=0,
-                       recipe=None):
+                       recipe=None, bint integer_powers=False):
         """Specialize binary captures and typed slots without a JSON round trip."""
         if not b2_core_prepare_available():
             raise NotImplementedError("Build with direct miniexpr preparation support")
@@ -2851,7 +2851,9 @@ cdef class MenudetArtifactHandle:
         signature.cardinality = {"elementwise": ME_ELEMENTWISE, "block_scalar": ME_BLOCK_SCALAR}[cardinality]
         signature.context_ndim = ndim
         signature.casting = {"unsafe": ME_CAST_UNSAFE, "safe": ME_CAST_SAFE, "same_kind": ME_CAST_SAME_KIND}[casting]
-        signature.integer_powers = recipe is not None and recipe.get("semantics", {}).get("integer_powers") == "multiply"
+        signature.integer_powers = integer_powers or (
+            recipe is not None and recipe.get("semantics", {}).get("integer_powers") == "multiply"
+        )
         options = blosc2.jit_config.execution_options()
         compiler = (options["compiler"] or "").encode()
         flags = (options["cflags"] or "").encode()
@@ -7529,6 +7531,7 @@ def register_codec(codec_name, id, encoder=None, decoder=None, version=1):
         _check_blosc_nthreads()
 
     cdef blosc2_codec codec
+    memset(&codec, 0, sizeof(codec))
     codec.compcode = id
     codec.version = version
     codec.complib = id
@@ -7607,6 +7610,7 @@ def register_filter(id, forward, backward, filter_name):
         _check_blosc_nthreads()
 
     cdef blosc2_filter filter
+    memset(&filter, 0, sizeof(filter))
     filter.id = id
     if forward is None:
         filter.forward = NULL

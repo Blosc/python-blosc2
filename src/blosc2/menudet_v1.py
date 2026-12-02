@@ -467,7 +467,7 @@ def parse_v1_manifest(artifact: bytes, *, infer_output: bool = False):
     )
     forbidden = 0
     for cap_name, bit in _CAPABILITY_FEATURES.items():
-        if cap_name not in caps:
+        if cap_name != "flexible-math" and cap_name not in caps:
             forbidden |= bit
 
     return (

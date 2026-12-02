@@ -1170,7 +1170,13 @@ def _compressed_execution_layout(plan, inputs, shape, *, reduction=True):
         return None
     if first.blocks[0] > 65536:
         return None
-    if workers < 2 and not (reduction and op in PREFILTER_GRAPH_REDUCERS):
+    if workers < 2 and not (
+        reduction
+        and (
+            op in PREFILTER_GRAPH_REDUCERS
+            or (op == "sum" and blosc2.blosc2_ext.menudet_pairwise_sum_available())
+        )
+    ):
         return None
     return first, workers, op
 
@@ -2436,8 +2442,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         and red_info.get("op") == "sum"
         and not red_info.get("has_where")
         and not red_info.get("axes")
-        and pinfo.get("dtype") in (np.dtype("float32"), np.dtype("float64"))
-        and pinfo.get("map_dtype", pinfo.get("dtype")) == pinfo.get("dtype")
+        and pinfo.get("inferred_dtype", pinfo.get("dtype")) in (np.dtype("float32"), np.dtype("float64"))
+        and pinfo.get("map_dtype", pinfo.get("inferred_dtype", pinfo.get("dtype")))
+        == pinfo.get("inferred_dtype", pinfo.get("dtype"))
     )
     typed_result = None
     if (

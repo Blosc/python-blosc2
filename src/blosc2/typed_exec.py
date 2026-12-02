@@ -538,7 +538,12 @@ def compute_typed_resident_if_eligible(expr, item, tile, options):
         or (not reduction and not options.get("_getitem") and output is None)
     ):
         return None
-    plan = prepare_typed_plan(nodes, len(names), root)
+    integer_powers = getattr(expr, "_optimization", "moderate") == "aggressive"
+    plan = (
+        prepare_typed_plan(nodes, len(names), root, integer_powers=True)
+        if integer_powers
+        else prepare_typed_plan(nodes, len(names), root)
+    )
     # Use core-inferred width, and charge only maps feeding reductions or scatter maps.
     info = plan.info()
     if output is not None and (
@@ -563,11 +568,13 @@ def compute_typed_resident_if_eligible(expr, item, tile, options):
     schedule = plan.specialize(tuple((value.dtype, value.shape) for value in arrays), tile, 65536)
     max_scratch = 65536
     if output is None:
-        result, expr._native_execution_report = schedule.execute(
+        result, report = schedule.execute(
             arrays, workers=workers, max_worker_scratch=max_scratch, max_gather_bytes=65536
         )
     else:
-        result, expr._native_execution_report = schedule.execute(
+        result, report = schedule.execute(
             arrays, out=output, workers=workers, max_worker_scratch=max_scratch, max_gather_bytes=65536
         )
+    report["backend"] = "menudet-jit" if report.get("jit_calls") else "menudet-interpreter"
+    expr._native_execution_report = report
     return result

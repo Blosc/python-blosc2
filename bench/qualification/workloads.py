@@ -169,7 +169,7 @@ for case in [
         False,
         frontend="authored",
         storage="slabs",
-        route="menudet-prefilter",
+        route="c-blosc2-typed-storage",
     ),
     Case(
         "lazyexpr-slabs-compressed",

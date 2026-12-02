@@ -5500,6 +5500,7 @@ class LazyExpr(LazyArray):
             and kwargs.get("out") is None
             and not kwargs.get("_reduce_args")
             and not kwargs.get("_getitem")
+            and self.shape != ()
         ):
             inherited = inherited_operand_cparams(self.operands.values(), self.dtype)
             if inherited is not None:

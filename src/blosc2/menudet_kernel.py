@@ -750,10 +750,15 @@ class MenudetKernel:
                 mode,
                 recipe if _retain_recipe else None,
             )
+            integer_powers = recipe.get("semantics", {}).get("integer_powers") == "multiply"
             if "math" in environment and options["math_backend"] is not None:
                 with jit_config.compute_options(math_backend=None):
-                    return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
-            return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
+                    return blosc2_ext.MenudetArtifactHandle.prepare_source(
+                        *args, integer_powers=integer_powers
+                    )
+            return blosc2_ext.MenudetArtifactHandle.prepare_source(
+                *args, integer_powers=integer_powers
+            )
 
         try:
             handle = load(preferred)

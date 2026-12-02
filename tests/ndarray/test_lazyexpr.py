@@ -172,12 +172,8 @@ def test_arctan2_rejects_complex_when_built(other):
 
 @pytest.mark.skipif(_NUMPY_VALUE_PROMOTION, reason="NumPy < 2.0 has different casting rules")
 @pytest.mark.parametrize("how", ["getitem", "compute", "sum"])
-def test_comparison_with_out_of_range_python_int(how, request):
-    # NumPy 2 compares an int8 array with a Python int outside the int8 range (all True here);
-    # only arithmetic with such an int raises
-    # Raised by expression_graph._numpy_binary_dtype(), which treats the comparison as arithmetic
-    reason = "the typed evaluator raises OverflowError: Python integer 300 out of bounds for int8"
-    request.applymarker(pytest.mark.xfail(raises=OverflowError, reason=reason, strict=True))
+def test_comparison_with_out_of_range_python_int(how):
+    # NumPy 2 compares an int8 array with a Python int outside the int8 range (all True here).
     na = np.arange(-100, 100, dtype=np.int8)
     a = blosc2.asarray(na, chunks=(50,), blocks=(10,))
     expected = na < 300

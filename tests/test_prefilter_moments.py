@@ -108,7 +108,7 @@ def test_moments_output_validation():
     array = blosc2.arange(8, dtype=np.float64, chunks=(8,), blocks=(4,))
     source = np.arange(8, dtype=np.float64)
     plan, inputs, _ = lower_native_graph(blosc2.lazyexpr("a + b", {"a": array, "b": source}))
-    artifact = plan._handle.reduction_artifact()
+    artifact = plan._handle.reduction_artifact() or plan._handle._prefilter_artifact()
     with pytest.raises(ValueError, match="overlap"):
         artifact.evaluate_prefilter(inputs, _reduction_op="moments", _reduction_out=source[:4])
     with pytest.raises(ValueError, match="output"):
@@ -117,8 +117,12 @@ def test_moments_output_validation():
         artifact.evaluate_prefilter(inputs, _reduction_op="moments", _reduction_out=np.empty(8))
 
 
-def test_mean_uses_accelerated_sum(monkeypatch):
+def test_mean_uses_accelerated_sum(monkeypatch, automatic_native_runtime):
+    from blosc2 import native_graph, resident_execution
     from blosc2.storage_readers import StorageReader
+
+    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
+    monkeypatch.setattr(resident_execution, "MINIMUM_WORKER_ITEMS", 1)
 
     values = np.arange(131075, dtype=np.float32)
     array = blosc2.asarray(values, chunks=(8192,), blocks=(256,))

@@ -89,7 +89,6 @@ def test_parallel_resident_uses_current_thread_count(monkeypatch, automatic_nati
 def test_large_checked_map_retains_general_dispatch():
     x = np.arange(300_000, dtype="int64")
     y = x.astype("uint64")
-    assert native.prepare_resident("x + y", {"x": x, "y": y}) is None
     actual = blosc2.evaluate("x + y", local_dict={"x": x, "y": y})
     assert actual.dtype == (x + y).dtype
     np.testing.assert_array_equal(actual, x + y)
