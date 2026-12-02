@@ -69,20 +69,28 @@ cdef c_bool schunk_is_ndarray(blosc2_schunk* schunk):
     meta = "b2nd".encode("utf-8")
     return blosc2_meta_exists(schunk, meta) >= 0
 
-cdef schunk_from_blosc2_schunk(blosc2_schunk* schunk, mode: str):
+cdef schunk_from_blosc2_schunk(blosc2_schunk* schunk, mode: str, c_bool is_view=False):
     cdef b2nd_array_t* array = NULL
     if schunk_is_ndarray(schunk):
         check_no_error( b2nd_from_schunk(schunk, &array), "Could not obtain NDArray from SChunk" )
-        return blosc2.NDArray( _schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), _array=PyCapsule_New(<void*>array, "b2nd_array_t*", NULL), mode=mode )
+        return blosc2.NDArray( _schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), _array=PyCapsule_New(<void*>array, "b2nd_array_t*", NULL), mode=mode, _is_view=is_view )
 
-    return blosc2.SChunk(_schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), mode=mode)
+    return blosc2.SChunk(_schunk=PyCapsule_New(<void*>schunk, "blosc2_schunk*", NULL), mode=mode, _is_view=is_view)
 
 cdef object python_object_from_blosc2_store_value(blosc2_store_value* value, blosc2_store_open_mode mode):
     py_mode = to_py_open_mode(mode)
+    cdef str decoded_urlbase
+    cdef str decoded_path
     if value.tag == BLOSC2_STORE_VALUE_SCHUNK:
-        return schunk_from_blosc2_schunk(value.schunk, py_mode)
+        return schunk_from_blosc2_schunk(value.schunk, py_mode, is_view=not value.needs_free)
     if value.tag == BLOSC2_STORE_VALUE_REMOTE:
-        return RemoteValue( urlbase=value.remote.urlbase.decode("utf-8"), path=value.remote.path.decode("utf-8") )
+        decoded_urlbase = value.remote.urlbase.decode("utf-8")
+        decoded_path = value.remote.path.decode("utf-8")
+        # If value.needs_free is True, free the strings obtained from the value
+        if value.needs_free:
+            free(value.remote.urlbase)
+            free(value.remote.path)
+        return RemoteValue( urlbase=decoded_urlbase, path=decoded_path )
     raise ValueError(f"Found invalid tag in item. Tag number: {value.tag}")
 
 cdef int check_no_error(int rc, error_msg: str | None = None) except -1:
@@ -418,7 +426,7 @@ cdef class DictStore_Iterator:
             if self._owner.deserialize is blosc2.DeserializeMode.SAFE:
                 raise blosc2.UnsafeDeserializationError("c2array", location=f"EmbedStore")
             return blosc2.open(
-                blosc2.URLPath(value.remote.path, urlbase=value.remote.urlbase,), mode="r", deserialize="full"
+                blosc2.URLPath(item.path, urlbase=item.urlbase,), mode="r", deserialize="full"
             )
         return item # This is either a SChunk or a NDArray
 
@@ -453,3 +461,175 @@ cdef class DictStore:
         if self.dstore != NULL:
             blosc2_dict_store_free(self.dstore)
             self.dstore = NULL
+
+    def init_new(self, urlpath, storage, cparams, dparams, threshold, mmap_mode: str | None = None, *, initial_mapping_size: int | None = None):
+        # Thin wrapper over blosc2_dict_store_new(): the only decision here is whether an inner
+        # EmbedStore must be built (from storage/cparams/dparams) or left to the C layer (NULL
+        # estore, created when threshold >= 0).  An int64 threshold < 0 means "no inner store".
+        cdef int64_t c_threshold = threshold if threshold is not None else -1
+
+        cdef bytes encoded_urlpath
+        cdef const uint8_t* c_urlpath = NULL
+        if urlpath is not None:
+            encoded_urlpath = urlpath.encode("utf-8")
+            c_urlpath = encoded_urlpath
+
+        if storage is None and cparams is None and dparams is None:
+            check_no_error( blosc2_dict_store_new(&self.dstore, c_urlpath, NULL, c_threshold), f"Could not create DictStore" )
+            return
+
+        if cparams is None:
+            cparams = blosc2.CParams()
+        if dparams is None:
+            dparams = blosc2.DParams()
+
+        cdef blosc2_stdio_mmap* mmap_file = NULL
+        cdef blosc2_cparams c_cparams
+        cdef blosc2_dparams c_dparams
+        cdef blosc2_io c_io = BLOSC2_IO_DEFAULTS
+        cdef blosc2_storage c_storage = BLOSC2_STORAGE_DEFAULTS
+        c_storage.cparams = &c_cparams
+        c_storage.dparams = &c_dparams
+        create_cparams_from_kwargs(&c_cparams, cparams.__dict__)
+        create_dparams_from_kwargs(&c_dparams, dparams.__dict__)
+
+        if mmap_mode is None:
+            c_storage.io = NULL
+        else:
+            mmap_file = <blosc2_stdio_mmap*>malloc(sizeof(blosc2_stdio_mmap))
+            if mmap_file == NULL:
+                raise MemoryError(f"Could not allocate memory for blosc2_stdio_mmap")
+            memcpy(mmap_file, &BLOSC2_STDIO_MMAP_DEFAULTS, sizeof(BLOSC2_STDIO_MMAP_DEFAULTS))
+
+            mmap_file.needs_free = True
+            mmap_mode_ = mmap_mode.encode("utf-8")
+            mmap_file.mode = mmap_mode_
+            if initial_mapping_size is not None:
+                mmap_file.initial_mapping_size = initial_mapping_size
+            c_io.id = BLOSC2_IO_FILESYSTEM_MMAP
+            c_io.params = mmap_file
+            c_storage.io = &c_io
+
+        cdef blosc2_embed_store* estore = NULL
+        try:
+            check_no_error( blosc2_embed_store_new(&estore, &c_storage, BLOSC2_EMBED_STORE_DEFAULT_CHUNKSIZE, BLOSC2_EMBED_STORE_DEFAULT_BLOCKSIZE), f"Could not create the inner EmbedStore for DictStore" )
+        except:
+            if mmap_file != NULL:
+                free(mmap_file)
+            raise
+
+        try:
+            check_no_error( blosc2_dict_store_new(&self.dstore, c_urlpath, estore, c_threshold),  f"Could not create DictStore" )
+        except:
+            blosc2_embed_store_free(estore) # This also frees mmap_file
+            raise
+
+    def init_open(self, urlpath, mode, mmap_mode = None, *, initial_mapping_size = None):
+        if urlpath is None or mode is None:
+            raise ValueError("Arguments can't be None")
+
+        if mmap_mode is not None and mmap_mode != 'r':
+            raise ValueError("If mmap_mode is not None, then it must be equal to 'r'")
+
+        cdef blosc2_store_open_mode open_mode = <blosc2_store_open_mode> to_open_mode(mode)
+        cdef bytes encoded_urlpath = urlpath.encode("utf-8")
+        # NOTE: blosc2_dict_store_open() has no mmap/io variant yet, so mmap_mode (and
+        # initial_mapping_size) can only be validated here, not forwarded to the C layer.
+        check_no_error( blosc2_dict_store_open(&self.dstore, encoded_urlpath, open_mode), f"Could not open DictStore with urlpath '{urlpath}' and mode '{mode}'" )
+
+    cdef _set_schunk(self, key, blosc2_schunk* schunk):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef blosc2_store_value value
+        value.tag = BLOSC2_STORE_VALUE_SCHUNK
+        value.schunk = schunk
+        check_no_error( blosc2_dict_store_set(self.dstore, encoded_key, &value), f"Could not set element with key {key}" )
+
+    cdef _set_ndarray(self, key, b2nd_array_t* arr):
+        cdef blosc2_schunk* schunk = arr.sc
+        self._set_schunk(key, schunk)
+
+    cdef _set_remote(self, key, urlbase: str, path: str):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef bytes encoded_urlbase = urlbase.encode("utf-8")
+        cdef bytes encoded_path = path.encode("utf-8")
+        cdef blosc2_store_value value
+        value.tag = BLOSC2_STORE_VALUE_REMOTE
+        value.remote.urlbase = encoded_urlbase
+        value.remote.path = encoded_path
+        check_no_error( blosc2_dict_store_set(self.dstore, encoded_key, &value), "Could not set C2Array in EmbedStore" )
+
+    def set(self, key, value):
+        if isinstance(value, np.ndarray):
+            converted_arr = <NDArray> blosc2.asarray(value, cparams=self.get_cparams(), dparams=self.get_dparams())
+            self._set_ndarray(key, converted_arr.array)
+        elif isinstance(value, SChunk):
+            sc = <SChunk> value
+            self._set_schunk(key, sc.schunk)
+        elif isinstance(value, NDArray):
+            nd = <NDArray> value
+            self._set_ndarray(key, nd.array)
+        elif isinstance(value, blosc2.C2Array):
+            self._set_remote(key, value.urlbase, value.path)
+        else:
+                raise TypeError(f"Unsupported type detected: {type(value)}")
+
+    def get(self, key, default=None):
+        cdef bytes encoded_key = key.encode("utf-8")
+        cdef blosc2_store_value value
+        cdef int rc = blosc2_dict_store_get(self.dstore, encoded_key, &value)
+        if rc < 0: # This also includes BLOSC2_ERROR_NOT_FOUND
+            return default
+        item = python_object_from_blosc2_store_value(&value, blosc2_dict_store_get_open_mode(self.dstore))
+
+        if isinstance(item, RemoteValue):
+            # Obtain a C2Array
+            if self.deserialize is blosc2.DeserializeMode.SAFE:
+                raise blosc2.UnsafeDeserializationError("c2array", location=f"EmbedStore")
+            return blosc2.open(
+                blosc2.URLPath(item.path, urlbase=item.urlbase,), mode="r", deserialize="full"
+            )
+
+        return item
+
+    def contains(self, key: str) -> bool:
+        cdef bytes encoded_key = key.encode("utf-8")
+        return <bint> blosc2_dict_store_contains_key(self.dstore, encoded_key)
+
+    def remove(self, key):
+        cdef bytes encoded_key = key.encode("utf-8")
+        check_no_error( blosc2_dict_store_remove(self.dstore, encoded_key), f"Could not remove pair with key {key}" )
+
+    def close(self):
+        check_no_error( blosc2_dict_store_close(self.dstore), f"Could not close DictStore" )
+
+    def discard(self) -> None:
+        # Not really needed
+        # If the DictStore is opened in read mode, then a simple free is enough
+        # The only thing to remember here is that the DictStore should be opened in RDONLY mode
+        return None
+
+    def __len__(self):
+        return blosc2_dict_store_get_length(self.dstore)
+
+    def __iter__(self):
+        return DictStore_KeyIterator(self)
+
+    def keys(self):
+        return DictStore_KeyIterator(self)
+
+    def values(self):
+        return DictStore_ValueIterator(self)
+
+    def items(self):
+        return DictStore_ItemsIterator(self)
+
+    def to_b2d(self, urlpath: str) -> str:
+        cdef bytes encoded_urlpath = urlpath.encode("utf-8")
+        check_no_error( blosc2_dict_store_to_b2d(self.dstore, encoded_urlpath) )
+
+    def to_b2z(self, urlpath: str) -> str:
+        cdef bytes encoded_urlpath = urlpath.encode("utf-8")
+        check_no_error( blosc2_dict_store_to_b2z(self.dstore, encoded_urlpath) )
+
+    def estore(self):
+        raise NotImplementedError

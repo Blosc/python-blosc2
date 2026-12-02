@@ -1,5 +1,5 @@
 #######################################################################
-# Copyright (c) 2019-present, Blosc Development Team <blosc@blosc.org>
+# Copyright (c) 2026-present, Blosc Development Team <blosc@blosc.org>
 # All rights reserved.
 #
 # SPDX-License-Identifier: BSD-3-Clause
@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import abc
 import contextlib
 import math
 import os
@@ -27,9 +28,277 @@ from blosc2.schunk import SChunk, process_opened_object
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Set
+    from types import TracebackType
 
 
-class DictStore:
+class DictStoreBase: ...
+
+
+class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
+    def __init__(
+        self,
+        localpath: os.PathLike[Any] | str | bytes,
+        mode: str = "a",
+        tmpdir: str | None = None,
+        cparams: blosc2.CParams | None = None,
+        dparams: blosc2.DParams | None = None,
+        storage: blosc2.Storage | None = None,
+        threshold: int | None = 0,
+        *,
+        mmap_mode: str | None = None,
+        locking: bool = False,
+        _storage_meta: dict | None = None,
+        deserialize: str | None = None,
+        **kwargs,
+    ):
+        """
+        See :class:`DictStore` for full documentation of parameters.
+        """
+        self._serialize_version = kwargs.get("_serialize_version", 1)
+        if localpath is None:
+            self.localpath = None
+        else:
+            self.localpath = localpath if isinstance(localpath, str | bytes) else str(localpath)
+        if mode not in ("r", "w", "a"):
+            raise ValueError("For DictStore containers, mode must be 'r', 'w', or 'a'")
+        if mmap_mode not in (None, "r"):
+            raise ValueError("For DictStore containers, mmap_mode must be None or 'r'")
+        if mmap_mode == "r" and mode != "r":
+            raise ValueError("For DictStore containers, mmap_mode='r' requires mode='r'")
+        if locking and mmap_mode is not None:
+            raise ValueError("locking is not supported together with mmap_mode")
+
+        self.mode = mode
+        self.mmap_mode = mmap_mode
+        self.threshold = threshold
+        self.cparams = cparams or blosc2.CParams()
+        self.cparams.typesize = 1  # the inner EmbedStore stores raw bytes; typesize must be 1
+        self.dparams = dparams or blosc2.DParams()
+        self.storage = storage or blosc2.Storage()
+        self._locking = bool(locking)
+        existed = self.localpath is not None and os.path.exists(self.localpath)
+        default_deserialize = "safe" if mode == "r" or (mode == "a" and existed) else "full"
+        self._deserialize_mode = normalize_deserialize(
+            default_deserialize if deserialize is None else deserialize
+        )
+        # The cdef layer reads `self.deserialize` to decide C2Array safety.
+        self.deserialize = self._deserialize_mode
+
+        if _storage_meta:
+            self.storage.meta = _storage_meta
+        else:
+            # Mark this storage as a b2dict object
+            self.storage.meta = {"b2dict": {"version": 1}}
+
+        if self.localpath is None:
+            self.init_new(None, self.storage, self.cparams, self.dparams, self.threshold)
+            return
+
+        if self.mode == "r":
+            self.init_open(self.localpath, self.mode, mmap_mode=self.mmap_mode)
+        elif self.mode == "w":
+            # A fresh store: drop anything already there (blosc2_dict_store_new refuses an
+            # existing urlpath), then let the C layer build store and inner EmbedStore.
+            if os.path.exists(self.localpath):
+                if os.path.isfile(self.localpath):
+                    os.remove(self.localpath)
+                else:
+                    shutil.rmtree(self.localpath)  # Remove the directory and all its contents
+            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, self.threshold)
+        elif existed:
+            self.init_open(self.localpath, self.mode, mmap_mode=self.mmap_mode)
+        else:
+            # Append mode on a path that does not exist yet is a fresh store.
+            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, self.threshold)
+
+    def get_cparams(self) -> blosc2.CParams:
+        return self.cparams
+
+    def get_dparams(self) -> blosc2.DParams:
+        return self.dparams
+
+    @property
+    def is_zip_store(self) -> bool:
+        """Whether this store is backed by a compact ``.b2z`` archive."""
+        if self.localpath is None:
+            return False
+        path = os.fsdecode(self.localpath)
+        if os.path.exists(path):
+            return os.path.isfile(path)
+        return path.endswith(".b2z")
+
+    def _source_abspath(self) -> str | None:
+        """Absolute path of the backing store, or None for an in-memory store."""
+        return None if self.localpath is None else os.path.abspath(os.fsdecode(self.localpath))
+
+    def _default_b2z_path(self) -> str:
+        """Default ``.b2z`` destination, mirroring :class:`DictStore`."""
+        if self.localpath is None:
+            raise ValueError("An in-memory DictStore has no default .b2z path; pass filename=")
+        path = os.fsdecode(self.localpath)
+        if self.is_zip_store:
+            return path
+        return path[:-4] + ".b2z" if path.endswith(".b2d") else path + ".b2z"
+
+    def _default_b2d_path(self) -> str:
+        """Default ``.b2d`` destination, mirroring :class:`DictStore`."""
+        if self.localpath is None:
+            raise ValueError("An in-memory DictStore has no default .b2d path; pass dirname=")
+        if not self.is_zip_store:
+            return os.fsdecode(self.localpath)
+        b2z_path = self._default_b2z_path()
+        return b2z_path[:-4] + ".b2d" if b2z_path.endswith(".b2z") else b2z_path + ".b2d"
+
+    def to_b2z(self, overwrite: bool | str | os.PathLike[Any] = False, filename: str | None = None) -> str:
+        """
+        Serialize the store contents to a compact ``.b2z`` file.
+
+        Thin Python layer over the C ``blosc2_dict_store_to_b2z``: it resolves the
+        destination and ``overwrite``, then delegates the packing.  Only in-memory
+        and ``.b2d`` stores can be dumped this way; a ``.b2z`` store is already in
+        that format.  The archive is built beside the destination and moved into
+        place, so concurrent readers see either the old file or the new one.
+
+        Parameters
+        ----------
+        overwrite : bool or path-like, optional
+            If True, replace an existing destination.  As in :class:`DictStore`,
+            a path may be passed here positionally as the destination.
+        filename : str, optional
+            Destination path; defaults to the store's ``.b2z`` path.
+
+        Returns
+        -------
+        filename : str
+            The absolute path of the created ``.b2z`` file.
+        """
+        if isinstance(overwrite, str | os.PathLike) and filename is None:
+            filename = overwrite
+            overwrite = False
+
+        b2z_path = os.fspath(self._default_b2z_path() if filename is None else filename)
+        if not b2z_path.endswith(".b2z"):
+            raise ValueError("b2z_path must have a .b2z extension")
+        if self.is_zip_store:
+            if self.mode == "r":
+                raise ValueError("Cannot call to_b2z() on a .b2z DictStore opened in read mode.")
+            raise ValueError("Cannot call to_b2z() on a .b2z store; it is already in that format")
+        if os.path.abspath(b2z_path) == self._source_abspath():
+            raise ValueError("Cannot call to_b2z() on a .b2z store; it is already in that format")
+        if os.path.exists(b2z_path) and not overwrite:
+            raise FileExistsError(f"'{b2z_path}' already exists. Use overwrite=True to overwrite.")
+
+        # Build beside the target and move it into place: the C writer refuses an
+        # existing destination, and a rename keeps concurrent readers on a whole
+        # archive (never a torn one) when the target is replaced.
+        parent = os.path.dirname(os.path.abspath(b2z_path)) or "."
+        fd, tmp_path = tempfile.mkstemp(dir=parent, prefix=".tmp-", suffix=".b2z")
+        os.close(fd)
+        os.remove(tmp_path)  # the C writer refuses an existing destination
+        try:
+            super().to_b2z(tmp_path)
+            os.replace(tmp_path, b2z_path)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.remove(tmp_path)
+            raise
+        return os.path.abspath(b2z_path)
+
+    def to_b2d(self, dirname: str | None = None, *, overwrite: bool = False) -> str:
+        """
+        Serialize the store contents to a directory-backed ``.b2d`` store.
+
+        Thin Python layer over the C ``blosc2_dict_store_to_b2d``: it resolves the
+        destination and ``overwrite``, then delegates the dump.  Only in-memory and
+        ``.b2z`` stores can be dumped this way; a ``.b2d`` store is already in that
+        format.  A read-only ``.b2z`` is unpacked directly, since the C dumper needs
+        a writable archive.
+
+        Parameters
+        ----------
+        dirname : str, optional
+            Destination directory; defaults to the store's ``.b2d`` path.
+        overwrite : bool, optional
+            If True, replace an existing destination.  Default is False.
+
+        Returns
+        -------
+        dirname : str
+            The absolute path of the created ``.b2d`` directory.
+        """
+        b2d_path = os.fspath(self._default_b2d_path() if dirname is None else dirname)
+        if os.path.abspath(b2d_path) == self._source_abspath():
+            raise ValueError("Cannot call to_b2d() on a .b2d store; it is already in that format")
+        if os.path.exists(b2d_path):
+            if not overwrite:
+                raise FileExistsError(f"'{b2d_path}' already exists. Use overwrite=True to overwrite.")
+            if os.path.isdir(b2d_path) and not os.path.islink(b2d_path):
+                shutil.rmtree(b2d_path)
+            else:
+                os.remove(b2d_path)
+
+        if self.is_zip_store and self.mode == "r":
+            # The C dumper reads from the archive's unpacked tmpdir and so needs a
+            # writable .b2z; a read-only one is a plain ZIP, so extract it directly.
+            os.makedirs(b2d_path, exist_ok=True)
+            with zipfile.ZipFile(os.fsdecode(self.localpath), "r") as zf:
+                zf.extractall(b2d_path)
+        else:
+            super().to_b2d(b2d_path)
+        return os.path.abspath(b2d_path)
+
+    def __setitem__(
+        self,
+        key: str,
+        value: blosc2.Array | blosc2.SChunk | blosc2.C2Array | blosc2.ObjectArray | blosc2.BatchArray,
+    ):
+        self.set(key, value)
+
+    def __getitem__(
+        self, key: str
+    ) -> blosc2.Array | blosc2.SChunk | blosc2.C2Array | blosc2.ObjectArray | blosc2.BatchArray:
+        value = self.get(key)
+        if value is None:
+            raise KeyError(f"There is no value associated with key '{key}'")
+        return value
+
+    def __delitem__(self, key: str) -> None:
+        self.remove(key)
+
+    def __contains__(self, key: str) -> bool:
+        return self.contains(key)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: TracebackType | None,
+    ):
+        self.close()
+        return False  # Propagate any exception thrown y self.flush()
+
+    @property
+    def info_items(self) -> list[tuple[str, object]]:
+        """The fields shown by :attr:`info`."""
+        keys = sorted(self.keys())
+        return [
+            ("type", type(self).__name__),
+            ("urlpath", self.localpath),
+            ("mode", self.mode),
+            ("format", "b2z" if self.is_zip_store else "b2d"),
+            ("entries", len(keys)),
+            ("contents", self._info_contents(keys)),
+        ]
+
+    @property
+    def info(self):
+        return InfoReporter(self)
+
+
+class DictStorePython(DictStoreBase):
     """
     Dictionary-like storage for compressed Blosc2 objects.
 
@@ -1154,6 +1423,34 @@ class DictStore:
         self.close()
         # No need to handle exceptions, just close the DictStore
         return False
+
+
+class DictStore(DictStorePython, metaclass=abc.ABCMeta):
+    """Public factory for a dictionary store.
+
+    ``DictStore(...)`` builds a :class:`DictStoreC` (the C-backed implementation) when
+    ``_c_api=True``, and the Python implementation (:class:`DictStorePython`) otherwise.
+    ``DictStoreC`` is registered as a virtual subclass, so ``isinstance(store, DictStore)``
+    is true for both backends.
+    """
+
+    def __new__(cls, *args, _c_api: bool = False, **kwargs):
+        # `_c_api` is captured here so it is never forwarded to a backend's __init__.
+        if cls is DictStore and _c_api:
+            # Build the C backend in full: it subclasses a cdef class, so calling it runs
+            # its __cinit__ (and __init__) exactly once.  The virtual-subclass registration
+            # below makes isinstance(x, DictStore) true, but CPython's type_call() uses the
+            # real MRO (PyObject_TypeCheck), which does *not* count virtual subclasses, so
+            # DictStore.__init__ is not invoked a second time.
+            return DictStoreC(*args, **kwargs)
+        return super().__new__(cls)
+
+    def __init__(self, *args, _c_api: bool = False, **kwargs):
+        # Only reached for the Python backend (the factory already consumed `_c_api`).
+        super().__init__(*args, **kwargs)
+
+
+DictStore.register(DictStoreC)
 
 
 if __name__ == "__main__":
