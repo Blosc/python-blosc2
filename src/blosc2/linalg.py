@@ -728,9 +728,9 @@ def moveaxis(
     ----------
     x: :ref:`NDArray` | np.ndarray
         The input array.
-    source: int | tuple[int]
+    source: int | Sequence[int]
         Axes to move. Provided axes must be unique. Negative indices are supported.
-    destination: int | tuple[int]
+    destination: int | Sequence[int]
         Indices defining the desired positions for each respective ``source`` axis index.
         Provided indices must be unique and have the same length as ``source``.
     kwargs: Any, optional
@@ -743,6 +743,8 @@ def moveaxis(
 
     Raises
     ------
+    TypeError
+        If any axis in ``source`` or ``destination`` is not an integer.
     ValueError
         If an axis is out of bounds (``numpy.exceptions.AxisError``), repeated, or if
         ``source`` and ``destination`` have different lengths.
