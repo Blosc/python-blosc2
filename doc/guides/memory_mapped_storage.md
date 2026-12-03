@@ -1,16 +1,34 @@
-# Out-of-core processing with memory-mapped arrays
+# Working with memory-mapped (mmap) containers
 
-## How out-of-core mmap reads work
+When reading Blosc2 containers, enabling `mmap_mode="r"` reads data by
+memory-mapping the file. This mode reads the compressed chunks through
+OS-managed pages, rather than copying the chunks to intermediate buffers.
+Opening containers through mmap is generally recommended for workloads with
+random read patterns and/or concurrent read-only access. This article
+summarizes how mmap works in Blosc2, and related benchmarks.
+
+## How mmap reads work
+
+When chunks are read through regular I/O, the compressed data is copied into
+an intermediate buffer via the `read` syscall. With mmap, we can instead
+access the chunks by creating a mapping to the OS-managed pages:
 
 ```python
-# Avoid (for read-heavy, scattered access): regular I/O per chunk
+# Regular I/O
 arr = blosc2.open(path)
 
-# Prefer: map the file once, read pages directly
+# Mmap
 arr = blosc2.open(path, mmap_mode="r")
 ```
 
-## Memory profiling for standard vs. mmap reads
+![mmap.png](mmap.png)
+
+The created mapping associates a range of virtual addresses with the
+compressed data. Creating the mapping does not immediately load the entire
+file into memory; instead the corresponding pages are loaded to the page
+cache as needed on access. The mapping covers a fixed initial range; if a
+file grows past that range, the mapping must be extended or replaced to
+cover the new bytes.
 
 ## Modes
 
@@ -36,6 +54,24 @@ Memory mapping requires a path to a contiguous file. To create a mapped file,
 use `mmap_mode="w+"` in a constructor; `blosc2.open(..., mmap_mode="w+")` raises
 `ValueError`.
 ```
+
+When using a writable mode (`r+`, `w+`, `c`), the `initial_mapping_size` can be
+optionally used to specify the mapping's initial size. It is recommended to use
+this to reserve the maximum address space expected for the compressed file. This
+is because a memory-mapped file extending beyond its initial mapping size
+requires the file to be remapped, which can be costly for performance.
+
+```{note}
+On Windows, a file's size matches the size of corresponding mappings. For
+example, with a 1 GB mapping and only 60 MB of compressed data, the file may
+report a size of 1 GB while it is mapped. When Blosc2 releases the mapping, it
+trims the unused space. In our example, this leaves a file of about 60 MB.
+```
+
+For more details on mmap modes, `initial_mapping_size`, and other container
+parameters, see [`storage.py`](https://github.com/Blosc/python-blosc2/blob/main/src/blosc2/storage.py).
+
+## Memory profiling for standard vs. mmap reads
 
 ## Chunk and block sizing for mmap
 
@@ -77,7 +113,9 @@ Memory-mapped readers do not follow mutations to container metadata reliably,
 and so memory-mapping should be used cautiously with SWMR. Growth is one
 example of this: Blosc2's `refresh()` function (for refreshing cached
 container state) does not extend mappings to cover newly appended bytes.
-In addition, memory-mapping cannot be combined with locking. See [Sharing Containers Across Processes](sharing_across_processes.md) for more details on concurrency options.
+In addition, memory-mapping cannot be combined with locking. See
+[Sharing Containers Across Processes](sharing_across_processes.md) for more
+details on concurrency options.
 
 ```{tip}
 Passing `locking=True` with `mmap_mode` raises `ValueError`, while the
@@ -101,8 +139,11 @@ difference gets larger as more readers are added:
 
 With 8 concurrent readers, mmap yields ~1.1x faster wall time and 5%
 less total CPU. The improvement accounts for regular file I/O requiring
-a syscall and buffer copy for every block read. Although the improvement
-is modest, this makes mmap a default for concurrent read-only access.
+a syscall and buffer copy for every block read. Although the speed
+improvement is modest, this makes mmap a default for concurrent read-only
+access. And although the benchmark above did not measure the memory
+difference, mmap readers share one set of file-backed pages and avoid the
+temporary private buffer copies made by regular I/O.
 
 See [Sharing
 Containers Across Processes](sharing_across_processes.md#colophon-how-much-does-mmap-help-many-readers)
