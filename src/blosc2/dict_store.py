@@ -247,6 +247,23 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             super().to_b2d(b2d_path)
         return os.path.abspath(b2d_path)
 
+    @staticmethod
+    def _c_api_key(key: str) -> str:
+        """The key as the C layer stores it (path-like, no leading '/')."""
+        return key.lstrip("/")
+
+    def set(self, key, value):
+        super().set(self._c_api_key(key), value)
+
+    def get(self, key, default=None):
+        return super().get(self._c_api_key(key), default)
+
+    def remove(self, key):
+        return super().remove(self._c_api_key(key))
+
+    def contains(self, key) -> bool:
+        return bool(super().contains(self._c_api_key(key)))
+
     def __setitem__(
         self,
         key: str,
@@ -267,6 +284,18 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
 
     def __contains__(self, key: str) -> bool:
         return self.contains(key)
+
+    def __iter__(self):
+        for k in super().__iter__():
+            yield self._normalize_key(k)
+
+    def close(self):
+        # blosc2_dict_store_close() is not idempotent (a second .b2z close tries to
+        # repack); mirror the Python backend's one-shot close.
+        if getattr(self, "_closed", False):
+            return
+        self._closed = True
+        super().close()
 
     def __enter__(self):
         return self
@@ -296,6 +325,31 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
     @property
     def info(self):
         return InfoReporter(self)
+
+    def _info_contents(self, keys) -> str:
+        return "\n".join(keys) or "(empty)"
+
+    # This is a hack and should be removed
+    def _normalize_key(self, key: str):
+        if key[0] != "/":
+            return f"/{key}"
+        return key
+
+    def keys(self):
+        for k in super().__iter__():
+            yield self._normalize_key(k)
+
+    def items(self):
+        for k, v in super().items():
+            yield self._normalize_key(k), v
+
+    # This property is useful to maintain certain level of compatibility with the previous implementation
+    @property
+    def map_tree(self):
+        map_tree: dict[str, Any] = {}
+        for k, v in self.items():
+            map_tree[k] = v
+        return map_tree
 
 
 class DictStorePython(DictStoreBase):
@@ -424,10 +478,12 @@ class DictStorePython(DictStoreBase):
         locking: bool = False,
         _storage_meta: dict | None = None,
         deserialize: str | None = None,
+        **kwargs,
     ):
         """
         See :class:`DictStore` for full documentation of parameters.
         """
+        self._serialize_version = kwargs.get("_serialize_version", 1)
         self.localpath = localpath if isinstance(localpath, str | bytes) else str(localpath)
         if mode not in ("r", "w", "a"):
             raise ValueError("For DictStore containers, mode must be 'r', 'w', or 'a'")
@@ -555,7 +611,11 @@ class DictStorePython(DictStoreBase):
             self._update_map_tree()
 
         set_deserialize(schunk, self._deserialize_mode)
-        self._estore = EmbedStore(_from_schunk=schunk, deserialize=self._deserialize_mode)
+        self._estore = EmbedStore(
+            _from_schunk=schunk,
+            deserialize=self._deserialize_mode,
+            _serialize_version=self._serialize_version,
+        )
         self.storage.meta = self._estore.storage.meta
 
     @staticmethod
@@ -684,14 +744,22 @@ class DictStorePython(DictStoreBase):
             if storage.urlpath is None:
                 storage.urlpath = self.estore_path
                 storage.mode = self.mode
+        # The DictStore keeps its leaves in an inner EmbedStore, so that store still needs its
+        # own `b2embed` serialization signature.  Merge it *under* the container marker
+        # (`b2dict`/`b2tree`) instead of letting the marker replace it, so the container is
+        # identifiable as a DictStore while remaining a valid EmbedStore (readable by the C
+        # backend, which requires `b2embed`).  The version must track `_serialize_version`, as
+        # `b2embed.version` is what a reader uses to pick the serialization format.
+        estore_meta = {"b2embed": {"version": self._serialize_version}, **self.storage.meta}
         self._estore = EmbedStore(
             urlpath=self.estore_path,
             mode=self.mode,
             cparams=cparams,
             dparams=dparams,
             storage=storage,
-            meta=self.storage.meta,
+            meta=estore_meta,
             deserialize=self._deserialize_mode,
+            _serialize_version=self._serialize_version,
         )
         self._update_map_tree()
 

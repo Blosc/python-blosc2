@@ -76,6 +76,13 @@ cdef extern from "stores.h":
     int blosc2_embed_store_get_dparams(blosc2_embed_store* estore, blosc2_dparams** dparams)
     int blosc2_embed_store_get_mmap_mode(blosc2_embed_store* estore, char** mode)
 
+    int blosc2_embed_store_meta_exists(blosc2_embed_store* estore, const char* name)
+    int blosc2_embed_store_meta_add(blosc2_embed_store* estore, const char* name, uint8_t* content, int32_t content_len)
+    int blosc2_embed_store_meta_update(blosc2_embed_store* estore, const char* name, uint8_t* content, int32_t content_len)
+    int blosc2_embed_store_meta_get(blosc2_embed_store* estore, const char* name, uint8_t** content, int32_t* content_len)
+    int blosc2_embed_store_meta_get_length(blosc2_embed_store* estore)
+    int blosc2_embed_store_meta_get_names(blosc2_embed_store* estore, char** names)
+
     # Opaque type
     ctypedef struct blosc2_dict_store:
         pass

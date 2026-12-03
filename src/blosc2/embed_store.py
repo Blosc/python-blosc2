@@ -55,16 +55,12 @@ class EmbedStorePythonBackend:
     ):
         """Initialize EmbedStore."""
         _serialize_version = kwargs.pop("_serialize_version", 1)
-
         self._with_context = False
         self._embed_map_saver: Callable[[], None]
         self._embed_map_loader: Callable[[], None]
-        if _serialize_version == 1:
-            self._embed_map_saver = self._embed_map_saver_v1
-            self._embed_map_loader = self._embed_map_loader_v1
-        else:  # _serialize_version is 2
-            self._embed_map_saver = self._embed_map_saver_v2
-            self._embed_map_loader = self._embed_map_loader_v2
+        # `_serialize_version` selects the format of a store being *written*; when opening an
+        # existing one, its own `b2embed` metalayer is authoritative (see _detect_serialize_version).
+        self._set_serialize_version(_serialize_version)
 
         # For some reason, the SChunk store cannot achieve the same compression ratio as the NDArray store,
         # although it is more efficient in terms of CPU usage.
@@ -94,6 +90,7 @@ class EmbedStorePythonBackend:
                 initial_mapping_size=getattr(_from_schunk, "initial_mapping_size", None),
             )
             self.storage.meta = _from_schunk.meta
+            self._detect_serialize_version()
             self._set_shared(getattr(_from_schunk, "locking", False))
             self._load_metadata()
             return
@@ -118,6 +115,7 @@ class EmbedStorePythonBackend:
             )
             set_deserialize(self._store, DeserializeMode.SAFE if deserialize is None else deserialize)
             self.storage.meta = self._store.meta
+            self._detect_serialize_version()
             self._set_shared(self.storage.locking)
             self._load_metadata()
             return
@@ -125,7 +123,9 @@ class EmbedStorePythonBackend:
         _cparams = copy.deepcopy(self.cparams)
         _cparams.typesize = 1  # ensure typesize is set to 1 for byte storage
         _storage = self.storage
-        _storage.meta = meta if meta is not None else {"b2embed": {"version": 1}}
+        # The metalayer records the serialization format of the map, so a store written as V2
+        # advertises it and can be read back (by us or by the C backend) without hints.
+        _storage.meta = meta if meta is not None else {"b2embed": {"version": _serialize_version}}
         effective_deserialize = DeserializeMode.FULL if deserialize is None else deserialize
         if self._schunk_store:
             self._store = blosc2.SChunk(
@@ -343,6 +343,25 @@ class EmbedStorePythonBackend:
         self._sync_metadata()
         for key in self._embed_map:
             yield key, self[key]
+
+    def _set_serialize_version(self, version: int) -> None:
+        """Point the map saver/loader at the given serialization format (1 or 2)."""
+        if version == 2:
+            self._embed_map_saver = self._embed_map_saver_v2
+            self._embed_map_loader = self._embed_map_loader_v2
+        else:
+            self._embed_map_saver = self._embed_map_saver_v1
+            self._embed_map_loader = self._embed_map_loader_v1
+
+    def _detect_serialize_version(self) -> None:
+        """Adopt the serialization format recorded in the store's own ``b2embed`` metalayer.
+
+        An existing store says which format its key map is in, so that metalayer is
+        authoritative when opening one; a ``_serialize_version`` hint only matters when
+        *writing*.  Stores without the metalayer (legacy) are read as V1.
+        """
+        version = dict(self.storage.meta).get("b2embed", {}).get("version", 1)
+        self._set_serialize_version(version)
 
     def _embed_map_saver_v1(self) -> None:
         metadata = {"embed_map": self._embed_map, "current_offset": self._current_offset}

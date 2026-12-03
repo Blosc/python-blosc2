@@ -171,6 +171,66 @@ cdef class EmbedStore_ItemsIterator(EmbedStore_Iterator):
         self._do_next()
         return self._get_key(), self._get_container()
 
+# This class provides the interface to use the metalayers of the EmbedStore
+cdef class EmbedStoreMeta:
+    cdef blosc2_embed_store* estore
+
+    def __cinit__(self, EmbedStore store):
+        self.estore = store.estore
+
+    def __dealloc__(self):
+        ... # Does nothing
+
+    def exists(self, key):
+        cdef bytes name = key.encode("utf-8") if isinstance(key, str) else key
+        cdef int rc = blosc2_embed_store_meta_exists(self.estore, name)
+        return <bint> rc >= 0
+
+    def get(self, key):
+        cdef bytes name = key.encode("utf-8") if isinstance(key, str) else key
+        if blosc2_embed_store_meta_exists(self.estore, name) < 0:
+            raise KeyError(key)
+        cdef uint8_t* content = NULL
+        cdef int32_t content_len = 0
+        check_no_error( blosc2_embed_store_meta_get(self.estore, name, &content, &content_len), f"There was an error while attempting to get a metalayer with name {key}")
+        try:
+            # meta_get() hands back a malloc'ed copy (NULL for an empty metalayer), so it is
+            # the caller's to release.
+            if content == NULL:
+                return b""
+            return content[:content_len]
+        finally:
+            free(content)
+
+    def set(self, key, content):
+        cdef bytes name = key.encode("utf-8") if isinstance(key, str) else key
+        cdef bytes encoded_content = content.encode("utf-8") if isinstance(content, str) else bytes(content)
+        # Add the metalayer when it does not exist yet, update it otherwise.
+        if blosc2_embed_store_meta_exists(self.estore, name) >= 0:
+            check_no_error( blosc2_embed_store_meta_update(self.estore, name, encoded_content, len(encoded_content)), f"Could not update the metalayer {key}" )
+        else:
+            check_no_error( blosc2_embed_store_meta_add(self.estore, name, encoded_content, len(encoded_content)), f"Could not add the metalayer {key}" )
+
+    def __len__(self):
+        return blosc2_embed_store_meta_get_length(self.estore)
+
+    def keys(self):
+        cdef int n = blosc2_embed_store_meta_get_length(self.estore)
+        if n < 0:
+            check_no_error(n, "Could not get the number of metalayers")
+        if n == 0:
+            return []
+        cdef char** names = <char**> malloc(n * sizeof(char*))
+        if names == NULL:
+            raise MemoryError("Could not allocate memory for the metalayer names")
+        try:
+            # get_names() fills `names` with borrowed pointers to the schunk's own names, so
+            # only the array that we allocated is released.
+            check_no_error(blosc2_embed_store_meta_get_names(self.estore, names), "Could not get the metalayer names")
+            return [names[i].decode("utf-8") for i in range(n)]
+        finally:
+            free(<void*> names)
+
 cdef class EmbedStore:
     cdef blosc2_embed_store* estore
 
@@ -561,7 +621,6 @@ cdef class DictStore:
 
     def set(self, key, value):
         if isinstance(value, np.ndarray):
-            print(f"DictStore.set(key='{key}'): Setting np.ndarray")
             converted_arr = <NDArray> blosc2.asarray(value, cparams=self.get_cparams(), dparams=self.get_dparams())
             self._set_ndarray(key, converted_arr.array)
         elif isinstance(value, SChunk):

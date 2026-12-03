@@ -1874,12 +1874,10 @@ def _open_special_store(urlpath, mode, offset, *, deserialize=DeserializeMode.SA
             from blosc2.remote_store import RemoteStore
 
             return RemoteStore._open_artifact(urlpath, mode=mode, **kwargs)
-        if "b2embed" in schunk_meta:
-            if offset != 0:
-                raise ValueError("Offset must be 0 for EmbedStore")
-            from blosc2.embed_store import EmbedStore
-
-            return EmbedStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
+        # b2dict/b2tree are checked before b2embed: a DictStore/TreeStore keeps its leaves
+        # in an inner EmbedStore, so its container carries both the embed's own `b2embed`
+        # metalayer and the container's own `b2dict`/`b2tree` one.  A plain EmbedStore only
+        # carries `b2embed`, so it still resolves here.
         if "b2dict" in schunk_meta:
             if offset != 0:
                 raise ValueError("Offset must be 0 for DictStore")
@@ -1892,6 +1890,12 @@ def _open_special_store(urlpath, mode, offset, *, deserialize=DeserializeMode.SA
             from blosc2.tree_store import TreeStore
 
             return TreeStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
+        if "b2embed" in schunk_meta:
+            if offset != 0:
+                raise ValueError("Offset must be 0 for EmbedStore")
+            from blosc2.embed_store import EmbedStore
+
+            return EmbedStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
 
     return _store_from_extension(urlpath, mode, offset, deserialize=deserialize, **kwargs)
 
