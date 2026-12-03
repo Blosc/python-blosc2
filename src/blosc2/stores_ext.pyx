@@ -33,6 +33,7 @@ from .blosc2_ext cimport (
     BLOSC2_ERROR_NULL_POINTER,
     BLOSC2_ERROR_FILE_OPEN,
     BLOSC2_ERROR_INVALID_PARAM,
+    BLOSC2_ERROR_NOT_FOUND,
 )
 
 from cpython.pycapsule cimport PyCapsule_New, PyCapsule_GetPointer
@@ -560,6 +561,7 @@ cdef class DictStore:
 
     def set(self, key, value):
         if isinstance(value, np.ndarray):
+            print(f"DictStore.set(key='{key}'): Setting np.ndarray")
             converted_arr = <NDArray> blosc2.asarray(value, cparams=self.get_cparams(), dparams=self.get_dparams())
             self._set_ndarray(key, converted_arr.array)
         elif isinstance(value, SChunk):
@@ -571,16 +573,20 @@ cdef class DictStore:
         elif isinstance(value, blosc2.C2Array):
             self._set_remote(key, value.urlbase, value.path)
         else:
-                raise TypeError(f"Unsupported type detected: {type(value)}")
+            raise TypeError(f"Unsupported type detected: {type(value)}")
 
     def get(self, key, default=None):
         cdef bytes encoded_key = key.encode("utf-8")
         cdef blosc2_store_value value
         cdef int rc = blosc2_dict_store_get(self.dstore, encoded_key, &value)
-        if rc < 0: # This also includes BLOSC2_ERROR_NOT_FOUND
+        cdef object item = None
+        if rc == BLOSC2_ERROR_NOT_FOUND:
+            print(f"DictStore.get(key='{key}'): BLOSC2_ERROR_NOT_FOUND")
             return default
-        item = python_object_from_blosc2_store_value(&value, blosc2_dict_store_get_open_mode(self.dstore))
+        elif rc < 0:
+            check_no_error(rc, f"An error occurred while attempting to get a value")
 
+        item = python_object_from_blosc2_store_value(&value, blosc2_dict_store_get_open_mode(self.dstore))
         if isinstance(item, RemoteValue):
             # Obtain a C2Array
             if self.deserialize is blosc2.DeserializeMode.SAFE:

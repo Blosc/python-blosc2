@@ -37,7 +37,7 @@ class DictStoreBase: ...
 class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
     def __init__(
         self,
-        localpath: os.PathLike[Any] | str | bytes,
+        localpath: os.PathLike[Any] | str | bytes | None = None,
         mode: str = "a",
         tmpdir: str | None = None,
         cparams: blosc2.CParams | None = None,
@@ -1437,11 +1437,6 @@ class DictStore(DictStorePython, metaclass=abc.ABCMeta):
     def __new__(cls, *args, _c_api: bool = False, **kwargs):
         # `_c_api` is captured here so it is never forwarded to a backend's __init__.
         if cls is DictStore and _c_api:
-            # Build the C backend in full: it subclasses a cdef class, so calling it runs
-            # its __cinit__ (and __init__) exactly once.  The virtual-subclass registration
-            # below makes isinstance(x, DictStore) true, but CPython's type_call() uses the
-            # real MRO (PyObject_TypeCheck), which does *not* count virtual subclasses, so
-            # DictStore.__init__ is not invoked a second time.
             return DictStoreC(*args, **kwargs)
         return super().__new__(cls)
 

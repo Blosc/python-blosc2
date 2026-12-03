@@ -646,23 +646,12 @@ class EmbedStore(EmbedStorePythonBackend, metaclass=abc.ABCMeta):
     """
 
     def __new__(cls, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
-        # `_c_api`/`_serialize_version` are captured here so they are never forwarded to a
-        # backend's __init__ (the C backend takes neither).
-        # `_from_schunk` always uses the Python backend: the C one does not adopt a
-        # caller-owned SChunk yet (see the TODO in EmbedStoreC.__init__).
         if cls is EmbedStore and _c_api and kwargs.get("_from_schunk") is None:
-            # Build the C backend in full: calling it runs its cdef __cinit__ (and __init__)
-            # exactly once.  The virtual-subclass registration makes isinstance() true, but
-            # CPython's type_call() uses the real MRO (PyObject_TypeCheck), which does not
-            # count virtual subclasses, so __init__ is not invoked a second time.
             return EmbedStoreC(*args, **kwargs)
         return super().__new__(cls)
 
     def __init__(self, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
         if _c_api and kwargs.get("_from_schunk") is not None:
-            # The C backend serializes metadata in the v2 layout, so rehydrating it through
-            # the Python backend must use v2 (the C backend still cannot adopt a caller-owned
-            # SChunk).  This mirrors the previous factory's `_c_api` + `_from_schunk` branch.
             _serialize_version = 2
         # Only reached for the Python backend (the factory already consumed `_c_api`).
         super().__init__(*args, _serialize_version=_serialize_version, **kwargs)
