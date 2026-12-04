@@ -48,7 +48,13 @@ TIMEOUT = 15
 def _httpx():
     # Lazy import: c2array.py is imported unconditionally by blosc2/__init__.py,
     # so this keeps httpx's import cost off users who never touch C2Array/Proxy.
-    import httpx
+    try:
+        import httpx
+    except ImportError as exc:
+        raise ImportError(
+            "Remote Caterva2/HTTP access requires 'httpx[http2]'. "
+            'Install it with: pip install "blosc2[remote]" (or pip install "httpx[http2]").'
+        ) from exc
 
     return httpx
 

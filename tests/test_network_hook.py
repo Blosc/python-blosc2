@@ -2,7 +2,6 @@
 
 from types import SimpleNamespace
 
-import httpx
 import pytest
 
 from conftest import pytest_runtest_call
@@ -26,6 +25,7 @@ def test_network_hook_leaves_execution_to_pytest(network):
 
 @pytest.mark.parametrize("network", [False, True])
 def test_network_hook_only_skips_marked_transport_errors(network):
+    httpx = pytest.importorskip("httpx")
     item = SimpleNamespace(get_closest_marker=lambda name: pytest.mark.network if network else None)
     hook = pytest_runtest_call(item)
     next(hook)
