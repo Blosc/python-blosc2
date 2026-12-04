@@ -1602,9 +1602,12 @@ def print_versions():
         print(f"  {clib}: {clib_versions[clib]}")
     print(f"miniexpr version: {blosc2_ext.MINIEXPR_VERSION_STRING}")
     print(f"NumPy version: {np.__version__}")
-    import httpx
-
-    print(f"httpx version: {httpx.__version__}")
+    try:
+        import httpx
+    except ImportError:
+        print("httpx version: not installed")
+    else:
+        print(f"httpx version: {httpx.__version__}")
     print(f"Python version: {sys.version}")
     (sysname, _nodename, release, version, machine, processor) = platform.uname()
     print(f"Platform: {sysname}-{release}-{machine} ({version})")
