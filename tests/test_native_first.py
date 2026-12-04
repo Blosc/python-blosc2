@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_native_first, resident_map_kernel
-from conftest import orthogonal_cases, typed_graph_route
+from conftest import admitted_tasks, orthogonal_cases, typed_graph_route
 
 pytestmark = pytest.mark.skipif(blosc2.IS_WASM, reason="Native graph JIT is unavailable on WASM")
 
@@ -394,9 +394,8 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
         expr = blosc2.lazyexpr("x + 1", {"x": x})
         result = expr.sum(keepdims=keepdims)
         np.testing.assert_allclose(result, np.sum(x + 1, keepdims=keepdims), rtol=1e-12)
-        typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
         assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
-        assert expr._native_execution_report["threads"] == (1 if typed else 2)
+        assert expr._native_execution_report["threads"] == admitted_tasks(2)
         serial = expr.sum(keepdims=keepdims, _require_native=True, jit=True)
         np.testing.assert_allclose(result, serial, rtol=1e-12)
         assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
