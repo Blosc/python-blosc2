@@ -31,9 +31,10 @@ def test_pairwise_storage_and_thread_invariance(automatic_pairwise, dtype, mappe
     values[::3] *= 1e6
     expected = math.fsum(float(x) for x in (values + values if mapped else values))
     first_bits = None
-    # Sweep workers on a fixed layout, then layouts with a fixed worker count.
-    for chunk, block, worker_counts in ((1024, 256, (1, 2, 8)), (1000, 100, (2,)), (65, 5, (2,))):
-        arr = blosc2.asarray(values, chunks=(chunk,), blocks=(block,))
+    cases = [(values, (1, 2, 8))]
+    for chunk, block, workers in ((1024, 256, (1, 2, 8)), (1000, 100, (2,)), (65, 5, (2,))):
+        cases.append((blosc2.asarray(values, chunks=(chunk,), blocks=(block,)), workers))
+    for arr, worker_counts in cases:
         for threads in worker_counts:
             blosc2.set_nthreads(threads)
             expr = blosc2.lazyexpr("a + a" if mapped else "a", {"a": arr})
@@ -41,7 +42,9 @@ def test_pairwise_storage_and_thread_invariance(automatic_pairwise, dtype, mappe
             assert result.shape == ()
             assert result.dtype == np.dtype(dtype)
             report = expr._native_execution_report
-            assert report["route"] == "c-blosc2-typed-storage"
+            assert report["requested_workers"] == threads
+            route = "c-blosc2-typed-resident" if arr is values else "c-blosc2-typed-storage"
+            assert report["route"] == route
             assert report["summation"] == "fixed-pairwise"
             assert report["identity_map_skipped"] == (not mapped)
             assert report["input_materialization_bytes"] == 0

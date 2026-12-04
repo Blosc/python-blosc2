@@ -106,13 +106,13 @@ def test_resident_output_and_no_failure_replay(monkeypatch):
     assert calls == [1]
 
 
-def test_ordered_reduction_stays_in_c():
+def test_native_required_ordered_reduction_stays_in_c():
     # The old Python partial reductions changed the serial leaf order.
     x = np.tile(np.array([1e16, 1.0, -1e16, 1.0]), 131_073)
     plan = NativeGraph.from_expression("sum(x + 0)", {"x": "float64"}, jit=True)
     expected = plan.evaluate({"x": x})
     expr = blosc2.lazyexpr("sum(x + 0)", {"x": x})
-    actual = expr.compute(jit=True)
+    actual = expr.compute(jit=True, _require_native=True)
     assert actual.tobytes() == expected.tobytes()
     assert expr._native_execution_report["tasks"] == 1
 

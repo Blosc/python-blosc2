@@ -2436,7 +2436,7 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     pinfo = plan.info()
     use_pairwise = (
         typed
-        and compressed
+        and (compressed or parallel_reductions)
         and reduction
         and plan.stages == 1
         and red_info.get("op") == "sum"
