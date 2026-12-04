@@ -66,6 +66,7 @@ def test_missing_image_dependency_does_not_read(monkeypatch):
     ],
 )
 def test_file_action_hints_match_capabilities(name, external, toggle):
+    pytest.importorskip("rich")
     from blosc2.b2view.file_preview import file_actions, file_fallback
     from blosc2.b2view.render import make_preview_renderables
 

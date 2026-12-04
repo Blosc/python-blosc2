@@ -154,6 +154,12 @@ test-command = "python -c \"import blosc2; blosc2.print_versions()\""
 manylinux-x86_64-image = "manylinux_2_28"
 manylinux-aarch64-image = "manylinux_2_28"
 
+[tool.cibuildwheel.windows]
+# blosc2_ext.pyd links dynamically against blosc2/lib/libblosc2.dll (loaded
+# via os.add_dll_directory in blosc2/__init__.py); exclude it from delvewheel
+# so it is neither flagged missing nor duplicated into blosc2.libs/.
+repair-wheel-command = "delvewheel repair --exclude libblosc2.dll -w {dest_dir} -v {wheel}"
+
 [tool.scikit-build]
 # Build a single Stable ABI (abi3) wheel covering CPython 3.11+ instead of one
 # wheel per minor version.  CMakeLists.txt turns the SKBUILD_SABI_* variables
