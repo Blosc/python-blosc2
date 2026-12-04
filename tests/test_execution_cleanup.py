@@ -134,12 +134,13 @@ def test_configured_borrowed_kernel_retains_policy_and_owner():
 
 def test_authored_kernel_uses_borrowed_traversal():
     @blosc2.menudet(jit=True, partitions=(4096,))
-    def mapped(x):
-        return x + 1
+    def mapped(x, y):
+        return x + (y - 1)
 
     x = np.arange(524_291, dtype=np.float64)
-    lazy = mapped(x)
-    np.testing.assert_array_equal(lazy[:], x + 1)
+    y = x * 2
+    lazy = mapped(x, y)
+    np.testing.assert_array_equal(lazy[:], x + (y - 1))
     assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage"
     check_tasks(lazy._source_execution_report, 4)
 

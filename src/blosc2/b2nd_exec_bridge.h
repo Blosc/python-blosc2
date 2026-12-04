@@ -479,8 +479,9 @@ static void b2_exec_fill_cb_report(b2_exec_callback_report *report,
 }
 
 static void b2_exec_fill_view_operand(const b2_exec_view *v, b2nd_operand_t *op) {
-    *op = (b2nd_operand_t)B2ND_OPERAND_INITIALIZER;
-    op->kind = B2ND_OPERAND_VIEW;
+    /* Initialize the view union member so optional metadata comes from the schedule. */
+    *op = (b2nd_operand_t){.struct_size = sizeof(*op), .kind = B2ND_OPERAND_VIEW,
+                           .as = {.view = {0}}};
     op->as.view.base = v->base;
     op->as.view.capacity = v->capacity;
     op->as.view.offset = v->offset;
