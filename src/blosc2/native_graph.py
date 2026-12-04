@@ -868,9 +868,7 @@ def compute_native_prefilter_if_eligible(  # noqa: C901 -- metadata-only layout/
         # Graph preparation currently accepts math policy, not compiler options.
         # Preserve its NumPy semantic profile and weak captures, then import the
         # validated map artifact through the option-aware Menudet compiler.
-        plan, inputs, reduction = lower_native_graph(
-            expr, jit=False, allow_output=True
-        )
+        plan, inputs, reduction = lower_native_graph(expr, jit=False, allow_output=True)
         if reduction or plan.info()["stages"] != 1:
             return None
         kernel = (
@@ -991,7 +989,7 @@ def _compute_native_stored_output(expr, output, options, *, jit=True):
     return output
 
 
-def _parallel_resident_reduction(plan, inputs, shape, tile_items):
+def _parallel_resident_reduction(plan, inputs, shape, tile_items, *, integer_sum=False):
     """Automatic whole-domain reductions; strict native execution keeps serial order."""
     from concurrent.futures import wait
 
@@ -1009,8 +1007,8 @@ def _parallel_resident_reduction(plan, inputs, shape, tile_items):
     axes = info["axes"]
     if axes is not None and {a % len(shape) for a in axes} != set(range(len(shape))):
         return None
-    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
-    output_kind = "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
+    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS or integer_sum else "f"
+    output_kinds = "iu" if integer_sum else "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
     if any(
         type(value) is not np.ndarray
         or value.shape != shape
@@ -1035,7 +1033,7 @@ def _parallel_resident_reduction(plan, inputs, shape, tile_items):
         schedule = plan.specialize(
             {name: (value.dtype, value.shape) for name, value in arrays.items()}, worker_tile_items
         )
-        if schedule.info()["dtype"].kind != output_kind:
+        if schedule.info()["dtype"].kind not in output_kinds:
             return None
         schedules.append((schedule, arrays))
     futures = []
@@ -2446,9 +2444,28 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         and pinfo.get("map_dtype", pinfo.get("inferred_dtype", pinfo.get("dtype")))
         == pinfo.get("inferred_dtype", pinfo.get("dtype"))
     )
-    typed_result = None
-    if (
+    sum_dtype = pinfo.get("inferred_dtype", pinfo.get("dtype"))
+    map_dtype = pinfo.get("map_dtype", sum_dtype)
+    integer_sum = (
         typed
+        and parallel_reductions
+        and not compressed
+        and full_selection
+        # Worker dispatch and partial merging cost more than a short integer scan.
+        and math.prod(shape) >= 2_000_000
+        and red_info.get("op") == "sum"
+        and map_dtype.kind in "iu"
+        and sum_dtype.kind in "iu"
+        and np.can_cast(map_dtype, sum_dtype, casting="safe")
+    )
+    typed_result = (
+        _parallel_resident_reduction(plan, inputs, shape, tile_items, integer_sum=True)
+        if integer_sum
+        else None
+    )
+    if (
+        typed_result is None
+        and typed
         and full_selection
         and storage_ok
         and not (compressed and plan.stages > 1)

@@ -406,6 +406,21 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
         blosc2.set_nthreads(previous)
 
 
+@pytest.mark.parametrize("right_dtype", ["int32", "uint32"])
+def test_native_first_parallel_integer_sum(native_first_runtime, right_dtype):
+    previous = blosc2.set_nthreads(2)
+    try:
+        x = np.arange(2_000_003, dtype=np.int32) + np.int32(2**30)
+        y = x if right_dtype == "int32" else x.astype("uint32") + np.uint32(2**31)
+        expr = blosc2.lazyexpr("x + y", {"x": x, "y": y})
+        actual = expr.sum()
+        assert actual.dtype == np.dtype("int64")
+        np.testing.assert_array_equal(actual, (x + y).sum())
+        assert expr._native_execution_report["threads"] == admitted_tasks(2)
+    finally:
+        blosc2.set_nthreads(previous)
+
+
 @pytest.mark.parametrize("case", ["broadcast", "strided", "initial", "axis", "single_thread"])
 def test_native_first_sum_keeps_serial_when_not_parallel_eligible(case, native_first_runtime):
     previous = blosc2.set_nthreads(1 if case == "single_thread" else 2)
