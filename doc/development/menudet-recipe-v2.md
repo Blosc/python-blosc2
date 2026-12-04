@@ -19,9 +19,9 @@ The variable-length `b2o` MessagePack payload contains:
     "kind": "menudet",
     "version": 2,
     "recipe": {...},
-    "shape": [...],       # logical input domain, not necessarily result shape
+    "shape": [...],  # logical input domain, not necessarily result shape
     "partitions": [...],  # immutable logical reduction/context groups
-    "operands": {...},    # existing versioned references or inline recipes
+    "operands": {...},  # existing versioned references or inline recipes
 }
 ```
 
