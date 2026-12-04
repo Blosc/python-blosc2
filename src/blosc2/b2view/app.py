@@ -1781,7 +1781,9 @@ def _http_download(url: str, dest: str, on_progress) -> None:
     interrupted download never leaves a corrupt file at the final name.  *total*
     is ``None`` when the server sends no ``Content-Length``.
     """
-    import httpx
+    from blosc2.c2array import _httpx
+
+    httpx = _httpx()
 
     tmp = dest + ".part"
     with httpx.stream("GET", url, timeout=30) as resp:
@@ -1807,9 +1809,9 @@ def _fetch_remote_size(info_url: str) -> int | None:
     metadata call is what makes the progress bar determinate.  Any failure
     (network, missing key) just yields None -> an indeterminate bar.
     """
-    import httpx
-
     try:
+        import httpx
+
         resp = httpx.get(info_url, timeout=15)
         resp.raise_for_status()
         return int(resp.json()["cbytes"])
@@ -2498,10 +2500,13 @@ class B2ViewApp(App):
             # startup failure. Leaf/list/page failures remain nonfatal too.
             self._remote_error(exc)
             return
-        import httpx
+        try:
+            import httpx
+        except ImportError:
+            httpx = None
         from rich.text import Text
 
-        if isinstance(exc, httpx.HTTPStatusError):
+        if httpx is not None and isinstance(exc, httpx.HTTPStatusError):
             response = exc.response
             reason = httpx.codes.get_reason_phrase(response.status_code)
             detail = f"HTTP {response.status_code} {reason}."

@@ -117,7 +117,7 @@ async def test_read_failure_preserves_metadata_and_has_safe_fallback(file_source
         assert "O: open externally" in body
         assert "T:" not in body
         assert app._selected_info.kind == "file"
-        from rich.console import Console
+        Console = pytest.importorskip("rich.console").Console
 
         console = Console(file=io.StringIO(), width=120)
         console.print(app.query_one("#metadata", Static).content)

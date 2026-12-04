@@ -1688,7 +1688,7 @@ def test_a_small_frame_is_read_over_ranges(server, any_chunk_wants_blocks):
 def test_the_shared_client_keeps_no_cookies():
     # One client serves every C2Array, so a `Set-Cookie` kept from any of them
     # would start authorizing requests that asked for none
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     client = blosc2.c2array._sync_client()
     request = httpx.Request("GET", "http://127.0.0.1/api/fetch/x")

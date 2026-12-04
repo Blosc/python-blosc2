@@ -69,6 +69,20 @@ def _configure_libtcc_runtime_path():
 
 _configure_libtcc_runtime_path()
 
+_WINDOWS_DLL_DIR_HANDLES = []
+
+
+def _configure_windows_dll_dirs():
+    """Register bundled DLL directory on Windows before loading blosc2_ext."""
+    if platform.system() != "Windows" or not hasattr(os, "add_dll_directory"):
+        return
+    lib_dir = Path(__file__).resolve().parent / "lib"
+    if lib_dir.is_dir():
+        _WINDOWS_DLL_DIR_HANDLES.append(os.add_dll_directory(str(lib_dir)))
+
+
+_configure_windows_dll_dirs()
+
 _WASM_MINIEXPR_ENABLED = not IS_WASM
 
 __version__ = __version__
