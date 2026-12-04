@@ -13,7 +13,6 @@ import threading
 import time
 import traceback
 
-import httpx
 import pytest
 
 import blosc2
@@ -80,7 +79,13 @@ requires_jit = pytest.mark.skipif(
 )
 
 
-_NETWORK_ERRORS = (httpx.HTTPError,)
+_NETWORK_ERRORS = ()
+try:
+    import httpx
+except ImportError:
+    pass
+else:
+    _NETWORK_ERRORS += (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound
 except ImportError:

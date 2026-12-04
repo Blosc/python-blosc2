@@ -36,9 +36,6 @@ dependencies = [
     "numpy>=1.26",
     "ndindex",
     "msgpack",
-    "pydantic",
-    "httpx[http2]",
-    "rich",
     "threadpoolctl; platform_machine != 'wasm32'",
 ]
 version = "5.0.0.alpha1"
@@ -67,6 +64,8 @@ hires = ["blosc2[images]", "matplotlib"]
 # backends (s3fs, gcsfs, adlfs...) are the caller's install:
 # `pip install "blosc2[fsspec]" s3fs`.
 fsspec = ["fsspec[http]"]
+# Remote Caterva2/HTTP access (C2Array, RemoteCTable, b2view remote downloads).
+remote = ["httpx[http2]"]
 
 [project.scripts]
 parquet-to-blosc2 = "blosc2.cli.parquet_to_blosc2:main"
@@ -81,6 +80,7 @@ dev = [
     "dask",
     "h5py",
     "hdf5plugin",
+    "httpx[http2]",
     "jupyterlab",
     "matplotlib",
     "pandas",
@@ -126,6 +126,7 @@ test = [
     "psutil; platform_machine != 'wasm32'",
     # torch is optional because it is quite large (but will still be used if found)
     # "torch; platform_machine != 'wasm32'",
+    "httpx[http2]; platform_machine != 'wasm32'",
 ]
 doc = [
     "sphinx>=8",
@@ -163,6 +164,16 @@ manylinux-aarch64-image = "manylinux_2_28"
 # starts at 3.15 and that Cython cannot emit yet.  So cp314t/cp315t keep
 # building as normal cp3XXt wheels with no extra configuration.
 wheel.py-api = "cp311"
+wheel.exclude = [
+    "blosc2/*.pyx",
+    "blosc2/b2nd_exec.pxi",
+    "blosc2/b2nd_exec_bridge.h",
+    "blosc2/b2nd_exec_stages_bridge.h",
+    "blosc2/matmul_kernels.c",
+    "blosc2/block_reductions.h",
+    "blosc2/pairwise_sum_bridge.h",
+    "blosc2/dsl_*_bridge.h",
+]
 
 [tool.scikit-build.sdist]
 exclude = ["bench*", ".github*"]

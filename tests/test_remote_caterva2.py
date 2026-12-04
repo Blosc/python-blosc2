@@ -42,6 +42,7 @@ def safe(value):
 
 @pytest.fixture
 def caterva2_source(request):
+    pytest.importorskip("httpx")
     if blosc2.IS_WASM:
         pytest.skip("emscripten cannot run a threaded HTTP server")
     array = blosc2.asarray(np.arange(60, dtype=np.int32).reshape(6, 10), chunks=(3, 5), blocks=(1, 5))
@@ -422,7 +423,7 @@ def test_caterva2_cache_identity_separates_inherited_credentials(caterva2_source
 
 @pytest.mark.network
 def test_caterva2_table_discovery_uses_injected_transport(caterva2_source, tmp_path, monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     urlbase, _, _, _ = caterva2_source
     source = blosc2.URLPath("@public/table", urlbase=urlbase)
@@ -512,7 +513,7 @@ def test_caterva2_batches_preserve_types_and_nulls(caterva2_source, tmp_path):
 
 @pytest.mark.network
 def test_caterva2_failed_batch_preserves_destination(caterva2_source, tmp_path):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     urlbase, _, _, stats = caterva2_source
     stats["fail_start"] = 3
@@ -527,7 +528,7 @@ def test_caterva2_failed_batch_preserves_destination(caterva2_source, tmp_path):
 
 @pytest.mark.network
 def test_caterva2_rejects_short_batch_and_single_row_limit(caterva2_source):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     urlbase, _, _, stats = caterva2_source
     with blosc2.RemoteCTable(blosc2.URLPath("@public/table", urlbase=urlbase)) as remote:
@@ -556,7 +557,7 @@ def test_caterva2_hierarchy_materialization(caterva2_source, tmp_path):
 
 
 def test_c2array_only_maps_http_404_to_missing():
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     for status, expected in (
         (404, FileNotFoundError),
