@@ -4,10 +4,15 @@ When reading Blosc2 containers, enabling `mmap_mode="r"` reads data by
 memory-mapping the file. This mode reads the compressed chunks through
 OS-managed pages, rather than copying the chunks to intermediate buffers.
 Opening containers through mmap is generally recommended for workloads with
-random read patterns and/or concurrent read-only access. This article
+random read patterns and/or concurrent read-only access. This guide
 summarizes how mmap works in Blosc2, and related benchmarks.
 
 ## How mmap reads work
+
+With an on-disk container, Blosc2 can process data in chunks without
+loading the whole dataset into RAM. For example, a machine with 16 GB of
+RAM can open a 100 GB container and read individual chunks without loading
+all 100 GB. This is supported by both regular file I/O and mmap.
 
 When chunks are read through regular I/O, the compressed data is copied into
 an intermediate buffer via the `read` syscall. With mmap, we can instead
@@ -72,6 +77,26 @@ For more details on mmap modes, `initial_mapping_size`, and other container
 parameters, see [`storage.py`](https://github.com/Blosc/python-blosc2/blob/main/src/blosc2/storage.py).
 
 ## Memory profiling for standard vs. mmap reads
+
+This benchmark measures read time and peak memory while making 8,000
+scattered slice reads with each opening mode:
+
+![open(mmap_mode='r') vs plain open()](optim_tips/tip_06_mmap_read.png)
+
+In this case, `mmap_mode="r"` was about 1.2x faster than regular I/O.
+However, its reported memory peak was much higher. This is because the
+measurement includes process RSS, which counts the mapped pages a
+process has accessed. Regular file I/O reads those same cached pages
+into a process buffer, but the cached pages are not counted in the
+reader’s RSS.
+
+This is a modest case for mmap, as we are comparing single readers.
+Mmap has a larger advantage when working with multiple concurrent
+readers.
+
+The [Optimization Tips](optimization_tips.md#memory-map-read-only-opens) guide
+explains the result, and [`tip_06_mmap_read.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_06_mmap_read.py)
+contains the benchmark.
 
 ## Chunk and block sizing for mmap
 
@@ -140,10 +165,10 @@ difference gets larger as more readers are added:
 With 8 concurrent readers, mmap yields ~1.1x faster wall time and 5%
 less total CPU. The improvement accounts for regular file I/O requiring
 a syscall and buffer copy for every block read. Although the speed
-improvement is modest, this makes mmap a default for concurrent read-only
-access. And although the benchmark above did not measure the memory
-difference, mmap readers share one set of file-backed pages and avoid the
-temporary private buffer copies made by regular I/O.
+improvement is modest, we recommend using `mmap_mode="r"` for concurrent
+read-only access. And although the benchmark above did not measure the
+memory difference, mmap readers share one set of file-backed pages and
+avoid the temporary private buffer copies made by regular I/O.
 
 See [Sharing
 Containers Across Processes](sharing_across_processes.md#colophon-how-much-does-mmap-help-many-readers)
