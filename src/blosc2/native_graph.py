@@ -14,6 +14,7 @@ import os
 import struct
 import sys
 import threading
+import warnings
 from collections import OrderedDict
 from functools import lru_cache
 
@@ -989,7 +990,7 @@ def _compute_native_stored_output(expr, output, options, *, jit=True):
     return output
 
 
-def _parallel_resident_reduction(plan, inputs, shape, tile_items, *, integer_sum=False):
+def _parallel_resident_reduction(plan, inputs, shape, tile_items):
     """Automatic whole-domain reductions; strict native execution keeps serial order."""
     from concurrent.futures import wait
 
@@ -1007,8 +1008,8 @@ def _parallel_resident_reduction(plan, inputs, shape, tile_items, *, integer_sum
     axes = info["axes"]
     if axes is not None and {a % len(shape) for a in axes} != set(range(len(shape))):
         return None
-    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS or integer_sum else "f"
-    output_kinds = "iu" if integer_sum else "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
+    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
+    output_kinds = "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
     if any(
         type(value) is not np.ndarray
         or value.shape != shape
@@ -1249,6 +1250,141 @@ def _prefilter_graph_reduction(plan, inputs, shape, op, first):
         input_materialization_bytes=0,
     )
     return result.reshape(result_shape), report
+
+
+def compute_native_statistics_if_eligible(
+    expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None
+):
+    """Submit a whole-domain statistical reduction to C-Blosc2."""
+    import blosc2
+
+    from .lazyexpr import _jit_from_env
+
+    policy = blosc2.jit_config.execution_options()
+    jit, backend = _jit_from_env(
+        execution_kwargs.get("jit", policy["jit"]),
+        execution_kwargs.get("jit_backend", policy["jit_backend"]),
+    )
+    if (
+        _NUMPY_VALUE_PROMOTION
+        or type(expr) is not blosc2.LazyExpr
+        or (
+            operation == "mean"
+            and not getattr(blosc2.blosc2_ext, "_b2nd_exec_mean_available", lambda: False)()
+        )
+        or (axis is not None and type(axis) not in (int, tuple))
+        or (
+            where is not None
+            and (
+                type(where) not in (np.ndarray, blosc2.NDArray)
+                or where.dtype != np.dtype("bool")
+                or not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)()
+            )
+        )
+        or (dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")))
+        or expr.dtype.kind not in ("biuf" if operation == "mean" else "biu")
+        or execution_kwargs.get("_require_native") is False
+        or backend is not None
+        or fp_accuracy is not None
+        or policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT
+        or execution_kwargs.keys() - {"jit", "jit_backend", "_require_native"}
+        or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
+        or getattr(expr, "_eval_kwargs", None) is not None
+        or not isinstance(ddof, (int, float, np.integer, np.floating))
+        or not math.isfinite(ddof)
+        or not 0 <= ddof < math.prod(expr.shape) <= 2**53
+        or not _native_first_syntax(expr.expression)
+        or not all(_native_first_operand(value) for value in expr.operands.values())
+        or not any(type(value) in (np.ndarray, blosc2.NDArray) for value in expr.operands.values())
+    ):
+        return None
+    axes = tuple(range(expr.ndim)) if axis is None else (axis,) if type(axis) is int else axis
+    if any(type(a) is not int or not -expr.ndim <= a < expr.ndim for a in axes):
+        return None
+    if len({a % expr.ndim for a in axes}) != len(axes):
+        return None
+    if math.prod(expr.shape[a] for a in axes) <= ddof:
+        return None
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if any(
+        type(value) is blosc2.NDArray for value in expr.operands.values()
+    ) and not typed_storage_inputs_eligible(
+        {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
+    ):
+        return None
+    adapter = GraphAdapter(expr.operands)
+    tree = ast.parse(expr.expression, mode="eval")
+    if any(
+        isinstance(node, ast.Name)
+        and node.id not in expr.operands
+        and node.id not in NATIVE_ELEMENTWISE_CALLS
+        for node in ast.walk(tree)
+    ):
+        return None
+    root = adapter.visit(tree.body)
+    mask = None
+    if where is not None:
+        if np.broadcast_shapes(expr.shape, where.shape) != expr.shape or (
+            type(where) is blosc2.NDArray and not typed_storage_inputs_eligible({"mask": where})
+        ):
+            return None
+        name = "mask"
+        while name in adapter.operands:
+            name += "_"
+        adapter.arrays[name] = where
+        mask = adapter.add("input", name=name, dtype="bool")
+    root = adapter.reduction(
+        operation, root, {"axis": axis, "dtype": dtype, "keepdims": keepdims, "where": mask}
+    )
+    adapter.nodes[root]["ddof"] = float(ddof)
+    try:
+        plan = compile_plan(
+            json.dumps(_graph_document(adapter, root), sort_keys=True, separators=(",", ":")), jit
+        )
+        if plan.info()["executor"] != "c-blosc2":
+            return None
+        plan.specialize({name: (value.dtype, value.shape) for name, value in adapter.arrays.items()})
+    except NotImplementedError:
+        return None
+    except blosc2.MenudetError as error:
+        if error.status not in {"invalid_signature", "unsupported"}:
+            raise
+        return None
+    # Execution failures propagate: never replay after the native request starts.
+    result = compute_native_graph(
+        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True
+    )
+    _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+    return result
+
+
+def _translate_statistical_fp_flags(flags, operation):
+    numpy_flags = ((flags & 1) << 3) | ((flags & 14) >> 1)
+    for bit, category, message in (
+        (2, "divide", "divide by zero"),
+        (4, "over", "overflow"),
+        (8, "under", "underflow"),
+        (1, "invalid", "invalid value"),
+    ):
+        if not flags & bit:
+            continue
+        policy = np.geterr()[category]
+        message = f"{message} encountered in {operation}"
+        if policy == "warn":
+            warnings.warn(message, RuntimeWarning, stacklevel=3)
+        elif policy == "raise":
+            raise FloatingPointError(message)
+        elif policy in {"call", "log"}:
+            handler = np.geterrcall()
+            if handler is None:
+                raise NameError(f"{policy} specified for floating error but no handler found")
+            if policy == "call":
+                handler(message, numpy_flags)
+            else:
+                handler.write(f"Warning: {message}\n")
+        elif policy == "print":
+            print(f"Warning: {message}", file=sys.stderr)
 
 
 def compute_prefilter_moments_if_eligible(
@@ -2437,32 +2573,14 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         and (compressed or parallel_reductions)
         and reduction
         and plan.stages == 1
-        and red_info.get("op") == "sum"
-        and not red_info.get("has_where")
+        and red_info.get("op") in ("sum", "mean")
+        and not red_info.get("has_where", red_info.get("where", False))
         and not red_info.get("axes")
         and pinfo.get("inferred_dtype", pinfo.get("dtype")) in (np.dtype("float32"), np.dtype("float64"))
         and pinfo.get("map_dtype", pinfo.get("inferred_dtype", pinfo.get("dtype")))
         == pinfo.get("inferred_dtype", pinfo.get("dtype"))
     )
-    sum_dtype = pinfo.get("inferred_dtype", pinfo.get("dtype"))
-    map_dtype = pinfo.get("map_dtype", sum_dtype)
-    integer_sum = (
-        typed
-        and parallel_reductions
-        and not compressed
-        and full_selection
-        # Worker dispatch and partial merging cost more than a short integer scan.
-        and math.prod(shape) >= 2_000_000
-        and red_info.get("op") == "sum"
-        and map_dtype.kind in "iu"
-        and sum_dtype.kind in "iu"
-        and np.can_cast(map_dtype, sum_dtype, casting="safe")
-    )
-    typed_result = (
-        _parallel_resident_reduction(plan, inputs, shape, tile_items, integer_sum=True)
-        if integer_sum
-        else None
-    )
+    typed_result = None
     if (
         typed_result is None
         and typed
@@ -2473,7 +2591,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
         count = math.prod(shape)
-        can_parallel = plan.partitionable or use_pairwise
+        can_parallel = plan.partitionable or (
+            use_pairwise and all(value.shape == shape for value in inputs.values())
+        )
         workers = (
             max(1, min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS))
             if parallel_reductions and can_parallel and plan.stages == 1 and not blosc2.IS_WASM

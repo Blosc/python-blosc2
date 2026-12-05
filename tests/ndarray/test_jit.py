@@ -173,7 +173,8 @@ def test_reduc_std_kwargs(sample_data):
         return np.std(((a**3 + np.sin(a * 2)) < c) & (b > 0), axis=1, out=out)
 
     d_jit = reduc_std_jit_cparams(a, b, c)
-    np.testing.assert_equal(d_jit[...], d_nojit[...])
+    # Native centered moments can differ from NumPy's two-pass result by one ulp.
+    np.testing.assert_allclose(d_jit[...], d_nojit[...], rtol=1e-14, atol=0)
     assert d_jit.schunk.cparams.clevel == 1
     assert d_jit.schunk.cparams.codec == blosc2.Codec.LZ4
     assert d_jit.schunk.cparams.filters == [blosc2.Filter.BITSHUFFLE] + [blosc2.Filter.NOFILTER] * 5

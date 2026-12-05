@@ -162,6 +162,22 @@ static int b2_exec_available(void) {
     return b2nd_exec_available() ? 1 : 0;
 }
 
+static int b2_exec_mean_available(void) {
+#ifdef B2ND_EXEC_MEAN_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
+static int b2_exec_masked_statistics_available(void) {
+#ifdef B2ND_EXEC_MASKED_STATISTICS_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
 static void b2_exec_copy_error(me_error *dst, const b2nd_exec_error_t *src) {
     if (!dst || !src) {
         return;
@@ -965,6 +981,8 @@ static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
     return ME_ERR_UNSUPPORTED;
 }
 static int b2_exec_available(void) { return 0; }
+static int b2_exec_mean_available(void) { return 0; }
+static int b2_exec_masked_statistics_available(void) { return 0; }
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
                            int integer_powers, int fp_mode, int accuracy, void **out, me_error *error) {

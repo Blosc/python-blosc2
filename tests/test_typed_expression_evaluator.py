@@ -279,9 +279,13 @@ def test_typed_scalar_reduction_prefilter(monkeypatch, dtype, op, explicit_dtype
         np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
     else:
         np.testing.assert_array_equal(got, expected)
-    assert len(reports) == 1
-    assert reports[0]["output_destination"] == "reduction"
-    assert reports[0]["evaluated_blocks"] == 10
+    if method == "mean":
+        assert not reports
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    else:
+        assert len(reports) == 1
+        assert reports[0]["output_destination"] == "reduction"
+        assert reports[0]["evaluated_blocks"] == 10
 
 
 @pytest.mark.parametrize(

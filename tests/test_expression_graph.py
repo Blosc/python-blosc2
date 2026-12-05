@@ -261,24 +261,28 @@ def test_proxy_wrapper_does_not_hide_custom_source():
 
 
 def test_centering_reduces_once_per_evaluation_across_chunks(monkeypatch):
-    module = importlib.import_module("blosc2.lazyexpr")
+    module = importlib.import_module("blosc2.native_graph")
     data = np.arange(1000.0)
     x = blosc2.asarray(data, chunks=(100,), blocks=(20,))
     expr = blosc2.lazyexpr("x - mean(x)", {"x": x})
-    original = module.reduce_slices
+    original = module.compute_native_graph
     calls = []
 
-    def counted(expression, operands, reduce_args, *args, **kwargs):
-        calls.append(reduce_args["op_str"])
-        return original(expression, operands, reduce_args, *args, **kwargs)
+    def counted(*args, **kwargs):
+        prepared = kwargs.get("prepared")
+        if prepared is not None:
+            reduction = prepared[0].reduction_info()
+            if reduction is not None:
+                calls.append(reduction["op"])
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(module, "reduce_slices", counted)
+    monkeypatch.setattr(module, "compute_native_graph", counted)
     np.testing.assert_allclose(expr[:], data - data.mean())
-    assert calls == ["sum"]
+    assert calls == ["mean"]
     calls.clear()
     x[:] = data * 2
     np.testing.assert_allclose(expr[:], 2 * (data - data.mean()))
-    assert calls == ["sum"]
+    assert calls == ["mean"]
 
 
 def test_metadata_refreshes_after_rebinding_before_first_compute():

@@ -519,8 +519,9 @@ def test_named_typed_graph_has_no_adapter_prepare(monkeypatch):
     actual, _ = schedule.execute({"x": np.array([1, 2, 3], dtype="int16")})
     assert actual.dtype == np.dtype("int64")
     assert actual == 12
-    with pytest.raises(NotImplementedError, match="Ordered reductions"):
-        schedule.execute({"x": np.array([1, 2, 3], dtype="int16")}, workers=2)
+    actual, report = schedule.execute({"x": np.array([1, 2, 3], dtype="int16")}, workers=2)
+    assert actual == 12
+    assert report["tasks"] == admitted_tasks(2)
 
 
 @pytest.mark.parametrize(
@@ -929,8 +930,11 @@ def test_typed_partitionable_metadata():
     assert NativeGraph.from_expression(
         "any(x)", {"x": "int64"}, jit=False, _executor="c-blosc2"
     ).partitionable
-    assert not NativeGraph.from_expression(
+    assert NativeGraph.from_expression(
         "sum(x)", {"x": "int64"}, jit=False, _executor="c-blosc2"
+    ).partitionable
+    assert not NativeGraph.from_expression(
+        "sum(x)", {"x": "float64"}, jit=False, _executor="c-blosc2"
     ).partitionable
     assert not NativeGraph.from_expression(
         "prod(x)", {"x": "int64"}, jit=False, _executor="c-blosc2"

@@ -64,7 +64,8 @@ def _needs_stages(nodes, root):
         if node.get("where") is not None:
             uses[node["where"]] += 1
     return any(
-        index != root and (6 <= node["op"] <= 15 or (node.get("args") and uses[index] > 1))
+        index != root
+        and (6 <= node["op"] <= 15 or node["op"] == 39 or (node.get("args") and uses[index] > 1))
         for index, node in enumerate(nodes)
     )
 
@@ -107,7 +108,7 @@ def _graph(document, policy, overrides=None):
             else {"dtype"}
             if op == "cast"
             else {"dtype", "axes", "keepdims", "initial", "where", "ddof"}
-            if op in {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax", "var", "std"}
+            if op in {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
             else set()
         )
         if set(node) - common - extra:
@@ -160,7 +161,19 @@ def _graph(document, policy, overrides=None):
             )
     root_record = records[root]
     reduction = None
-    if root_record["op"] in {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax", "var", "std"}:
+    if root_record["op"] in {
+        "sum",
+        "prod",
+        "min",
+        "max",
+        "any",
+        "all",
+        "argmin",
+        "argmax",
+        "var",
+        "std",
+        "mean",
+    }:
         reduction = {
             "op": root_record["op"],
             "axes": None if root_record.get("axes") is None else tuple(root_record["axes"]),

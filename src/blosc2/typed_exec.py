@@ -45,8 +45,9 @@ _OPS = {
     "argmax": 13,
     "var": 14,
     "std": 15,
+    "mean": 39,
 }
-_REDUCERS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std"}
+_REDUCERS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
 _RESIDENT_OPS = frozenset(_OPS)
 _OPS.update(
     {
@@ -107,7 +108,10 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
         (not is_root and not allow_stages)
         or (
             node["dtype"] != "auto"
-            and (op not in {"sum", "prod", "min", "max"} or node["dtype"] not in TYPED_RESIDENT_DTYPES)
+            and (
+                op not in {"sum", "prod", "min", "max", "mean", "var", "std"}
+                or node["dtype"] not in TYPED_RESIDENT_DTYPES
+            )
         )
         or (node["where"] is not None and not allow_stages)
     ):
@@ -151,7 +155,7 @@ def _make_typed_graph_adapter_cls():
                 else:
                     return super().visit(node)
                 name = MINIEXPR_FUNCTION_ALIASES.get(name, name)
-                if name in {"argmin", "argmax", "var", "std"}:
+                if name in {"argmin", "argmax", "var", "std", "mean"}:
                     if (method and node.args) or (not method and len(node.args) != 1):
                         raise ValueError("Native reductions require one expression and keyword options")
                     value = self.visit(node.func.value if method else node.args[0])

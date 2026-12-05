@@ -146,7 +146,9 @@ def menudet_author(expression, reduc=None):
 
 
 def benchmark_cparams(codec=blosc2.Codec.BLOSCLZ, clevel=5):
-    return blosc2.CParams(codec=codec, clevel=clevel, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA])
+    return blosc2.CParams(
+        codec=codec, clevel=clevel, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA]
+    )
 
 
 def build_operands(size, kind, dtype="float64", cparams=None, expression=EXPRESSION):
@@ -234,11 +236,13 @@ def make_engines(  # noqa: C901 -- explicit engine routes
         with blosc2.jit_options(**execution):
             kernel = (
                 menudet_author(expression, reduc).specialize(**inputs)
-                if selected in (None, "Menudet")
+                if selected in (None, "Menudet") and reduc not in ("var", "std")
                 else None
             )
 
         def menudet_reduce():
+            if reduc in ("var", "std"):
+                raise NotImplementedError("Menudet DSL has no block variance/std intrinsic")
             resident = inputs if kind == "numpy" else {name: value[:] for name, value in inputs.items()}
             return kernel.evaluate_block(resident).item()
 
@@ -521,7 +525,7 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.add_argument(
         "--reduc",
-        choices=("sum", "mean", "min", "max", "any", "all"),
+        choices=("sum", "mean", "var", "std", "min", "max", "any", "all"),
         help="reduce the expression to a scalar",
     )
     args = parser.parse_args()

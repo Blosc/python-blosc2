@@ -223,11 +223,13 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
     x16 = blosc2.asarray(
         np.arange(-5, 30, dtype=np.int16).reshape(5, 7), chunks=(3, 4), blocks=(2, 3), contiguous=False
     )
-    with pytest.raises(NotImplementedError, match="Ordered"):
-        sum_graph.evaluate_sources({"x": x16}, tile_items=8, workers=2)
+    actual, report = sum_graph.evaluate_sources({"x": x16}, tile_items=8, workers=2, return_report=True)
+    assert actual == 420
+    assert report["tasks"] == admitted_storage_tasks(2)
     sum_sched = sum_graph.specialize({"x": ("int16", (5, 7))}, 8)
-    with pytest.raises(NotImplementedError, match="Ordered"):
-        sum_sched.execute_arrays({"x": x16}, workers=2, max_decode_bytes=24 * 2)
+    actual, report = sum_sched.execute_arrays({"x": x16}, workers=2, max_decode_bytes=24 * 2)
+    assert actual == 420
+    assert report["tasks"] == 1
 
 
 def test_storage_compressed_sink_matched_and_mismatched(monkeypatch):

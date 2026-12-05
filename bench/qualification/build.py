@@ -30,11 +30,19 @@ def exact_sha(value):
 
 
 def native_pins(cmake):
-    miniexpr = re.search(r"FetchContent_Declare\(miniexpr\s+GIT_REPOSITORY\s+\S+\s+GIT_TAG\s+(\w+)", cmake)
+    miniexpr = re.search(
+        r"FetchContent_Declare\(miniexpr\s+GIT_REPOSITORY\s+\S+\s+GIT_TAG\s+(\$\{\w+\}|\w+)", cmake
+    )
     blosc = re.search(r"^set\(BLOSC2_BUNDLED_VERSION\s+(\w+)\)", cmake, re.MULTILINE)
     if not miniexpr or not blosc:
         raise ValueError("Cannot identify integrated native dependency pins")
-    return {"miniexpr_revision": exact_sha(miniexpr[1]), "c_blosc2_revision": exact_sha(blosc[1])}
+    revision = miniexpr[1]
+    if revision.startswith("${"):
+        variable = re.search(r"set\(" + re.escape(revision[2:-1]) + r"\s+(\w+)\)", cmake)
+        if variable is None:
+            raise ValueError("Cannot resolve integrated miniexpr revision variable")
+        revision = variable[1]
+    return {"miniexpr_revision": exact_sha(revision), "c_blosc2_revision": exact_sha(blosc[1])}
 
 
 def wheel_files(path):

@@ -407,18 +407,235 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
 
 
 @pytest.mark.parametrize("right_dtype", ["int32", "uint32"])
-def test_native_first_parallel_integer_sum(native_first_runtime, right_dtype):
+@pytest.mark.parametrize("op", ["sum", "min", "max"])
+def test_native_first_parallel_integer_reduction(native_first_runtime, right_dtype, op, monkeypatch):
+    import blosc2.native_graph as native
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Typed integer reduction used Python partitioning")
+
+    monkeypatch.setattr(native, "_parallel_resident_reduction", forbidden)
     previous = blosc2.set_nthreads(2)
     try:
         x = np.arange(2_000_003, dtype=np.int32) + np.int32(2**30)
         y = x if right_dtype == "int32" else x.astype("uint32") + np.uint32(2**31)
         expr = blosc2.lazyexpr("x + y", {"x": x, "y": y})
-        actual = expr.sum()
-        assert actual.dtype == np.dtype("int64")
-        np.testing.assert_array_equal(actual, (x + y).sum())
+        actual = getattr(expr, op)()
+        expected = getattr(x + y, op)()
+        assert actual.dtype == expected.dtype
+        np.testing.assert_array_equal(actual, expected)
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert expr._native_execution_report["threads"] == admitted_tasks(2)
     finally:
         blosc2.set_nthreads(previous)
+
+
+def test_native_first_integer_variance_with_parallel_mean(native_first_runtime):
+    previous = blosc2.set_nthreads(4)
+    try:
+        x = np.arange(2_000_003, dtype=np.int32)
+        expr = blosc2.lazyexpr("x + y", {"x": x, "y": x + 1})
+        np.testing.assert_allclose(expr.var(), (x + (x + 1)).var(), rtol=1e-12)
+    finally:
+        blosc2.set_nthreads(previous)
+
+
+@pytest.mark.parametrize("operation", ["var", "std"])
+def test_native_integer_moments_delegate_once(operation, native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    x = np.arange(2_000_003, dtype=np.int32)
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+    original = native.compute_native_graph
+    requests = []
+
+    def execute(*args, **kwargs):
+        requests.append(kwargs["prepared"])
+        return original(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Integer moments entered the legacy evaluator")
+
+    monkeypatch.setattr(native, "compute_native_graph", execute)
+    monkeypatch.setattr(blosc2.LazyExpr, "mean", forbidden)
+    monkeypatch.setattr(native, "compute_prefilter_moments_if_eligible", forbidden)
+    previous = blosc2.set_nthreads(4)
+    try:
+        for offset in (0, 3):
+            x += offset
+            actual = getattr(expr, operation)(ddof=1, keepdims=True)
+            expected = getattr(x + x, operation)(ddof=1, keepdims=True)
+            np.testing.assert_allclose(actual, expected, rtol=1e-12)
+            assert actual.dtype == expected.dtype
+            assert actual.shape == expected.shape
+            assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+            assert expr._native_execution_report["tasks"] == admitted_tasks(4)
+        assert len(requests) == 2
+    finally:
+        blosc2.set_nthreads(previous)
+
+
+def test_native_integer_moments_execution_error_is_not_replayed(native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    expr = blosc2.lazyexpr("x + 1", {"x": np.arange(100, dtype=np.int32)})
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("native execution failed")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Native failure replayed through mean")
+
+    monkeypatch.setattr(native, "compute_native_graph", fail)
+    monkeypatch.setattr(blosc2.LazyExpr, "mean", forbidden)
+    with pytest.raises(RuntimeError, match="native execution failed"):
+        expr.var()
+
+
+@pytest.mark.parametrize("case", ["wrapped_map", "mixed", "broadcast"])
+def test_native_integer_moments_preserve_map(case, native_first_runtime):
+    x = np.arange(60, dtype=np.int32).reshape(6, 10)[:, ::2]
+    y = x
+    if case == "wrapped_map":
+        x = x + np.int32(2**30)
+        y = x
+    elif case == "mixed":
+        y = x.astype(np.uint32)
+    else:
+        y = x[:1]
+    expr = blosc2.lazyexpr("x + y", {"x": x, "y": y})
+    output = np.empty((1, 1))
+    assert expr.var(keepdims=True, out=output) is output
+    np.testing.assert_allclose(output, (x + y).var(keepdims=True), rtol=1e-12)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+
+
+@pytest.mark.parametrize("dtype", ["int64", "float32", "float64"])
+def test_native_mean_is_one_request(dtype, native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    x = np.arange(600_003, dtype=dtype)
+    if dtype == "int64":
+        x += np.int64(2**62)
+    expr = blosc2.lazyexpr("x + 0", {"x": x})
+    execute = native.compute_native_graph
+    requests = []
+
+    def once(*args, **kwargs):
+        requests.append(kwargs["prepared"])
+        return execute(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Native mean used Python sum/count decomposition")
+
+    monkeypatch.setattr(native, "compute_native_graph", once)
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
+    destination = np.empty((1,), dtype="float32" if dtype == "float32" else "float64")
+    assert expr.mean(keepdims=True, out=destination) is destination
+    expected = x.mean(keepdims=True)
+    np.testing.assert_allclose(destination, expected, rtol=1e-6)
+    assert destination.dtype == expected.dtype
+    assert len(requests) == 1
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_statistics_axes_dtype(operation, stored, native_first_runtime, monkeypatch, tmp_path):
+    import blosc2.native_graph as native
+
+    x = np.arange(45, dtype=np.int32).reshape(5, 9)
+    source = (
+        blosc2.asarray(x, chunks=(3, 5), blocks=(2, 3), urlpath=str(tmp_path / "input.b2nd"))
+        if stored
+        else x
+    )
+    expr = blosc2.lazyexpr("x + x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Statistical reduction entered Python decomposition or partitioning")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
+    monkeypatch.setattr(native, "_parallel_compressed_reduction", forbidden)
+    result = getattr(expr, operation)(axis=(0,), dtype="float64", keepdims=True)
+    expected = getattr(x + x, operation)(axis=(0,), dtype="float64", keepdims=True)
+    np.testing.assert_allclose(result, expected, rtol=1e-12)
+    assert result.dtype == expected.dtype
+    assert result.shape == expected.shape
+    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+
+
+def test_native_mean_translates_fp_policy(native_first_runtime):
+    expr = blosc2.lazyexpr("x + 0", {"x": np.array([np.inf, -np.inf])})
+    with np.errstate(invalid="warn"), pytest.warns(RuntimeWarning, match="invalid value"):
+        assert np.isnan(expr.mean())
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="invalid value"):
+        expr.mean()
+    seen = []
+    with np.errstate(invalid="call", call=lambda message, flags: seen.append((message, flags))):
+        assert np.isnan(expr.mean())
+    assert len(seen) == 1
+    assert seen[0][1] & 8
+
+
+def test_native_grouped_mean_has_no_spurious_fp_flags(native_first_runtime):
+    x = np.linspace(0, 10, 10_000).reshape(100, 100)
+    expr = blosc2.lazyexpr("x + 0", {"x": x})
+    np.testing.assert_allclose(expr.mean(axis=0), x.mean(axis=0), rtol=1e-14)
+    assert expr._native_execution_report["fp_flags"] == 0
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_masked_statistics(operation, stored, native_first_runtime, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)():
+        pytest.skip("Native masked statistics require the paired C API")
+    x = np.arange(24, dtype=np.int64).reshape(4, 6)
+    mask = x % 3 == 0
+    source = blosc2.asarray(x, chunks=(3, 4), blocks=(2, 2)) if stored else x
+    expr = blosc2.lazyexpr("x + x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Masked statistics decomposed into Python reductions")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
+    options = {"axis": 1, "keepdims": True, "where": mask}
+    if operation != "mean":
+        options["ddof"] = 1
+    expected = getattr(x + x, operation)(**options)
+    destination = np.empty_like(expected)
+    assert getattr(expr, operation)(out=destination, **options) is destination
+    np.testing.assert_allclose(destination, expected, rtol=1e-14)
+    assert expr._native_execution_report["route"] == typed_graph_route("", storage=True)
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_native_masked_statistics_empty_groups(operation, native_first_runtime):
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)():
+        pytest.skip("Native masked statistics require the paired C API")
+    x = np.arange(6, dtype=np.int32).reshape(2, 3)
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+    mask = np.array([[False, False, False], [True, False, False]])
+    with np.errstate(invalid="ignore"):
+        result = getattr(expr, operation)(axis=1, where=mask)
+    assert np.isnan(result[0])
+    assert result[1] == (6 if operation == "mean" else 0)
+    with pytest.raises(ValueError, match="mean of an empty array"):
+        getattr(expr, operation)(where=np.zeros_like(mask))
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_native_statistics_respect_opt_out(operation, native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Statistical reduction ignored explicit native opt-out")
+
+    monkeypatch.setattr(native, "compute_native_graph", forbidden)
+    x = np.arange(24, dtype=np.int32)
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+    np.testing.assert_allclose(getattr(expr, operation)(_require_native=False), getattr(x + x, operation)())
+    assert not hasattr(expr, "_native_execution_report")
 
 
 @pytest.mark.parametrize("case", ["broadcast", "strided", "initial", "axis", "single_thread"])

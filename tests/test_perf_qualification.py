@@ -443,6 +443,10 @@ def test_build_native_pins_and_archive_wheel_hashes(qualification, tmp_path):
         "miniexpr_revision": miniexpr_revision,
         "c_blosc2_revision": blosc_revision,
     }
+    variable_cmake = cmake.replace(miniexpr_revision, "${B2_MINIEXPR_REVISION}")
+    with pytest.raises(ValueError, match="resolve"):
+        native_pins(variable_cmake)
+    assert native_pins(variable_cmake + f"\nset(B2_MINIEXPR_REVISION {miniexpr_revision})") == native_pins(cmake)
     with pytest.raises(ValueError):
         native_pins(cmake.replace(blosc_revision, "v3.5.0"))
     with pytest.raises(ValueError, match="exact"):

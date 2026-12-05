@@ -14,6 +14,14 @@ from conftest import orthogonal_cases, requires_jit
 pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
+def test_native_mean_stage_roundtrip():
+    x = np.arange(12, dtype="int32").reshape(3, 4)
+    plan = NativeGraph.from_expression("x - mean(x, axis=0)", {"x": "int32"}, _executor="c-blosc2")
+    assert plan.info()["stages"] == 2
+    imported = NativeGraph.from_json(plan.to_json(), _executor="c-blosc2")
+    np.testing.assert_array_equal(imported.evaluate({"x": x}), x - x.mean(axis=0))
+
+
 def test_reduction_metadata_avoids_graph_json():
     plan = NativeGraph.from_expression("sum(x, axis=-1, keepdims=True)", {"x": "float64"})
     assert plan.reduction_info() == {

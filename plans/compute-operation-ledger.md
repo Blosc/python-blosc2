@@ -1,0 +1,59 @@
+# Compute migration: initial operation ledger
+
+This is an initial family inventory, not completion evidence. The wrapper-wide
+source audit, native feature additions, independent wheels, and calibrated
+performance gates in [the migration plan](compute-migration.md) remain open.
+
+| Family and public callers | Current execution ownership | Native target and remaining work |
+| --- | --- | --- |
+| `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Typed integer reductions now submit one C request, including parallel sum and extrema; compatibility partitioning and legacy `reduce_slices` remain | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
+| `var`, `std`; NDArray/LazyExpr methods and expression calls | Integer/Boolean resident and compressed expressions use C VAR/STD, including Boolean array masks, axes, floating output dtype and keepdims; floating moments and other options retain compatibility routes | Existing VAR/STD nodes; expression masks, degenerate domains, floating throughput, and warning qualification remain open |
+| `mean`; methods and expression calls | Real expressions use appended C MEAN nodes and native sum/count finalization, including Boolean array masks; expression masks, complex and integer dtype overrides retain decomposition | `B2ND_OP_MEAN` / `B2ND_REDUCTION_MEAN`, with capability discovery; qualify remaining options and delete decomposition |
+| `argmin`, `argmax` | Typed nodes exist; compressed prefilter orchestration and compatibility paths remain | Qualify first-index ties, NaNs, axes and storage through one native request |
+| Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs/resident kernels where admitted; `chunked_eval`, `fast_eval`, NumPy and NumExpr compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and selection pushdown |
+| Scans | Caller/alias inventory still required | Native API and parity coverage still to establish |
+| `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering or NumPy stable argsort in `ndarray.py` | Native sort/index-producing API preserving structured field order and stable ties |
+| `empty`, `zeros`, `ones`, `full`, `arange`, `linspace`, like variants | Mixed constructor bindings and Python setup in `ndarray.py` | Audit Cython and bundled helpers; close each constructor separately |
+| `matmul`, `tensordot`, `vecdot` and related linalg operations | Python chunk loops and NumPy kernels remain in `linalg.py` | C-owned planning, bounded storage, kernel dispatch and merging |
+| FFT family | `fft.py` functions currently raise `NotImplementedError` | Record as unsupported baseline API; no existing successful operation to migrate |
+| Menudet/DSL, LazyUDF | Typed and legacy kernel paths, Python partitioning, optional JS backend | C scheduling and compatibility decision for backend contracts |
+| CTable computed/nullable columns, containers, group reductions | Feed expression routes and specialized container implementations | Follow nested callers, null masks, query/index pushdown and output ownership; family audit remains open |
+| Explicit Python callbacks/UDFs, prefilters/postfilters | User Python code executes in Python | Preserve callback contract; native scheduling does not make arbitrary callbacks native numerical code |
+| Retrieval and object conversion | Python wrapper and storage bindings | Classify separately; copying/materializing user-requested Python objects is not numerical delegation |
+
+## Resident integer moments cutover
+
+`compute_native_statistics_if_eligible` captures a mapped expression and one
+MEAN/VAR/STD root, prepares and specializes it without reading operands, and submits
+one native request. C owns moments accumulation, merging, and finalization.
+The mapped integer dtype is preserved. Mean converts mapped integers to floating
+point before summation can overflow. Unsupported preparation returns to
+compatibility dispatch; execution errors propagate without replay.
+
+Tests in `test_native_first.py` forbid legacy mean/prefilter moments execution,
+count requests, assert the C route and admitted tasks, rebind operand contents,
+check ddof/keepdims/output identity, and cover representative wrapped, mixed,
+broadcast and strided maps. This is representative binding coverage; exhaustive
+numerical and scheduler coverage belongs in C-Blosc2/miniexpr.
+
+Native integer sums now combine partial states through modular integer addition.
+Both DAG and prepared-kernel plans qualify partitionability. Independent output
+groups preserve each group's ordered arithmetic. Clang observes the executor's
+floating environment, preventing speculative operations from producing spurious
+exceptions. Python translates native statistical flags using NumPy's configured
+warning, exception and callback policies.
+
+The first native checkpoint is C-Blosc2
+`5bd8aa0f8e7ec216f02b3f071cfb77667512a649`, paired with miniexpr
+`33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
+These revisions are a checkpoint, not wrapper-wide completion evidence.
+
+Masked statistics carry selected counts and skip discarded values inside C.
+Compressed Boolean masks use the existing bounded reader and decode budgets.
+Empty scalar selections preserve the public ValueError; empty output groups
+produce NaNs and native floating exception flags. Masked execution remains serial.
+
+The existing prototype patch, base SHA and digest were archived outside the
+repository before edits. Raw timing samples and test logs also remain outside
+the repository. Local interleaved timing is observational, not the plan's
+independent-wheel, direct-C, calibrated performance qualification.

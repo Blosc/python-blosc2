@@ -197,7 +197,7 @@ _JSON_BINARY_OPS = {
     "or": "or",
 }
 _JSON_UNARY_OPS = {"neg": "-", "pos": "+", "invert": "~", "not": "not "}
-_REDUCER_OPS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std"}
+_REDUCER_OPS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
 
 
 def _clean_graph_nodes(nodes):
@@ -419,7 +419,8 @@ def _analyze_graph_stages(nodes, root, allow_where):
         if len(node) > 13:
             uses[node[13]] += 1
     staged = any(
-        i != root and (6 <= node[0] <= 15 or (node[3] and uses[i] > 1)) for i, node in enumerate(nodes)
+        i != root and (6 <= node[0] <= 15 or node[0] == 39 or (node[3] and uses[i] > 1))
+        for i, node in enumerate(nodes)
     )
     if not allow_where and not staged and any(len(node) > 13 for node in nodes):
         raise NotImplementedError("Masked reductions keep adapter compatibility")
@@ -486,6 +487,7 @@ class TypedGraphHandle:
                 13: "argmax",
                 14: "var",
                 15: "std",
+                39: "mean",
             }.get(nodes[root][0])
             if reduction
             else None

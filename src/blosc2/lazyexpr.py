@@ -4807,9 +4807,35 @@ class LazyExpr(LazyArray):
         **kwargs,
     ):
         execution_kwargs = blosc2.jit_config.pop_execution_options(kwargs)
+        if "_require_native" in kwargs:
+            execution_kwargs["_require_native"] = kwargs.pop("_require_native")
         where = self._normalize_where(where)
-        expr = self if where is None else where.where(self, 0)
         item = kwargs.pop("item", ())
+        from .native_graph import compute_native_statistics_if_eligible
+
+        self.__dict__.pop("_native_execution_report", None)
+        native = (
+            compute_native_statistics_if_eligible(
+                self,
+                operation="mean",
+                axis=axis,
+                dtype=dtype,
+                keepdims=keepdims,
+                fp_accuracy=fp_accuracy,
+                execution_kwargs=execution_kwargs,
+                where=where,
+            )
+            if item == ()
+            else None
+        )
+        if native is not None:
+            out = np.asarray(native)
+            destination = kwargs.pop("out", None)
+            if destination is not None:
+                destination[...] = out
+                return destination
+            return blosc2.asarray(out, **kwargs) if kwargs and out.ndim else out
+        expr = self if where is None else where.where(self, 0)
         total_sum = expr.sum(
             axis=axis,
             dtype=dtype,
@@ -4838,7 +4864,7 @@ class LazyExpr(LazyArray):
             out = np.asarray(out)
         out2 = kwargs.pop("out", None)
         if out2 is not None:
-            out2[:] = out
+            out2[...] = out
             return out2
         if kwargs != {} and np.ndim(out) > 0:
             out = blosc2.asarray(out, **kwargs)
@@ -4871,11 +4897,29 @@ class LazyExpr(LazyArray):
     def _var(self, axis, dtype, keepdims, ddof, where, fp_accuracy, kwargs, finish=None):
         """The variance, as var() returns it; std() passes np.sqrt as `finish`."""
         execution_kwargs = blosc2.jit_config.pop_execution_options(kwargs)
+        if "_require_native" in kwargs:
+            execution_kwargs["_require_native"] = kwargs.pop("_require_native")
         where = self._normalize_where(where)
         item = kwargs.pop("item", ())
-        from .native_graph import compute_prefilter_moments_if_eligible
+        from .native_graph import (
+            compute_native_statistics_if_eligible,
+            compute_prefilter_moments_if_eligible,
+        )
 
         self.__dict__.pop("_native_execution_report", None)
+        out = None
+        if item == ():
+            out = compute_native_statistics_if_eligible(
+                self,
+                operation="std" if finish is not None else "var",
+                axis=axis,
+                dtype=dtype,
+                ddof=ddof,
+                keepdims=keepdims,
+                fp_accuracy=fp_accuracy,
+                execution_kwargs=execution_kwargs,
+                where=where,
+            )
         out = (
             compute_prefilter_moments_if_eligible(
                 self,
@@ -4887,8 +4931,8 @@ class LazyExpr(LazyArray):
                 fp_accuracy=fp_accuracy,
                 execution_kwargs=execution_kwargs,
             )
-            if item == () and where is None
-            else None
+            if out is None and item == () and where is None
+            else out
         )
         native_moments = out is not None
         if (
@@ -4948,7 +4992,7 @@ class LazyExpr(LazyArray):
             out = np.asarray(out)
         out2 = kwargs.pop("out", None)
         if out2 is not None:
-            out2[:] = out
+            out2[...] = out
             return out2
         if kwargs != {} and np.ndim(out) > 0:
             out = blosc2.asarray(out, **kwargs)

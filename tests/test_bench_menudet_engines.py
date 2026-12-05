@@ -48,6 +48,16 @@ def engine_benchmark():
     return runpy.run_path(str(Path(__file__).resolve().parents[1] / "bench" / "menudet-engines.py"))
 
 
+@pytest.mark.parametrize("reduc", ["var", "std"])
+def test_statistics_benchmark(engine_benchmark, reduc):
+    inputs, values = engine_benchmark["build_operands"](257, "numpy", "int32")
+    engines = engine_benchmark["make_engines"](inputs, "numpy", reduc)
+    for name in ("NumPy", "LazyExpr", "LazyExpr-NumPy", "evaluate"):
+        np.testing.assert_allclose(engines[name](), getattr(values, reduc)(), rtol=1e-12)
+    with pytest.raises(NotImplementedError, match="intrinsic"):
+        engines["Menudet"]()
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
 @pytest.mark.parametrize("epsilons", [4, 16])
 def test_array_mixed_tolerance(engine_benchmark, dtype, epsilons):
