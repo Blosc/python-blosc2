@@ -318,8 +318,15 @@ def test_storage_compressed_sink_mixed_and_rejections(monkeypatch):
 
     min_graph = NativeGraph.from_expression("min(x)", {"x": "float32"}, jit=False, _executor="c-blosc2")
     min_out = blosc2.uninit((5, 7), dtype="float32", chunks=(3, 4), blocks=(2, 3), contiguous=False)
-    with pytest.raises(NotImplementedError, match="elementwise"):
+    with pytest.raises(NotImplementedError, match="elementwise|reduction destination"):
         min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out)
+
+    min_graph = NativeGraph.from_expression(
+        "min(x, keepdims=True)", {"x": "float32"}, jit=False, _executor="c-blosc2"
+    )
+    min_out = blosc2.uninit((1, 1), dtype="float32", chunks=(1, 1), blocks=(1, 1))
+    assert min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out) is min_out
+    np.testing.assert_array_equal(min_out[:], np.min(x_np, keepdims=True))
 
     if not blosc2.IS_WASM:
         x_snan = np.arange(35, dtype=np.float64).reshape(5, 7) + 1

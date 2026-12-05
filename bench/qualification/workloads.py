@@ -135,6 +135,79 @@ class Case:
             },
         }
 
+    def validate(self, result, expected, destination):
+        validate_result(result, expected, destination, self.compressed_output)
+
+
+@dataclass(frozen=True)
+class ReductionCase(Case):
+    operation: str = "sum"
+    input_dtype: str = "int32"
+
+    @property
+    def expression(self):
+        return "x + y"
+
+    def grid(self, size):
+        return (1_000_000,), (15625,)
+
+    def reference(self, inputs):
+        return np.asarray(getattr(inputs["x"] + inputs["y"], self.operation)())
+
+    def bind(self, size, seed):
+        arrays = {}
+        for index, name in enumerate(("x", "y")):
+            dtype = (
+                "uint32"
+                if self.input_dtype == "mixed" and index
+                else ("int32" if self.input_dtype == "mixed" else self.input_dtype)
+            )
+            arrays[name] = (
+                np.linspace(index, index + 1, size, dtype=dtype)
+                if dtype == "float64"
+                else np.arange(index, index + size, dtype=dtype)
+            )
+        expected = self.reference(arrays)
+        if self.storage == "compressed":
+            import blosc2
+
+            chunks, blocks = self.grid(size)
+            params = blosc2.CParams(
+                codec=blosc2.Codec.BLOSCLZ,
+                clevel=5,
+                filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA],
+            )
+            arrays = {
+                name: blosc2.asarray(value, chunks=chunks, blocks=blocks, cparams=params)
+                for name, value in arrays.items()
+            }
+        return arrays, expected, None
+
+    def prepare(self, inputs, destination):
+        import blosc2
+
+        lazy = blosc2.lazyexpr(self.expression, inputs)
+        return getattr(lazy, self.operation), lazy
+
+    def metadata(self, size, seed):
+        metadata = super().metadata(size, seed)
+        metadata.update(
+            input_dtype=self.input_dtype,
+            output_dtype=self.reference(
+                {
+                    "x": np.zeros(1, dtype="int32" if self.input_dtype == "mixed" else self.input_dtype),
+                    "y": np.zeros(1, dtype="uint32" if self.input_dtype == "mixed" else self.input_dtype),
+                }
+            ).dtype.name,
+            bytes_processed=size * (16 if self.input_dtype == "float64" else 8),
+            codec="BLOSCLZ" if self.storage == "compressed" else None,
+            clevel=5 if self.storage == "compressed" else None,
+        )
+        return metadata
+
+    def validate(self, result, expected, destination):
+        validate_result(result, expected, destination, rtol=1e-12 if expected.dtype.kind == "f" else None)
+
 
 CASES = {
     case.case_id: case
@@ -239,7 +312,24 @@ for case in [
     CASES[case.case_id] = case
 
 
-def validate_result(result, expected, destination, compressed=False):
+for operation in ("sum", "min", "max", "mean", "var", "std"):
+    for dtype in ("int32", "mixed", "float64"):
+        for storage in ("numpy", "compressed"):
+            case = ReductionCase(
+                f"reduction-{operation}-{dtype}-{storage}",
+                "reduction",
+                None,
+                False,
+                frontend="reduction",
+                storage=storage,
+                route="reduction",
+                operation=operation,
+                input_dtype=dtype,
+            )
+            CASES[case.case_id] = case
+
+
+def validate_result(result, expected, destination, compressed=False, *, rtol=None):
     if compressed:
         import blosc2
 
@@ -250,4 +340,7 @@ def validate_result(result, expected, destination, compressed=False):
         raise AssertionError("Output type, shape or dtype contract failed")
     if destination is not None and result is not destination:
         raise AssertionError("Explicit output identity contract failed")
-    np.testing.assert_array_equal(result, expected)
+    if rtol is None:
+        np.testing.assert_array_equal(result, expected)
+    else:
+        np.testing.assert_allclose(result, expected, rtol=rtol)

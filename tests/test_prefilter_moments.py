@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import blosc2
+from conftest import typed_graph_route
 
 
 @pytest.fixture(autouse=True)
@@ -49,10 +50,14 @@ def test_moments_dispatch(op, dtype, mapped, monkeypatch):
         assert result.dtype == np.dtype(dtype)
         np.testing.assert_allclose(result, expected, rtol=2e-6)
         report = expr._native_execution_report
-        assert report["route"] == "parallel-prefilter-moments"
-        assert report["identity_map_skipped"] == (not mapped)
+        assert report["route"] == typed_graph_route("parallel-prefilter-moments", storage=True)
         assert report["input_materialization_bytes"] == 0
-        assert report["reduction_buffer_bytes"] == 10 * 32
+        if report["route"] == "c-blosc2-typed-storage":
+            assert bool(report["direct_tiles"]) == (not mapped)
+            assert report["worker_scratch_bytes"] <= 64 * 1024**2
+        else:
+            assert report["identity_map_skipped"] == (not mapped)
+            assert report["reduction_buffer_bytes"] == 10 * 32
 
 
 def test_moments_keepdims_out_and_axis():
@@ -79,6 +84,12 @@ def test_moments_fallback_and_no_replay(monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", fail)
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
+
+        def fail_native(*args, **kwargs):
+            raise RuntimeError("moments execution probe")
+
+        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", fail_native)
     with pytest.raises(RuntimeError, match="moments execution probe"):
         expr.var()
 
@@ -175,5 +186,8 @@ def test_moments_streams_across_many_chunks():
         expected = getattr(np, op)(values, ddof=1)
         np.testing.assert_allclose(result, expected, rtol=1e-12)
         report = expr._native_execution_report
-        assert report["route"] == "parallel-prefilter-moments"
-        assert report["reduction_buffer_bytes"] == 100 * 32
+        assert report["route"] == typed_graph_route("parallel-prefilter-moments", storage=True)
+        if report["route"] == "c-blosc2-typed-storage":
+            assert report["worker_scratch_bytes"] <= 64 * 1024**2
+        else:
+            assert report["reduction_buffer_bytes"] == 100 * 32

@@ -44,7 +44,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The first native checkpoint is C-Blosc2
-`72232d5348904ea019db73da34177b85754525fc`, paired with miniexpr
+`9b77366ea8f96f65e778bed293c6a20b75239fc4`, paired with miniexpr
 `33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -59,6 +59,13 @@ explicit tile sizes retain the strict scheduling API. Python no longer selects
 the typed executor's tile width, crossover, or worker count. C detects resident
 output aliasing and stages results within the output budget. Matching statistics
 destinations bind directly to the execution request.
+
+Compressed statistical destinations are admitted from source/destination metadata
+before execution. C stages the reduced result within the configured output budget
+and writes the compressed destination after a successful reduction. The binding
+reports those output bytes; larger results retain compatibility dispatch before
+any numerical work begins. Streaming arbitrarily large grouped destinations
+without staging the entire reduced result remains open.
 
 Centered moments use the native double-precision state before casting to the
 requested floating output dtype. This improves cancellation behavior and can

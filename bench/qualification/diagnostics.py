@@ -22,7 +22,8 @@ def normalize(raw, kernel=None, default_route=None):
         "normalization_bytes": raw.get("normalization_bytes"),
         "gather_bytes": raw.get("gathered_bytes"),
         "report_scope": "whole-operation"
-        if raw.get("route", default_route) in ("menudet-prefilter", "authored-flat", "c-blosc2-typed-storage")
+        if raw.get("route", default_route)
+        in ("menudet-prefilter", "authored-flat", "c-blosc2-typed-storage")
         else "unavailable",
         "raw": raw,
     }
@@ -42,6 +43,19 @@ def owner_report(owner):
     return None
 
 
+def reduction_report(owner, reports):
+    report = owner_report(owner) or (
+        reports[-1] if reports else normalize({}, default_route="python-compatibility")
+    )
+    return {
+        **report,
+        "observed_requests": len(reports),
+        "whole_reduction_delegated": len(reports) == 1
+        and (report["route"] or "").startswith("c-blosc2-typed-"),
+        "child_routes": [item["route"] for item in reports],
+    }
+
+
 @contextmanager
 def resident_reports():
     import blosc2
@@ -51,6 +65,7 @@ def resident_reports():
     original_kernel = native.configured_map_kernel
     kernels = []
     original_compute = blosc2.LazyExpr._compute_expr
+    original_graph = native.compute_native_graph
     reports = []
 
     def capture(prepared, inputs, *, out=None):
@@ -96,12 +111,22 @@ def resident_reports():
         return result
 
     blosc2.LazyExpr._compute_expr = capture_compute
+
+    def capture_graph(expr, *args, **kwargs):
+        before = len(reports)
+        result = original_graph(expr, *args, **kwargs)
+        if len(reports) == before:
+            reports.append(normalize(expr._native_execution_report))
+        return result
+
+    native.compute_native_graph = capture_graph
     try:
         yield reports
     finally:
         native.execute_resident = original
         native.configured_map_kernel = original_kernel
         blosc2.LazyExpr._compute_expr = original_compute
+        native.compute_native_graph = original_graph
 
 
 def validate_contract(case, reports, size, threads):
@@ -111,6 +136,10 @@ def validate_contract(case, reports, size, threads):
     observed_math = report.get("effective_math_backend")
     if observed_math is not None and observed_math != case.math_backend:
         raise AssertionError("Effective math backend differs from requested numerical policy")
+    if case.route == "reduction":
+        if not report.get("route"):
+            raise AssertionError("Reduction execution route is unavailable")
+        return report
     if case.route == "fallback":
         if report["route"] and report["route"].startswith("resident."):
             raise AssertionError("Conservative fallback unexpectedly entered resident route")

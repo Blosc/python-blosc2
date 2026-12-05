@@ -59,6 +59,7 @@ cdef extern from "b2nd_exec_bridge.h":
         b2_exec_report execution
         size_t decode_bytes, storage_metadata_bytes, decodes, decoded_bytes, cache_hits, read_spans
         size_t evaluated_groups, max_group_items
+        size_t output_buffer_bytes
     ctypedef struct b2_exec_reduce_opts:
         int has_axes, keepdims, has_initial, initial_dtype, initial_weak
         int has_where, accumulator
@@ -122,6 +123,8 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_execute_to_array(const void *, const void *const *, const b2_exec_view *, size_t,
                                  void *, unsigned, size_t, size_t, size_t, int, size_t,
                                  b2_exec_storage_report *, me_error *) nogil
+    int b2_exec_admit_array_output(const void *, const void *const *, const b2_exec_view *, size_t,
+                                    void *, int *, me_error *) nogil
     int b2_exec_execute_sources(const void *, const b2_exec_source *, const b2_exec_view *, size_t,
                                 void *, size_t, const b2_exec_sink *, unsigned, size_t, size_t,
                                 b2_exec_callback_report *, me_error *) nogil
@@ -844,6 +847,47 @@ cdef class _TypedExecSchedule:
                 "broadcast_gather_bytes": self._info.broadcast_gather_bytes,
                  "schedule_metadata_bytes": self._info.schedule_metadata_bytes}
 
+    cdef object _bind_array_inputs(self, inputs, const void **arrays, b2_exec_view *views):
+        cdef np.ndarray value_array
+        cdef size_t i
+        cdef bint has_views = False
+        if self._schedule == NULL or len(inputs) != self._info.ninputs or len(inputs) > 128:
+            raise ValueError("Invalid typed storage bindings")
+        memset(arrays, 0, 128 * sizeof(void *))
+        memset(views, 0, 128 * sizeof(b2_exec_view))
+        values = tuple(inputs)
+        owners = []
+        for i, value in enumerate(values):
+            if isinstance(value, NDArray):
+                arrays[i] = <const void *>(<NDArray>value).array
+            elif type(value) is np.ndarray:
+                dtype, shape = self._metadata[i]
+                value_array = value
+                if value_array.dtype.newbyteorder("=") != dtype or value.shape != shape:
+                    raise ValueError("Typed input dtype/shape mismatch")
+                owners.append(typed_view_binding(value_array, &views[i]))
+                has_views = True
+            else:
+                raise TypeError("Typed storage execution requires native Blosc2 or NumPy arrays")
+        return values, owners, has_views
+
+    def admit_array_output(self, inputs, NDArray out):
+        """Check concrete source and destination metadata without executing kernels."""
+        cdef const void *arrays[128]
+        cdef b2_exec_view views[128]
+        cdef me_error error
+        cdef int rc, admitted = 0
+        cdef size_t count = len(inputs)
+        bindings = self._bind_array_inputs(inputs, arrays, views)
+        cdef bint has_views = bindings[2]
+        memset(&error, 0, sizeof(error))
+        with nogil:
+            rc = b2_exec_admit_array_output(self._schedule, arrays, views if has_views else NULL,
+                                              count, <void *>out.array, &admitted, &error)
+        if rc:
+            raise_exec_error(rc, &error)
+        return bool(admitted)
+
     def execute_arrays(self, inputs, unsigned raise_mask=0, *, out=None, size_t workers=1,
                        max_worker_scratch=None, size_t max_decode_bytes=67108864,
                        size_t max_gather_bytes=67108864):
@@ -853,7 +897,7 @@ cdef class _TypedExecSchedule:
         cdef b2_exec_storage_report report
         cdef me_error error
         cdef b2_exec_output_view output_view
-        cdef np.ndarray output, np_value
+        cdef np.ndarray output
         cdef int i, rc
         cdef size_t count = len(inputs)
         cdef size_t output_bytes
@@ -870,22 +914,8 @@ cdef class _TypedExecSchedule:
                 raise ValueError("max_worker_scratch must be a non-negative integer")
             has_budget = 1
             budget = <size_t>max_worker_scratch
-        memset(arrays, 0, sizeof(arrays))
-        memset(views, 0, sizeof(views))
-        values = tuple(inputs)  # Keep every native/NumPy owner alive while nogil.
-        owners = []
-        for i, value in enumerate(values):
-            if isinstance(value, NDArray):
-                arrays[i] = <const void *>(<NDArray>value).array
-            elif type(value) is np.ndarray:
-                exp_dtype, exp_shape = self._metadata[i]
-                np_value = value
-                if np_value.dtype.newbyteorder("=") != exp_dtype or value.shape != exp_shape:
-                    raise ValueError("Typed input dtype/shape mismatch")
-                owners.append(typed_view_binding(np_value, &views[i]))
-                has_views = 1
-            else:
-                raise TypeError("Typed storage execution requires native Blosc2 or NumPy arrays")
+        bindings = self._bind_array_inputs(inputs, arrays, views)
+        has_views = bindings[2]
         shape = tuple(self._info.output_shape[i] for i in range(self._info.output_ndim))
         dtype = _numpy_dtype_from_me_dtype(<me_dtype>self._info.dtype)
         memset(&report, 0, sizeof(report))
@@ -929,7 +959,8 @@ cdef class _TypedExecSchedule:
             "decode_bytes": report.decode_bytes, "decodes": report.decodes,
             "decoded_bytes": report.decoded_bytes, "decode_cache_hits": report.cache_hits,
             "read_spans": report.read_spans, "storage_metadata_bytes": report.storage_metadata_bytes,
-            "input_materialization_bytes": 0, "tasks": report.execution.tasks,
+            "input_materialization_bytes": 0, "output_buffer_bytes": report.output_buffer_bytes,
+            "tasks": report.execution.tasks,
             "worker_scratch_bytes": report.execution.worker_bytes,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),

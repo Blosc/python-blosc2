@@ -679,6 +679,31 @@ def test_native_floating_statistics(operation, native_first_runtime, monkeypatch
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_native_statistics_compressed_output(operation, native_first_runtime, tmp_path, monkeypatch):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    x = np.arange(60, dtype=np.int64).reshape(10, 6)
+    source = blosc2.asarray(x, chunks=(4, 4), blocks=(2, 2))
+    output = blosc2.empty(
+        (6,), dtype="float64", chunks=(4,), blocks=(2,), urlpath=str(tmp_path / "result.b2nd")
+    )
+    expr = blosc2.lazyexpr("x + x", {"x": source})
+    execute = TypedGraphSchedule.execute_arrays
+    calls = []
+
+    def checked(schedule, inputs, *args, **kwargs):
+        assert kwargs["out"] is output
+        calls.append(True)
+        return execute(schedule, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", checked)
+    assert getattr(expr, operation)(axis=0, out=output) is output
+    np.testing.assert_allclose(output[:], getattr(x + x, operation)(axis=0), rtol=1e-14)
+    assert len(calls) == 1
+    assert expr._native_execution_report["output_buffer_bytes"] == output.nbytes
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
 def test_native_statistics_respect_opt_out(operation, native_first_runtime, monkeypatch):
     import blosc2.native_graph as native
 

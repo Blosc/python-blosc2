@@ -9,7 +9,7 @@ import pytest
 import blosc2
 from blosc2.dsl_kernel import SourceKernel
 from blosc2.graph_plan import NativeGraph
-from conftest import admitted_tasks, orthogonal_cases, typed_graph_route
+from conftest import orthogonal_cases, typed_graph_route
 
 
 @pytest.fixture(autouse=True)
@@ -111,7 +111,7 @@ def test_integer_prefilter_avoids_gather_indices(monkeypatch, mixed):
     report = expr._native_execution_report
     assert report["route"] == typed_graph_route("menudet-prefilter", storage=True)
     if report["route"] == "c-blosc2-typed-storage":
-        assert report["tasks"] == admitted_tasks(2)
+        assert report["tasks"] == 1  # C keeps short domains serial regardless of Python thresholds.
         assert report["worker_scratch_bytes"] <= 64 * 1024**2
         assert report["input_materialization_bytes"] == 0
         return
@@ -184,7 +184,7 @@ def test_integer_prefilter_keeps_wide_inputs_parallel(monkeypatch):
     report = expr._native_execution_report
     assert report["route"] == typed_graph_route("menudet-prefilter", storage=True)
     if report["route"] == "c-blosc2-typed-storage":
-        assert report["tasks"] == admitted_tasks(2)
+        assert report["tasks"] == 1
         assert report["worker_scratch_bytes"] <= 64 * 1024**2
         return
     assert report["threads"] == 2
@@ -322,9 +322,12 @@ def test_map_crossover_policy(dtype, threads, size, monkeypatch):
         result = expr[:]
         np.testing.assert_array_equal(result, values + 1)
         assert expr._native_execution_report["threads"] > x.schunk.nchunks
-        assert expr._native_execution_report["tile_items"] == (
-            4096 if expr._native_execution_report["route"] == "c-blosc2-typed-storage" else x.blocks[0]
-        )
+        report = expr._native_execution_report
+        if report["route"] == "c-blosc2-typed-storage":
+            assert 0 < report["tile_items"] <= size
+            assert report["worker_scratch_bytes"] <= 64 * 1024**2
+        else:
+            assert report["tile_items"] == x.blocks[0]
     # Reductions keep their old floor even for the new map crossover.
     assert native.prepare_native_first(blosc2.lazyexpr("sum(x + 1)", {"x": x}), ()) is None
 
@@ -377,7 +380,12 @@ def test_map_groups_tiny_blocks_to_amortize_dispatch(padded):
     x = blosc2.asarray(values, chunks=(60000 if padded else 65536,), blocks=(128,))
     expr = blosc2.lazyexpr("x + 1", {"x": x})
     np.testing.assert_array_equal(expr[:], values + 1)
-    assert expr._native_execution_report["tile_items"] == 4096
+    report = expr._native_execution_report
+    if report["route"] == "c-blosc2-typed-storage":
+        assert 128 < report["tile_items"] <= values.size
+        assert report["worker_scratch_bytes"] <= 64 * 1024**2
+    else:
+        assert report["tile_items"] == 4096
     assert expr._native_execution_report["route"] == typed_graph_route(
         "parallel-graph-bounded-map" if padded else "menudet-prefilter", storage=True
     )

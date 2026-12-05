@@ -99,6 +99,7 @@ typedef struct {
     b2_exec_report execution;
     size_t decode_bytes, storage_metadata_bytes, decodes, decoded_bytes, cache_hits, read_spans;
     size_t evaluated_groups, max_group_items;
+    size_t output_buffer_bytes;
 } b2_exec_storage_report;
 
 typedef struct {
@@ -485,6 +486,7 @@ static void b2_exec_fill_storage_report(b2_exec_storage_report *report,
     report->read_spans = native->read_spans;
     report->evaluated_groups = native->evaluated_groups;
     report->max_group_items = native->max_group_items;
+    report->output_buffer_bytes = native->output_buffer_bytes;
 }
 
 static void b2_exec_fill_cb_report(b2_exec_callback_report *report,
@@ -644,7 +646,7 @@ static int b2_exec_execute_to_array(const void *schedule, const void *const *inp
     out_op.kind = B2ND_OUTPUT_ARRAY;
     out_op.as.array = (b2nd_array_t *)output_array;
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, decode_budget, gather_budget, 0, workers, has_worker_scratch, worker_scratch);
+        raise_mask, decode_budget, gather_budget, gather_budget, workers, has_worker_scratch, worker_scratch);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -654,6 +656,25 @@ static int b2_exec_execute_to_array(const void *schedule, const void *const *inp
         b2_exec_copy_error(error, &pub_err);
     }
     b2_exec_fill_storage_report(report, &pub_rep);
+    return (int)st;
+}
+
+static int b2_exec_admit_array_output(const void *schedule, const void *const *inputs,
+                                      const b2_exec_view *views, size_t ninputs,
+                                      void *output_array, int *admitted, me_error *error) {
+    b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
+    b2_exec_cb_wrap wraps[B2ND_EXEC_MAX_INPUTS];
+    int prep = b2_exec_fill_operands(inputs, views, NULL, ninputs, ops, wraps);
+    if (prep != ME_SUCCESS) return prep;
+    b2nd_output_t output = B2ND_OUTPUT_INITIALIZER;
+    output.kind = B2ND_OUTPUT_ARRAY;
+    output.as.array = (b2nd_array_t *)output_array;
+    bool native_admitted = false;
+    b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
+    b2nd_exec_status_t st = b2nd_schedule_admit(
+        (const b2nd_schedule_t *)schedule, ops, ninputs, &output, &native_admitted, &pub_err);
+    if (st != B2ND_EXEC_SUCCESS) b2_exec_copy_error(error, &pub_err);
+    *admitted = native_admitted ? 1 : 0;
     return (int)st;
 }
 
@@ -945,6 +966,13 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
     return (int)st;
 }
 #else
+static int b2_exec_admit_array_output(const void *schedule, const void *const *inputs,
+                                      const b2_exec_view *views, size_t ninputs,
+                                      void *output_array, int *admitted, me_error *error) {
+    (void)schedule; (void)inputs; (void)views; (void)ninputs; (void)output_array; (void)error;
+    *admitted = 0;
+    return ME_ERR_UNSUPPORTED;
+}
 static int b2_exec_admit_partitions(const void *schedule, const void *const *arrays,
                                     const b2_exec_view *views, const b2_exec_source *sources,
                                     size_t ninputs, int *admitted, me_error *error) {

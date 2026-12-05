@@ -36,3 +36,14 @@ process blocks and confidence bounds are still required by the migration plan;
 a single invocation cannot establish the 5% acceptance gate. Do not run these
 measurements alongside builds or tests. Keep all generated results outside the
 repository.
+
+The paired harness now has a `compute-reductions` profile with the 36 combinations
+of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
+exact build manifests and separate installed environments; select `--size` and
+`--threads` per run. It preserves interleaved process blocks, isolated compiler
+caches and the existing confidence interval reporting. The profile requests JIT
+for throughput comparisons; the standalone driver also records default dispatch.
+`bench/qualification/calibrate.py --profile compute-reductions --control aa`
+supports independent baseline A/A sweeps. Execution diagnostics record the number
+of observed requests so a last-stage report cannot conceal Python decomposition.
+The profile remains uncalibrated until its runner evidence passes review.

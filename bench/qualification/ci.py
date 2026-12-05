@@ -42,13 +42,13 @@ def resolve(output):
     subprocess.run(["git", "cat-file", "-e", f"{baseline}^{{commit}}"], check=True)
     if platform.machine() != os.environ["EXPECTED_ARCH"]:
         raise ValueError("Allocated runner architecture differs from the required profile")
-    if mode not in ("smoke", "observation", "calibration", "larger"):
+    if mode not in ("smoke", "observation", "calibration", "larger", "reductions"):
         raise ValueError("Unknown measurement mode")
     data = {
         "baseline": baseline,
         "candidate": exact_sha(candidate),
         "mode": mode,
-        "profile": os.environ["PROFILE"],
+        "profile": "compute-reductions" if mode == "reductions" else os.environ["PROFILE"],
         "machine": platform.machine(),
         "image_version": os.environ.get("ImageVersion"),  # noqa: SIM112 -- GitHub runner spelling
         "image_os": os.environ.get("ImageOS"),  # noqa: SIM112 -- GitHub runner spelling

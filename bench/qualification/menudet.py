@@ -109,8 +109,8 @@ def fingerprint():
 
 def worker(request):
     import blosc2
-    from qualification.diagnostics import owner_report, resident_reports, validate_contract
-    from qualification.workloads import CASES, validate_result
+    from qualification.diagnostics import owner_report, reduction_report, resident_reports, validate_contract
+    from qualification.workloads import CASES
 
     started, cpu_started = time.monotonic(), time.process_time()
     row = {k: request[k] for k in ("case_id", "arm", "block_id", "order_index")}
@@ -153,14 +153,16 @@ def worker(request):
             row["phase"] = "first-execution"
             first, row["first_execution_ns"] = timed(call)
             row["phase"] = "correctness"
-            validate_result(first, expected, destination, case.compressed_output)
+            case.validate(first, expected, destination)
             del first
             # Diagnostics are explicitly outside every recorded timer.
             with resident_reports() as reports:
                 result = call()
-            validate_result(result, expected, destination, case.compressed_output)
+            case.validate(result, expected, destination)
             row["phase"] = "execution-contract"
             observed = reports[0] if len(reports) == 1 else owner_report(owner)
+            if case.frontend == "reduction":
+                observed = reduction_report(owner, reports)
             row["execution"] = validate_contract(
                 case, [observed] if observed else reports, size, request["threads"]
             )
@@ -174,8 +176,10 @@ def worker(request):
             with resident_reports() as reports:
                 result = call()
             row["phase"] = "correctness"
-            validate_result(result, expected, destination, case.compressed_output)
+            case.validate(result, expected, destination)
             observed = reports[0] if len(reports) == 1 else owner_report(owner)
+            if case.frontend == "reduction":
+                observed = reduction_report(owner, reports)
             row["phase"] = "execution-contract"
             after = validate_contract(case, [observed] if observed else reports, size, request["threads"])
             if (after["route"], after["engine"]) != (row["execution"]["route"], row["execution"]["engine"]):
@@ -189,7 +193,7 @@ def worker(request):
                 name: value[:] if isinstance(value, blosc2.NDArray) else value
                 for name, value in inputs.items()
             }
-            validate_result(result, case.reference(current), destination, case.compressed_output)
+            case.validate(result, case.reference(current), destination)
             del result
             row["status"] = "ok"
             row["phase"] = "complete"
@@ -423,7 +427,9 @@ def run_pair(args):  # noqa: C901 -- sequential orchestration and failure artifa
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", nargs=2, metavar=("REQUEST", "RESPONSE"), help=argparse.SUPPRESS)
-    parser.add_argument("--profile", choices=["smoke", "observation", "macos-arm"], default="smoke")
+    parser.add_argument(
+        "--profile", choices=["smoke", "observation", "macos-arm", "compute-reductions"], default="smoke"
+    )
     parser.add_argument("--size", type=int, help="Explicit uncalibrated size override (calibration only)")
     parser.add_argument(
         "--sensitivity-copy", action="store_true", help="Benchmark-only extra-copy candidate control"

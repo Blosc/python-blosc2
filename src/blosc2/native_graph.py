@@ -1357,6 +1357,7 @@ def compute_native_statistics_if_eligible(
         type(out) not in (np.ndarray, blosc2.NDArray)
         or out.shape != schedule.info()["shape"]
         or out.dtype != schedule.info()["dtype"]
+        or (type(out) is blosc2.NDArray and not schedule.admit_array_output(adapter.arrays, out))
         or (
             type(out) is np.ndarray
             and not out.flags.c_contiguous

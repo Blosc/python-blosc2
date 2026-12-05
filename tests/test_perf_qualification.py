@@ -37,7 +37,7 @@ def qualification():
 
 
 def test_profiles(qualification):
-    for name in ("smoke", "observation", "macos-arm"):
+    for name in ("smoke", "observation", "macos-arm", "compute-reductions"):
         profile = qualification.read_profile(BENCH / "profiles" / f"{name}.json")
         assert not profile["calibrated"]
         assert profile["threads"] in (1, 2)
@@ -97,13 +97,35 @@ def test_bindings_and_contracts(qualification):
         np.testing.assert_array_equal(inputs["x"], again["x"])
         np.testing.assert_array_equal(expected, reference)
         result = expected.copy() if destination is None else destination
-        result[:] = expected
+        result[...] = expected
         validate_result(result, expected, destination)
         with pytest.raises(AssertionError):
-            validate_result(result.astype("int64"), expected, destination)
+            validate_result(
+                result.astype("float64" if expected.dtype.kind in "biu" else "int64"), expected, destination
+            )
         if destination is not None:
             with pytest.raises(AssertionError, match="identity"):
                 validate_result(result.copy(), expected, destination)
+
+
+@pytest.mark.parametrize("name", ["reduction-sum-mixed-numpy", "reduction-var-float64-compressed"])
+def test_reduction_workload_contract(qualification, name):
+    import blosc2
+    from qualification.diagnostics import resident_reports
+    from qualification.workloads import CASES
+
+    case = CASES[name]
+    inputs, expected, destination = case.bind(1003, 42)
+    call, owner = case.prepare(inputs, destination)
+    with blosc2.jit_options(jit=True), resident_reports() as reports:
+        result = call()
+    case.validate(result, expected, destination)
+    assert len(reports) == 1
+    assert reports[0]["route"].startswith("c-blosc2-typed-")
+    assert owner._native_execution_report["input_materialization_bytes"] == 0
+    inputs["x"][:] = 64
+    current = {key: value[:] for key, value in inputs.items()}
+    case.validate(call(), case.reference(current), destination)
 
 
 def test_timer_result_lifetime_and_batch_normalization(qualification):
@@ -446,7 +468,9 @@ def test_build_native_pins_and_archive_wheel_hashes(qualification, tmp_path):
     variable_cmake = cmake.replace(miniexpr_revision, "${B2_MINIEXPR_REVISION}")
     with pytest.raises(ValueError, match="resolve"):
         native_pins(variable_cmake)
-    assert native_pins(variable_cmake + f"\nset(B2_MINIEXPR_REVISION {miniexpr_revision})") == native_pins(cmake)
+    assert native_pins(variable_cmake + f"\nset(B2_MINIEXPR_REVISION {miniexpr_revision})") == native_pins(
+        cmake
+    )
     with pytest.raises(ValueError):
         native_pins(cmake.replace(blosc_revision, "v3.5.0"))
     with pytest.raises(ValueError, match="exact"):
@@ -485,6 +509,11 @@ def test_ci_resolves_only_exact_safe_inputs(qualification, monkeypatch, tmp_path
     result = json.loads((tmp_path / "identity.json").read_text())
     assert result["baseline"] == "b" * 40
     assert result["candidate"] == "a" * 40
+    monkeypatch.setenv("REQUESTED_MODE", "reductions")
+    resolve(tmp_path / "reductions.json")
+    result = json.loads((tmp_path / "reductions.json").read_text())
+    assert result["profile"] == "compute-reductions"
+    assert result["baseline"] == "b" * 40
     monkeypatch.setenv("REQUESTED_MODE", "calibration")
     resolve(tmp_path / "aa.json")
     result = json.loads((tmp_path / "aa.json").read_text())

@@ -768,6 +768,11 @@ class TypedGraphSchedule:
         )
         return result, _normalize_exec_report(report, self._plan_info, self.info())
 
+    def admit_array_output(self, inputs, out):
+        if set(inputs) != set(self._names):
+            raise ValueError("Typed graph input names do not match the schedule")
+        return self._native.admit_array_output(tuple(inputs[name] for name in self._names), out)
+
     def _bind_legacy_reader(self, name, value, readers, native_spans):
         if name not in readers:
             if not isinstance(value, np.ndarray):
