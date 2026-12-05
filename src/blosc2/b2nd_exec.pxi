@@ -216,7 +216,7 @@ def _typed_exec_error(status, message, flags, supported, line, column):
 
     statuses = {
         -1: "invalid_graph", -2: "unsupported_requirement",
-        -3: "invalid_signature", -5: "evaluation_error",
+        -3: "invalid_source", -4: "invalid_signature", -5: "evaluation_error",
     }
     exception = MenudetError(
         message or "Invalid typed execution request",

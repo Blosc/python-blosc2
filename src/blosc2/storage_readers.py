@@ -286,7 +286,8 @@ def _compute_resident_prefilter(lazy, kwargs):
         return None
     if not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible(lazy.inputs, allow_numpy=True, output=output):
         return None
-    return lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
+    native = execute_native_storage_plan(lazy, output)
+    return native if native is not None else lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
 
 
 def _compute_generator_prefilter(lazy, kwargs):
@@ -362,6 +363,28 @@ def _prefilter_inputs_eligible(lazy):
     return blosc2_ext.menudet_prefilter_inputs_eligible(lazy.inputs, **options)
 
 
+def execute_native_storage_plan(lazy, output):
+    """Bind an ordinary expression's original C plan to its compressed destination."""
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    plan = getattr(lazy, "native_plan", None)
+    if (
+        plan is None
+        or plan.info()["executor"] != "c-blosc2"
+        or not typed_storage_inputs_eligible(lazy.inputs)
+        or not getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    ):
+        return None
+    schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in lazy.inputs.items()}, 0)
+    if not schedule.admit_array_output(lazy.inputs, output):
+        return None
+    return schedule.execute_arrays(
+        lazy.inputs, out=output, workers=max(1, blosc2.nthreads), max_worker_scratch=64 * 1024**2
+    )
+
+
 def compute_storage_if_eligible(lazy, kwargs):
     """Stream lane-local maps or exactly aligned generator groups into storage."""
     import blosc2
@@ -417,7 +440,10 @@ def compute_storage_if_eligible(lazy, kwargs):
             or any(output is value for value in lazy.inputs.values())
         ):
             return None
-        return lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
+        native = execute_native_storage_plan(lazy, output)
+        return (
+            native if native is not None else lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
+        )
     if any(
         kwargs.get(name) is not None and tuple(kwargs[name]) != getattr(first, name)
         for name in ("chunks", "blocks")
@@ -439,7 +465,8 @@ def compute_storage_if_eligible(lazy, kwargs):
         cparams["nthreads"] = min(cparams.get("nthreads", blosc2.storage.default_nthreads()), thread_limit)
         options["cparams"] = cparams
     output = blosc2.uninit(lazy.shape, dtype=lazy.dtype, **options)
-    return lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
+    native = execute_native_storage_plan(lazy, output)
+    return native if native is not None else lazy.kernel._handle.evaluate_prefilter(lazy.inputs, out=output)
 
 
 def _dynamic_prefilter_reports(kernel, inputs, output, driver, block_items, workers, nchunks):

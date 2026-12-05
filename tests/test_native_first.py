@@ -867,3 +867,53 @@ def test_native_statistics_strided_output(operation, native_first_runtime, monke
     np.testing.assert_array_equal(storage[::2], -999)
     assert len(calls) == 1
     assert expr._native_execution_report["output_copy_bytes"] == 0
+
+
+@pytest.mark.parametrize("explicit_output", [False, True])
+def test_native_stored_map_one_request(explicit_output, native_first_runtime, monkeypatch):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    values = np.arange(513, dtype=np.float64) / 256
+    source = blosc2.asarray(values, chunks=(100,), blocks=(17,))
+    expr = blosc2.lazyexpr("x * x + 1", {"x": source})
+    output = blosc2.empty(values.shape, dtype=values.dtype, chunks=(150,), blocks=(31,))
+    calls = []
+    execute = TypedGraphSchedule.execute_arrays
+
+    def checked(schedule, inputs, *args, **kwargs):
+        calls.append(kwargs["out"])
+        return execute(schedule, inputs, *args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Stored map entered a Python chunk evaluator")
+
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", checked)
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    result = expr.compute(**({"out": output} if explicit_output else {}))
+    assert len(calls) == 1
+    assert calls[0] is result
+    if explicit_output:
+        assert result is output
+    np.testing.assert_array_equal(result[:], values * values + 1)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+    assert expr._native_execution_report["output_copy_bytes"] == 0
+
+
+@pytest.mark.parametrize("operation", ["sum", "prod"])
+def test_native_reduction_platform_accumulator(operation, native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    class Numpy32:
+        intp = np.int32
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+    values = np.arange(20, dtype=np.int16) % 2
+    expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(values)})
+    monkeypatch.setattr(native, "np", Numpy32())
+    result = getattr(expr, operation)()
+    assert result.dtype == np.dtype("int32")
+    assert result == getattr(values + 1, operation)(dtype="int32")
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"

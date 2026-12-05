@@ -304,8 +304,8 @@ def test_native_compressed_readers_acquire_gil_for_postfilters(monkeypatch, para
 
     previous = blosc2.set_nthreads(2)
     try:
-        expr = blosc2.lazyexpr("x", {"x": x})
-        assert bool(expr.all())
+        expr = blosc2.lazyexpr("all(x)", {"x": x})
+        assert bool(native.compute_native_graph(expr, jit=True, parallel_reductions=True, _getitem=True))
         assert expr._native_execution_report["route"] == "parallel-graph-bounded-readers"
     finally:
         blosc2.set_nthreads(previous)

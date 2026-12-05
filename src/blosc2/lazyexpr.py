@@ -218,7 +218,7 @@ def _prepare_chunk_schedule(expression, operands, optimization, policy, state):
     except (NotImplementedError, ValueError, TypeError):
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     # Bound map tiles without starting another pool inside a storage worker.

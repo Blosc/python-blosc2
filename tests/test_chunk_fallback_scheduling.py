@@ -68,7 +68,7 @@ def test_persisted_edge_chunks_are_read_once(tmp_path, monkeypatch, operation):
         return original(self, key)
 
     monkeypatch.setattr(blosc2.NDArray, "__getitem__", record)
-    actual = getattr(expr, operation)()
+    actual = getattr(expr, operation)(_require_native=False)
     expected = values + 1
     if operation == "compute":
         np.testing.assert_array_equal(actual[:], expected)
@@ -106,7 +106,7 @@ def test_native_chunk_schedules_rebind_and_release(automatic_native_runtime, mon
     monkeypatch.setattr(native, "lower_native_graph", lower)
     monkeypatch.setattr(lazy, "evaluate_chunk", evaluate)
     with blosc2.jit_options(jit=True):
-        np.testing.assert_array_equal(expr.compute()[:], values * 2 + 1)
+        np.testing.assert_array_equal(expr.compute(_require_native=False)[:], values * 2 + 1)
     # Four distinct valid edge shapes, not one preparation per physical chunk.
     assert len(calls) == 4
     assert len(set(calls)) == 4

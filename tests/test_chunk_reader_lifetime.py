@@ -40,7 +40,7 @@ def test_nested_persisted_evaluation_owns_and_closes_reader(monkeypatch, tmp_pat
             with pytest.raises(RuntimeError, match="Nested evaluation failed"):
                 nested[:]
         else:
-            assert nested.sum() == (nested_values + 1).sum()
+            assert nested.sum(_require_native=False) == (nested_values + 1).sum()
 
     result = blosc2.lazyudf(identity, [a], dtype=np.int64)[:]
     np.testing.assert_array_equal(result, values)

@@ -278,11 +278,11 @@ def test_centering_reduces_once_per_evaluation_across_chunks(monkeypatch):
 
     monkeypatch.setattr(module, "compute_native_graph", counted)
     np.testing.assert_allclose(expr[:], data - data.mean())
-    assert calls == ["mean"]
+    assert calls == ([] if _NUMPY_VALUE_PROMOTION else ["mean"])
     calls.clear()
     x[:] = data * 2
     np.testing.assert_allclose(expr[:], 2 * (data - data.mean()))
-    assert calls == ["mean"]
+    assert calls == ([] if _NUMPY_VALUE_PROMOTION else ["mean"])
 
 
 def test_metadata_refreshes_after_rebinding_before_first_compute():

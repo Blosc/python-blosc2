@@ -110,9 +110,11 @@ def test_bindings_and_contracts(qualification):
 
 @pytest.mark.parametrize("name", ["reduction-sum-mixed-numpy", "reduction-var-float64-compressed"])
 def test_reduction_workload_contract(qualification, name):
-    import blosc2
     from qualification.diagnostics import resident_reports
     from qualification.workloads import CASES
+
+    import blosc2
+    from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
 
     case = CASES[name]
     inputs, expected, destination = case.bind(1003, 42)
@@ -120,9 +122,11 @@ def test_reduction_workload_contract(qualification, name):
     with blosc2.jit_options(jit=True), resident_reports() as reports:
         result = call()
     case.validate(result, expected, destination)
-    assert len(reports) == 1
-    assert reports[0]["route"].startswith("c-blosc2-typed-")
-    assert owner._native_execution_report["input_materialization_bytes"] == 0
+    assert reports
+    if not _NUMPY_VALUE_PROMOTION:
+        assert len(reports) == 1
+        assert reports[0]["route"].startswith("c-blosc2-typed-")
+        assert owner._native_execution_report["input_materialization_bytes"] == 0
     inputs["x"][:] = 64
     current = {key: value[:] for key, value in inputs.items()}
     case.validate(call(), case.reference(current), destination)

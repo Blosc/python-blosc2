@@ -324,8 +324,19 @@ def _resident_signature(expression, inputs, jit, optimization="moderate", *, jit
 
 def native_weak_scalars_eligible(plan, expression, inputs):
     """Retain NumPy's preparation-time scalar range errors for checked native maps."""
+    import blosc2
+
     partitionable = getattr(plan, "partitionable", False) or plan.info().get("partitionable", False)
-    return partitionable or (parse_expression(expression).infer_dtype(inputs) is not None)
+    if partitionable:
+        return True
+    metadata = {
+        name: np.empty((0,) * value.ndim, dtype=value.dtype) if type(value) is blosc2.NDArray else value
+        for name, value in inputs.items()
+    }
+    try:
+        return parse_expression(expression).infer_dtype(metadata) is not None
+    except OverflowError:
+        return False
 
 
 def clear_resident_prefilter_cache():
@@ -653,6 +664,14 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             "dtype": explicit.get("dtype"),
             "keepdims": explicit["keepdims"],
         }
+        if (
+            np.dtype(np.intp).itemsize == 4
+            and reduction_options["reduction"] in {"sum", "prod"}
+            and reduction_options["dtype"] is None
+            and expr.dtype.kind in "biu"
+            and expr.dtype.itemsize <= 4
+        ):
+            reduction_options["dtype"] = np.dtype("uint32" if expr.dtype.kind == "u" else "int32")
     if options.keys() - {"_getitem", "_reduce_args", "initial", "out"}:
         return None
     cache_key = None
@@ -743,6 +762,8 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             root_options={"initial": options["initial"]} if "initial" in options else None,
             allow_output=True,
         )
+        if not native_weak_scalars_eligible(prepared[0], expr.expression, expr.operands):
+            return None
         if prepared[2] and selection:
             return None
         if output is not None and prepared[2] and compressed and not native_schedule:
@@ -792,7 +813,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
     except NotImplementedError:
         return None  # Older installed miniexpr without graph support.
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     if cache_key is not None and not prepared[2] and all(name in expr.operands for name in prepared[1]):
@@ -921,7 +942,9 @@ def compute_native_prefilter_if_eligible(  # noqa: C901 -- metadata-only layout/
         # Graph preparation currently accepts math policy, not compiler options.
         # Preserve its NumPy semantic profile and weak captures, then import the
         # validated map artifact through the option-aware Menudet compiler.
-        plan, inputs, reduction = lower_native_graph(expr, jit=False, allow_output=True)
+        plan, inputs, reduction = lower_native_graph(
+            expr, jit=False if configured else jit, allow_output=True
+        )
         if reduction or plan.info()["stages"] != 1:
             return None
         kernel = (
@@ -932,18 +955,26 @@ def compute_native_prefilter_if_eligible(  # noqa: C901 -- metadata-only layout/
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     if kernel is None or kernel.output_dtype != expr.dtype:
         return None
     lazy = SimpleNamespace(
-        kernel=kernel, inputs=inputs, _domain=first.shape, shape=first.shape, dtype=expr.dtype
+        kernel=kernel,
+        inputs=inputs,
+        _domain=first.shape,
+        shape=first.shape,
+        dtype=expr.dtype,
+        native_plan=None if configured else plan,
     )
     result = compute_storage_if_eligible(lazy, options)
     if result is None:
         if output is not None and not configured:
             return _compute_native_stored_output(expr, output, options, jit=jit)
+        if not configured and output is None and not options.keys() & {"urlpath", "storage"}:
+            target = blosc2.uninit(first.shape, dtype=expr.dtype, **options)
+            return _compute_native_stored_output(expr, target, {"out": target}, jit=jit)
         return None
     output, report = result
     expr._native_execution_report = {
@@ -989,15 +1020,35 @@ def _compute_native_stored_output(expr, output, options, *, jit=True):
         # have the same binding/lifetime contract and do not require JIT.
         if reduction or plan.info()["stages"] != 1:
             return None
-        schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in inputs.items()})
+        automatic = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+        schedule = plan.specialize(
+            {name: (value.dtype, value.shape) for name, value in inputs.items()},
+            0 if automatic and plan.info()["executor"] == "c-blosc2" else 1024,
+        )
         if schedule.info()["shape"] != output.shape or schedule.info()["dtype"] != output.dtype:
             return None
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if (
+        plan.info()["executor"] == "c-blosc2"
+        and typed_storage_inputs_eligible(inputs)
+        and schedule.admit_array_output(inputs, output)
+    ):
+        result, report = schedule.execute_arrays(
+            inputs, out=output, workers=max(1, blosc2.nthreads), max_worker_scratch=64 * 1024**2
+        )
+        expr._native_execution_report = {
+            **report,
+            "backend": "menudet-jit" if report["has_jit"] else "menudet-interpreter",
+            "output_copy_bytes": 0,
+        }
+        return result
     report = {
         "route": "bounded-stored-map",
         "backend": "menudet-jit" if plan.has_jit else "menudet-interpreter",
@@ -1374,7 +1425,9 @@ def compute_native_statistics_if_eligible(
         for node in ast.walk(tree)
     ):
         return None
-    root = adapter.visit(tree.body)
+    root = adapter.visit(
+        ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval").body
+    )
     mask = None
     if where is not None:
         if np.broadcast_shapes(expr.shape, where.shape) != expr.shape or (
@@ -1402,7 +1455,7 @@ def compute_native_statistics_if_eligible(
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     if out is not None and (
@@ -1530,7 +1583,7 @@ def compute_prefilter_moments_if_eligible(
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     if artifact is None:
@@ -1619,7 +1672,7 @@ def compute_prefilter_argreduce_if_eligible(  # noqa: C901 -- metadata-only admi
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
-        if error.status not in {"invalid_signature", "unsupported"}:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
     if artifact is None:
@@ -2486,6 +2539,43 @@ class GraphAdapter:
         raise ValueError(f"Unsupported native syntax: {type(node).__name__}")
 
 
+def normalize_native_arithmetic(expression, operands):
+    """Capture public arithmetic dtype conventions as explicit native casts."""
+    import blosc2
+
+    if "**" not in expression and "/" not in expression:
+        return expression
+    metadata = {
+        name: np.empty((0,) * value.ndim, dtype=value.dtype) if type(value) is blosc2.NDArray else value
+        for name, value in operands.items()
+    }
+
+    class ArithmeticDtypes(ast.NodeTransformer):
+        def visit_BinOp(self, node):
+            node = self.generic_visit(node)
+            if isinstance(node.op, ast.Div) and all(
+                parse_expression(ast.unparse(value)).infer_dtype(metadata) == np.dtype("int32")
+                for value in (node.left, node.right)
+            ):
+                return ast.Call(func=ast.Name(id="float32", ctx=ast.Load()), args=[node], keywords=[])
+            if isinstance(node.op, ast.Pow):
+                scalar = operands.get(node.right.id) if isinstance(node.right, ast.Name) else None
+                if isinstance(node.right, ast.Constant):
+                    scalar = node.right.value
+                if type(scalar) is int and parse_expression(ast.unparse(node.left)).infer_dtype(
+                    metadata
+                ) == np.dtype("bool"):
+                    dtype = (np.empty(0, dtype="bool") ** scalar).dtype
+                    node.left = ast.Call(
+                        func=ast.Name(id=dtype.name, ctx=ast.Load()), args=[node.left], keywords=[]
+                    )
+            return node
+
+    return ast.unparse(
+        ast.fix_missing_locations(ArithmeticDtypes().visit(ast.parse(expression, mode="eval")))
+    )
+
+
 def lower_native_graph(
     expr, *, jit=False, reduction_options=None, root_options=None, allow_output=False, fp_accuracy=None
 ):
@@ -2512,11 +2602,15 @@ def lower_native_graph(
         fp_accuracy = blosc2.jit_config.execution_options()["fp_accuracy"]
     preferred_math = preferred_expression_math(fp_accuracy)
     optimization = getattr(expr, "_optimization", "moderate")
+    normalized_text = normalize_native_arithmetic(graph.text, operands)
+    platform_reducer = np.dtype(np.intp).itemsize == 4 and getattr(expr, "_dtype", None) is not None
     text = (
-        _native_text_expression(graph.text)
+        _native_text_expression(normalized_text)
         if not reduction_options and not root_options and optimization != "aggressive"
         else None
     )
+    if platform_reducer and text is not None and text[1]:
+        text = None
     arrays = {name: operands[name] for name in sorted(graph.names)}
     if (
         text is not None
@@ -2530,10 +2624,16 @@ def lower_native_graph(
         )
         return plan, arrays, reduction
     adapter = GraphAdapter(operands)
-    root = adapter.visit(ast.parse(graph.text, mode="eval").body)
+    root = adapter.visit(ast.parse(normalized_text, mode="eval").body)
     if reduction_options:
         options = dict(reduction_options)
         root = adapter.reduction(options.pop("reduction"), root, options)
+    elif (
+        platform_reducer
+        and adapter.nodes[root]["op"] in {"sum", "prod"}
+        and adapter.nodes[root]["dtype"] == "auto"
+    ):
+        adapter.nodes[root]["dtype"] = np.dtype(expr.dtype).name
     if root_options:
         if adapter.nodes[root]["op"] not in REDUCERS:
             raise ValueError("Root reduction options require a reduction graph")

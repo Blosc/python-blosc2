@@ -44,7 +44,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The first native checkpoint is C-Blosc2
-`1f60f380f8cc8f5aa0afd65a08de9d18c2979be4`, paired with miniexpr
+`1c6411fe9a6bd7e33dde168ba8030990027dc824`, paired with miniexpr
 `33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -67,6 +67,19 @@ before legacy prefilters; C chooses serial execution where appropriate. Stored
 scalar operands use the native scalar reader for reductions and broadcasting.
 Compressed destination bindings enforce the existing read-only access contract
 before admission or execution.
+
+Ordinary stored maps can bind the original typed plan to C compressed sinks,
+including explicit destinations with different chunk grids and mixed resident
+inputs. This preserves preparation semantics across retrieval, materialization
+and persistence. Remaining codec/filter and configured-backend exclusions still
+retain the bounded compatibility evaluator.
+
+The wrapper captures Boolean power loop dtypes and its established int32 division
+convention as explicit graph casts. On 32-bit platforms it supplies the public
+integer accumulator dtype instead of relying on the C API's portable 64-bit
+default. Source and signature preparation failures have distinct translated
+statuses; automatic admission can decline either before execution. Weak scalar
+checks retain operand rank without reading compressed values.
 
 Compressed statistical destinations are admitted from source/destination metadata
 before execution. C stages the reduced result within the configured output budget

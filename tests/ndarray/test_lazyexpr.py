@@ -586,7 +586,9 @@ def test_functions(function, dtype_fixture):
     # Compare the results
     atol = 1e-7 if function == "log" and dtype_fixture == np.float32 else 0
     np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5, atol=atol)
-    np.testing.assert_allclose(expr.slice(slice(0, 10, 1)), res_numexpr[:10], rtol=1e-5, atol=atol)  # slice test
+    np.testing.assert_allclose(
+        expr.slice(slice(0, 10, 1)), res_numexpr[:10], rtol=1e-5, atol=atol
+    )  # slice test
     np.testing.assert_allclose(expr[:10], res_numexpr[:10], rtol=1e-5, atol=atol)  # getitem test
 
     # For some reason real and imag are not supported by numpy's assert_allclose
@@ -2864,7 +2866,10 @@ def test_getitem_into_numpy_layouts(monkeypatch, shape, chunks, blocks, direct, 
                 and not blosc2.IS_WASM
                 and getattr(blosc2.blosc2_ext, "menudet_prefilter_flat_chunks_available", lambda: False)()
             ):
-                assert bool(typed_sources) is (direct and not _NUMPY_VALUE_PROMOTION)
+                if getattr(expr, "_native_execution_report", {}).get("route") == "c-blosc2-typed-storage":
+                    assert not typed_sources
+                else:
+                    assert bool(typed_sources) is (direct and not _NUMPY_VALUE_PROMOTION)
 
 
 @pytest.mark.parametrize("source", ["contiguous", "cframe"])

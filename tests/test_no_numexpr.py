@@ -149,8 +149,9 @@ def test_interpreter_bounded_stored_output(native_graph_runtime):
     np.testing.assert_array_equal(out[:], values + inputs["y"])
     report = expression._native_execution_report
     assert report["backend"] == "menudet-interpreter"
-    assert report["route"] == "bounded-stored-map"
-    assert report["maximum_input_items"] <= 262144
+    assert report["route"] == "c-blosc2-typed-storage-sink"
+    assert report["input_materialization_bytes"] == 0
+    assert report["decode_bytes"] <= 64 * 1024**2
 
 
 @pytest.mark.parametrize("legacy", [False, True])
