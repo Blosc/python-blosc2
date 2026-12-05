@@ -740,6 +740,7 @@ class TypedGraphSchedule:
             "schedule_metadata_bytes": native["schedule_metadata_bytes"],
             "iterator_scratch_bound": native["mapped_bytes"],
             "reducer_bytes": native["reducer_bytes"],
+            "tile_items": native["tile_items"],
             "pairwise_sum": native["pairwise_sum"],
         }
 

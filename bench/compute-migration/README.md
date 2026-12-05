@@ -1,0 +1,38 @@
+Build the public C comparator against the candidate wheel's installed native
+libraries, so its compiler options, miniexpr, codecs and JIT match Python:
+
+```sh
+conda run -n blosc2 cmake -S bench/compute-migration -B /tmp/compute-comparator \
+  -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/absolute/candidate-package/blosc2
+conda run -n blosc2 cmake --build /tmp/compute-comparator --parallel 8
+conda run -n blosc2 python -S bench/compute-migration/reduction.py \
+  --package /absolute/candidate-package --operation var --dtype mixed \
+  --items 8000000 --workers 12 --storage compressed --jit \
+  --direct-c /tmp/compute-comparator/compute-reduction > /tmp/candidate-var.json
+```
+
+Run the same Python command against the baseline wheel without `--direct-c`.
+`--dependency-path` adds dependency installations when `-S` excludes editable
+dependency hooks. Both package and extension imports must resolve inside the
+selected package. Leave out `--jit` to measure default public dispatch. The
+default C comparator uses the matching interpreter policy in that case.
+
+The driver checks result dtype and values, separates cold preparation from warm
+samples, records native execution reports, the extension hash and process peak
+RSS, and supplies identical raw input buffers to the C process. Both paths use
+the typed `x + y` map and whole-domain reducer. Python returns a fresh scalar
+array; the C client supplies its required eight-byte scalar destination. The
+native comparator calls the public graph API used by Python's typed lowering.
+
+Cover sizes 100K, 1M, 8M and 100M; int32, mixed int32/uint32 and float64; one
+worker and the host allowance; resident and compressed inputs; and all six
+listed reducers. `--random` selects less compressible fixed-seed inputs.
+`--chunk` and `--block` select a second storage layout. Compressed inputs use
+BloscLZ level 5 with SHUFFLE then BYTEDELTA. Input generation, compression and
+reference evaluation stay outside measured intervals.
+
+These commands produce observations. Independent A/A calibration, interleaved
+process blocks and confidence bounds are still required by the migration plan;
+a single invocation cannot establish the 5% acceptance gate. Do not run these
+measurements alongside builds or tests. Keep all generated results outside the
+repository.

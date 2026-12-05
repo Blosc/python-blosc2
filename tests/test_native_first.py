@@ -625,6 +625,60 @@ def test_native_masked_statistics_empty_groups(operation, native_first_runtime):
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_native_statistics_bind_output(operation, native_first_runtime, monkeypatch):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    x = np.arange(30, dtype=np.int64).reshape(5, 6)
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+    output = np.empty(6, dtype=np.float64)
+    execute = TypedGraphSchedule.execute
+    seen = []
+
+    def checked(schedule, inputs, *args, **kwargs):
+        assert kwargs["out"] is output
+        seen.append(schedule.info()["tile_items"])
+        return execute(schedule, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(TypedGraphSchedule, "execute", checked)
+    assert getattr(expr, operation)(axis=0, out=output) is output
+    np.testing.assert_allclose(output, getattr(x + x, operation)(axis=0), rtol=1e-14)
+    assert len(seen) == 1
+    assert expr._native_execution_report["output_copy_bytes"] == 0
+
+
+def test_native_mean_alias_output(native_first_runtime):
+    x = np.arange(12.0)
+    expected = (x + x).mean()
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+    output = x[:1].reshape(())
+    assert expr.mean(out=output) is output
+    assert output == expected
+    assert expr._native_execution_report["staging_bytes"] == 8
+
+
+@pytest.mark.parametrize("operation", ["var", "std"])
+def test_native_floating_statistics(operation, native_first_runtime, monkeypatch):
+    import blosc2.native_graph as native
+
+    x = 1e9 + np.arange(60, dtype=np.float64).reshape(4, 3, 5) / 8
+    expr = blosc2.lazyexpr("x + x", {"x": x})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Floating statistics entered Python moments orchestration")
+
+    monkeypatch.setattr(native, "compute_prefilter_moments_if_eligible", forbidden)
+    monkeypatch.setattr(blosc2.LazyExpr, "_full_var", forbidden)
+    result = getattr(expr, operation)(axis=(0, 2), dtype="float32", ddof=1, keepdims=True)
+    expected = getattr(x + x, operation)(axis=(0, 2), ddof=1, keepdims=True).astype("float32")
+    np.testing.assert_allclose(result, expected, rtol=1e-6)
+    assert result.dtype == np.dtype("float32")
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+    invalid = blosc2.lazyexpr("x + x", {"x": np.array([np.inf, 1.0])})
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="invalid value"):
+        getattr(invalid, operation)()
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
 def test_native_statistics_respect_opt_out(operation, native_first_runtime, monkeypatch):
     import blosc2.native_graph as native
 

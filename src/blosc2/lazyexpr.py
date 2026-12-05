@@ -4824,16 +4824,16 @@ class LazyExpr(LazyArray):
                 fp_accuracy=fp_accuracy,
                 execution_kwargs=execution_kwargs,
                 where=where,
+                out=kwargs.get("out"),
             )
             if item == ()
             else None
         )
         if native is not None:
-            out = np.asarray(native)
             destination = kwargs.pop("out", None)
             if destination is not None:
-                destination[...] = out
                 return destination
+            out = np.asarray(native)
             return blosc2.asarray(out, **kwargs) if kwargs and out.ndim else out
         expr = self if where is None else where.where(self, 0)
         total_sum = expr.sum(
@@ -4919,7 +4919,10 @@ class LazyExpr(LazyArray):
                 fp_accuracy=fp_accuracy,
                 execution_kwargs=execution_kwargs,
                 where=where,
+                out=kwargs.get("out"),
             )
+            if out is not None and kwargs.get("out") is not None:
+                return kwargs["out"]
         out = (
             compute_prefilter_moments_if_eligible(
                 self,

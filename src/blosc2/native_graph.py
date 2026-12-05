@@ -1253,7 +1253,7 @@ def _prefilter_graph_reduction(plan, inputs, shape, op, first):
 
 
 def compute_native_statistics_if_eligible(
-    expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None
+    expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
     """Submit a whole-domain statistical reduction to C-Blosc2."""
     import blosc2
@@ -1282,7 +1282,7 @@ def compute_native_statistics_if_eligible(
             )
         )
         or (dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")))
-        or expr.dtype.kind not in ("biuf" if operation == "mean" else "biu")
+        or expr.dtype.kind not in "biuf"
         or execution_kwargs.get("_require_native") is False
         or backend is not None
         or fp_accuracy is not None
@@ -1299,9 +1299,9 @@ def compute_native_statistics_if_eligible(
     ):
         return None
     axes = tuple(range(expr.ndim)) if axis is None else (axis,) if type(axis) is int else axis
-    if any(type(a) is not int or not -expr.ndim <= a < expr.ndim for a in axes):
-        return None
-    if len({a % expr.ndim for a in axes}) != len(axes):
+    if any(type(a) is not int or not -expr.ndim <= a < expr.ndim for a in axes) or len(
+        {a % expr.ndim for a in axes}
+    ) != len(axes):
         return None
     if math.prod(expr.shape[a] for a in axes) <= ddof:
         return None
@@ -1344,16 +1344,29 @@ def compute_native_statistics_if_eligible(
         )
         if plan.info()["executor"] != "c-blosc2":
             return None
-        plan.specialize({name: (value.dtype, value.shape) for name, value in adapter.arrays.items()})
+        schedule = plan.specialize(
+            {name: (value.dtype, value.shape) for name, value in adapter.arrays.items()}
+        )
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "unsupported"}:
             raise
         return None
+    if out is not None and (
+        type(out) not in (np.ndarray, blosc2.NDArray)
+        or out.shape != schedule.info()["shape"]
+        or out.dtype != schedule.info()["dtype"]
+        or (
+            type(out) is np.ndarray
+            and not out.flags.c_contiguous
+            and any(type(value) is blosc2.NDArray for value in adapter.arrays.values())
+        )
+    ):
+        return None
     # Execution failures propagate: never replay after the native request starts.
     result = compute_native_graph(
-        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True
+        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=out
     )
     _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
     return result
@@ -2515,7 +2528,11 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     if output is not None and (
         not getitem
         or not parallel_reductions
-        or (reduction and any(type(value) is blosc2.NDArray for value in inputs.values()))
+        or (
+            plan.info()["executor"] != "c-blosc2"
+            and reduction
+            and any(type(value) is blosc2.NDArray for value in inputs.values())
+        )
     ):
         raise ValueError("Explicit native output requires an eligible map or resident reduction")
     for key in ("_output", "out", "_eval_kwargs", "eval_kwargs", "_where_args", "_indices", "_order"):
@@ -2524,8 +2541,16 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     kwargs.pop("_use_index", None)
     if reduction and kwargs:
         raise ValueError("Native reductions do not accept output/storage/backend overrides")
+    typed = plan.info()["executor"] == "c-blosc2"
+    compressed = any(type(value) is blosc2.NDArray for value in inputs.values())
+    automatic = (
+        typed
+        and tile_items == 1024
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    )
     if (
-        tile_items == 1024
+        not typed
+        and tile_items == 1024
         and not reduction
         and all(type(value) is np.ndarray for value in inputs.values())
         and math.prod(expr.shape) < _MINIMUM_PARALLEL_ITEMS
@@ -2533,7 +2558,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         # Small resident maps avoid parallel scheduling; use fewer native tiles.
         tile_items = 65536
     schedule = plan.specialize(
-        {name: (value.dtype, value.shape) for name, value in inputs.items()}, tile_items
+        {name: (value.dtype, value.shape) for name, value in inputs.items()},
+        0 if automatic else tile_items,
+        pairwise_sum=automatic and (compressed or parallel_reductions),
     )
     shape = schedule.info()["map_shape"]
     selection = item if isinstance(item, tuple) else (item,)
@@ -2556,30 +2583,15 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         selection += (slice(None),) * (len(shape) - len(selection))
         if reduction:
             raise ValueError("Native reduction partial reads are not yet eligible; select operands first")
-    from .resident_execution import MINIMUM_WORKER_ITEMS, typed_storage_inputs_eligible
+    from .resident_execution import typed_storage_inputs_eligible
 
-    typed = plan.info()["executor"] == "c-blosc2"
-    compressed = any(type(value) is blosc2.NDArray for value in inputs.values())
     # The typed native array binding excludes postfilters, non-native endianness,
     # and unreviewed codecs/filters. Bundled BYTEDELTA inputs are admitted.
     storage_ok = (not compressed) or typed_storage_inputs_eligible(inputs)
     full_selection = not selection or all(
         isinstance(s, slice) and s.indices(n) == (0, n, 1) for s, n in zip(selection, shape, strict=True)
     )
-    red_info = plan.reduction_info() or {}
     pinfo = plan.info()
-    use_pairwise = (
-        typed
-        and (compressed or parallel_reductions)
-        and reduction
-        and plan.stages == 1
-        and red_info.get("op") in ("sum", "mean")
-        and not red_info.get("has_where", red_info.get("where", False))
-        and not red_info.get("axes")
-        and pinfo.get("inferred_dtype", pinfo.get("dtype")) in (np.dtype("float32"), np.dtype("float64"))
-        and pinfo.get("map_dtype", pinfo.get("inferred_dtype", pinfo.get("dtype")))
-        == pinfo.get("inferred_dtype", pinfo.get("dtype"))
-    )
     typed_result = None
     if (
         typed_result is None
@@ -2590,39 +2602,11 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     ):
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
-        count = math.prod(shape)
-        can_parallel = plan.partitionable or (
-            use_pairwise and all(value.shape == shape for value in inputs.values())
-        )
-        workers = (
-            max(1, min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS))
-            if parallel_reductions and can_parallel and plan.stages == 1 and not blosc2.IS_WASM
-            else 1
-        )
-        # Account for mapped and worst-case gathered widths together. Decode
-        # buffers have their own native cap and must not consume this allowance.
+        workers = max(1, blosc2.nthreads) if automatic and parallel_reductions else 1
         budget = 64 * 1024 * 1024
-        width = np.dtype(pinfo.get("map_dtype", schedule.info()["dtype"])).itemsize
-        width += sum(value.dtype.itemsize for value in inputs.values())
-        target = 4096 if compressed or reduction else 65536
-        tile = (
-            min(target, max(1, count // workers), max(1, budget // workers // width))
-            if tile_items == 1024
-            else tile_items
-        )
-        if use_pairwise and workers > 1:
-            # Parallel pairwise sum requires tile_items = (2^k) * 128.
-            max_tile = min(target, max(128, budget // workers // width))
-            pw_tile = 128
-            while pw_tile * 2 <= max_tile and pw_tile * 2 <= count:
-                pw_tile *= 2
-            tile = pw_tile
-        schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in inputs.items()},
-            tile,
-            pairwise_sum=use_pairwise,
-        )
-        if compressed:
+        tile = schedule.info()["tile_items"]
+        use_pairwise = schedule.info().get("pairwise_sum", False)
+        if compressed or type(output) is blosc2.NDArray:
             typed_result = schedule.execute_arrays(
                 inputs, out=output, workers=workers, max_worker_scratch=budget
             )

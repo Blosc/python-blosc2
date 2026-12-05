@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(compute_migration_benchmark LANGUAGES C)
+find_package(Blosc2 CONFIG REQUIRED)
+add_executable(compute-reduction reduction.c)
+set_property(TARGET compute-reduction PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
+target_compile_features(compute-reduction PRIVATE c_std_11)
+target_link_libraries(compute-reduction PRIVATE Blosc2::blosc2_static)

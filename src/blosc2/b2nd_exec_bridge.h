@@ -178,6 +178,14 @@ static int b2_exec_masked_statistics_available(void) {
 #endif
 }
 
+static int b2_exec_automatic_schedule_available(void) {
+#ifdef B2ND_EXEC_AUTOMATIC_SCHEDULE_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
 static void b2_exec_copy_error(me_error *dst, const b2nd_exec_error_t *src) {
     if (!dst || !src) {
         return;
@@ -667,7 +675,7 @@ static int b2_exec_execute_view_common(const void *schedule, const b2_exec_view 
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
     b2_exec_init_view_output(output, staging_budget, allow_alias, &out_op);
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, 0, max_gather_bytes, 0, workers, has_worker_scratch, worker_scratch);
+        raise_mask, 0, max_gather_bytes, max_gather_bytes, workers, has_worker_scratch, worker_scratch);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -983,6 +991,7 @@ static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
 static int b2_exec_available(void) { return 0; }
 static int b2_exec_mean_available(void) { return 0; }
 static int b2_exec_masked_statistics_available(void) { return 0; }
+static int b2_exec_automatic_schedule_available(void) { return 0; }
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
                            int integer_powers, int fp_mode, int accuracy, void **out, me_error *error) {

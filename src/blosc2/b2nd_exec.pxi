@@ -103,6 +103,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_available()
     int b2_exec_mean_available()
     int b2_exec_masked_statistics_available()
+    int b2_exec_automatic_schedule_available()
     int b2_exec_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int, void **, me_error *) nogil
     void b2_exec_free(void *)
     void b2_exec_schedule_free(void *)
@@ -152,6 +153,10 @@ def _b2nd_exec_mean_available():
 
 def _b2nd_exec_masked_statistics_available():
     return bool(b2_exec_masked_statistics_available())
+
+
+def _b2nd_exec_automatic_schedule_available():
+    return bool(b2_exec_automatic_schedule_available())
 
 
 def _b2nd_map_borrow_available():
@@ -770,7 +775,7 @@ cdef class _TypedExecPlan:
         diag.stage = <size_t>-1
         diag.node = <uint32_t>-1
         if self._staged:
-            if pairwise_sum:
+            if pairwise_sum and tile_items:
                 raise NotImplementedError("Staged pairwise_sum is not admitted")
             result = _TypedStagedSchedule()
             (<_TypedStagedSchedule>result)._stage_count = b2_st_count(self._plan)
