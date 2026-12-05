@@ -24,6 +24,23 @@ def storage_inputs():
     }
 
 
+def test_storage_read_only_destination(tmp_path):
+    values = np.arange(12.0)
+    path = tmp_path / "destination.b2nd"
+    destination = blosc2.asarray(values, urlpath=path, mode="w")
+    del destination
+    destination = blosc2.open(path, mode="r")
+    graph = NativeGraph.from_expression("x + x", {"x": "float64"}, jit=False, _executor="c-blosc2")
+    schedule = graph.specialize({"x": ("float64", values.shape)}, 8)
+    inputs = {"x": blosc2.asarray(values)}
+    with pytest.raises(ValueError, match="reading mode"):
+        schedule.admit_array_output(inputs, destination)
+    with pytest.raises(ValueError, match="reading mode"):
+        schedule.execute_arrays(inputs, out=destination)
+    np.testing.assert_array_equal(destination[:], values)
+    np.testing.assert_array_equal(blosc2.open(path, mode="r")[:], values)
+
+
 @pytest.mark.usefixtures("legacy_graph_adapter")
 def test_storage_same_plan_different_layouts_and_no_python_reads(monkeypatch):
     inputs = storage_inputs()
@@ -318,7 +335,7 @@ def test_storage_compressed_sink_mixed_and_rejections(monkeypatch):
 
     min_graph = NativeGraph.from_expression("min(x)", {"x": "float32"}, jit=False, _executor="c-blosc2")
     min_out = blosc2.uninit((5, 7), dtype="float32", chunks=(3, 4), blocks=(2, 3), contiguous=False)
-    with pytest.raises(NotImplementedError, match="elementwise|reduction destination"):
+    with pytest.raises(NotImplementedError, match=r"elementwise|reduction destination"):
         min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out)
 
     min_graph = NativeGraph.from_expression(

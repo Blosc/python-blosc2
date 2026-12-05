@@ -778,8 +778,92 @@ def test_native_first_parallel_sum_combination_status(native_first_runtime):
         blosc2.set_nthreads(previous)
 
 
-def test_native_first_small_compressed_reduction_stays_legacy(native_first_runtime):
+def test_native_first_small_compressed_reduction_uses_serial_c(native_first_runtime, monkeypatch):
     x = blosc2.asarray(np.arange(100.0))
     expr = blosc2.lazyexpr("x + 1", {"x": x})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Small compressed reduction entered the legacy evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
     assert expr.sum() == 5050
-    assert not hasattr(expr, "_native_execution_report")
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    assert expr._native_execution_report["tasks"] == 1
+
+
+@pytest.mark.parametrize("operation", ["sum", "prod", "min", "max", "any", "all"])
+def test_native_small_grouped_reduction_output(operation, native_first_runtime, monkeypatch):
+    x = np.arange(6, dtype=np.int32).reshape(2, 3)
+    source = blosc2.asarray(x, chunks=(1, 2), blocks=(1, 1))
+    expr = blosc2.lazyexpr("x - 1", {"x": source})
+    options = {"axis": (0,), "keepdims": True}
+    if operation not in ("any", "all"):
+        options["initial"] = 2
+    expected = getattr(x - 1, operation)(**options)
+    destination = np.empty_like(expected)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Serial reduction entered a Python evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    assert getattr(expr, operation)(out=destination, **options) is destination
+    np.testing.assert_array_equal(destination, expected)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    assert expr._native_execution_report["tasks"] == 1
+
+
+@pytest.mark.parametrize("operation", ["argmin", "argmax"])
+def test_native_grouped_argextrema(operation, native_first_runtime, monkeypatch):
+    x = np.array([[7, 2, 7], [1, 2, 1]], dtype=np.int64)
+    source = blosc2.asarray(x, chunks=(1, 2), blocks=(1, 1))
+    expr = blosc2.lazyexpr("x + x", {"x": source})
+    expected = getattr(x + x, operation)(axis=1, keepdims=True)
+    destination = np.empty_like(expected)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Arg-extrema entered Python partial reduction or replay")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    monkeypatch.setattr("blosc2.native_graph.compute_prefilter_argreduce_if_eligible", forbidden)
+    assert getattr(expr, operation)(axis=1, keepdims=True, out=destination) is destination
+    np.testing.assert_array_equal(destination, expected)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    with pytest.raises(TypeError):
+        getattr(expr, operation)(axis=(0, 1))
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_scalar_reduction_axes(stored, native_first_runtime):
+    value = np.array(3.0)
+    expr = blosc2.lazyexpr("x + x", {"x": blosc2.asarray(value) if stored else value})
+    for axis in (0, -1):
+        assert expr.sum(axis=axis, keepdims=True) == 6
+        assert expr.argmax(axis=axis, keepdims=True) == 0
+    with pytest.raises(np.exceptions.AxisError):
+        expr.sum(axis=(0,))
+    with pytest.raises(TypeError):
+        expr.argmax(axis=(0,))
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_native_statistics_strided_output(operation, native_first_runtime, monkeypatch):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    x = np.arange(45, dtype=np.float64).reshape(5, 9)
+    expr = blosc2.lazyexpr("x + x", {"x": blosc2.asarray(x, chunks=(3, 5), blocks=(2, 3))})
+    storage = np.full(18, -999.0)
+    output = storage[::-2]
+    execute = TypedGraphSchedule.execute_arrays
+    calls = []
+
+    def checked(schedule, inputs, *args, **kwargs):
+        assert kwargs["out"] is output
+        calls.append(True)
+        return execute(schedule, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", checked)
+    assert getattr(expr, operation)(axis=0, out=output) is output
+    np.testing.assert_allclose(output, getattr(x + x, operation)(axis=0), rtol=1e-14)
+    np.testing.assert_array_equal(storage[::2], -999)
+    assert len(calls) == 1
+    assert expr._native_execution_report["output_copy_bytes"] == 0

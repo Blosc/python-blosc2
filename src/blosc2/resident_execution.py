@@ -99,10 +99,15 @@ def prepare_kernel_schedule(kernel, inputs, tile_items=65536):
         return None
     native_plan = handle.typed_plan()
     names = tuple(kernel.input_dtypes)
-    # Reserve space for mapped output plus worst-case input gathering across the
-    # maximum worker request. Decode buffers remain independently bounded.
-    width = kernel.output_dtype.itemsize + sum(dtype.itemsize for dtype in kernel.input_dtypes.values())
-    tile_items = min(tile_items, max(1, 64 * 1024 * 1024 // MAXIMUM_WORKERS // width))
+    automatic = (
+        tile_items == 65536
+        and getattr(blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    )
+    if automatic:
+        tile_items = 0
+    else:
+        width = kernel.output_dtype.itemsize + sum(dtype.itemsize for dtype in kernel.input_dtypes.values())
+        tile_items = min(tile_items, max(1, 64 * 1024 * 1024 // MAXIMUM_WORKERS // width))
     native = native_plan.specialize(
         tuple((inputs[name].dtype, inputs[name].shape) for name in names),
         tile_items,
@@ -111,7 +116,9 @@ def prepare_kernel_schedule(kernel, inputs, tile_items=65536):
     info = native_plan.info()
     info.update(stages=1, inferred_dtype=kernel.output_dtype)
     geometry = native.info()
-    return TypedGraphSchedule(native, names, geometry["shape"], geometry["output_shape"], info)
+    return TypedGraphSchedule(
+        native, names, geometry["shape"], geometry["output_shape"], info, automatic=automatic
+    )
 
 
 def run_dynamic(jobs, workers, execute):

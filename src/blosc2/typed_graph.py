@@ -554,7 +554,9 @@ class TypedGraphHandle:
             intermediate_budget=intermediate_budget or 64 * 1024 * 1024,
         )
         info = native.info()
-        return TypedGraphSchedule(native, self._names, info["shape"], info["output_shape"], self.info())
+        return TypedGraphSchedule(
+            native, self._names, info["shape"], info["output_shape"], self.info(), automatic=tile_items == 0
+        )
 
     def resident_artifact(self):
         return None
@@ -721,7 +723,8 @@ class _NativeSpanReader:
 
 
 class TypedGraphSchedule:
-    def __init__(self, native, names, shape, output_shape, plan_info):
+    def __init__(self, native, names, shape, output_shape, plan_info, *, automatic=False):
+        self.automatic = automatic
         self._native, self._names, self._shape, self._output_shape, self._plan_info = (
             native,
             names,

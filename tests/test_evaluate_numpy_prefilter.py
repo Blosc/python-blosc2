@@ -60,6 +60,11 @@ def test_numpy_prefilter_output(dtype, mode, monkeypatch):
     if _NUMPY_VALUE_PROMOTION or blosc2.IS_WASM:
         assert calls == []
         return
+    if dtype != "complex128" and getattr(
+        blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False
+    )():
+        assert calls == []
+        return
     if dtype == "complex128" or mode == "strided-out":
         assert calls == []
     else:
@@ -130,6 +135,8 @@ def test_prefilter_execution_error_is_not_replayed(monkeypatch, reduction, autom
         pytest.fail("Native execution errors must not be replayed through NumPy")
 
     monkeypatch.setattr(blosc2.SChunk, "_prefilter_data", execution_error)
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)():
+        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", execution_error)
     monkeypatch.setattr(module, "_get_result", no_replay)
     operation = (
         expression.sum if reduction else lambda: blosc2.evaluate("x + 1", local_dict=inputs, out=output)

@@ -6,12 +6,12 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 
 | Family and public callers | Current execution ownership | Native target and remaining work |
 | --- | --- | --- |
-| `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Typed integer reductions now submit one C request, including parallel sum and extrema; compatibility partitioning and legacy `reduce_slices` remain | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
+| `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Eligible real resident and compressed reductions submit one C request, including serial products, grouped outputs and explicit NumPy destinations; compatibility partitioning and legacy `reduce_slices` remain | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
 | `var`, `std`; NDArray/LazyExpr methods and expression calls | Real resident and compressed expressions use C VAR/STD, including Boolean array masks, axes, floating output dtype and keepdims; other options retain compatibility routes | Existing VAR/STD nodes; expression masks, degenerate domains, and full performance qualification remain open |
 | `mean`; methods and expression calls | Real expressions use appended C MEAN nodes and native sum/count finalization, including Boolean array masks; expression masks, complex and integer dtype overrides retain decomposition | `B2ND_OP_MEAN` / `B2ND_REDUCTION_MEAN`, with capability discovery; qualify remaining options and delete decomposition |
-| `argmin`, `argmax` | Typed nodes exist; compressed prefilter orchestration and compatibility paths remain | Qualify first-index ties, NaNs, axes and storage through one native request |
+| `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit NumPy destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; partial reads, unsupported dtypes and policy overrides retain compatibility |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs/resident kernels where admitted; `chunked_eval`, `fast_eval`, NumPy and NumExpr compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and selection pushdown |
-| Scans | Caller/alias inventory still required | Native API and parity coverage still to establish |
+| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | `ndarray.py` and NDArray methods delegate to LazyExpr cumulative methods; `reduce_slices` runs Python chunk loops and NumPy scans, including `include_initial` | Native scan nodes and prefix state, axes and storage traversal still required |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering or NumPy stable argsort in `ndarray.py` | Native sort/index-producing API preserving structured field order and stable ties |
 | `empty`, `zeros`, `ones`, `full`, `arange`, `linspace`, like variants | Mixed constructor bindings and Python setup in `ndarray.py` | Audit Cython and bundled helpers; close each constructor separately |
 | `matmul`, `tensordot`, `vecdot` and related linalg operations | Python chunk loops and NumPy kernels remain in `linalg.py` | C-owned planning, bounded storage, kernel dispatch and merging |
@@ -44,7 +44,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The first native checkpoint is C-Blosc2
-`9b77366ea8f96f65e778bed293c6a20b75239fc4`, paired with miniexpr
+`1f60f380f8cc8f5aa0afd65a08de9d18c2979be4`, paired with miniexpr
 `33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -59,6 +59,14 @@ explicit tile sizes retain the strict scheduling API. Python no longer selects
 the typed executor's tile width, crossover, or worker count. C detects resident
 output aliasing and stages results within the output budget. Matching statistics
 destinations bind directly to the execution request.
+
+Compressed readers now bind strided NumPy destinations to the same C scheduler,
+including negative strides and grouped statistics. Cold and cached binding checks
+share the capability gate. Short compressed reductions and arg-extrema reach C
+before legacy prefilters; C chooses serial execution where appropriate. Stored
+scalar operands use the native scalar reader for reductions and broadcasting.
+Compressed destination bindings enforce the existing read-only access contract
+before admission or execution.
 
 Compressed statistical destinations are admitted from source/destination metadata
 before execution. C stages the reduced result within the configured output budget

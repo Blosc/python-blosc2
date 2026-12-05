@@ -1160,7 +1160,14 @@ def test_numeric_reduction_retains_miniexpr(monkeypatch, automatic_native_runtim
     a = blosc2.asarray(data, chunks=(6,), blocks=(3,))
     if not getattr(blosc2.blosc2_ext, "menudet_prefilter_reductions_available", lambda: False)():
         pytest.skip("Rebuilt native prefilter reduction bindings are required")
-    original = blosc2.NDArray._execute_menudet_prefilter
+    native_schedule = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    if native_schedule:
+        from blosc2.typed_graph import TypedGraphSchedule
+
+        owner, method = TypedGraphSchedule, "execute_arrays"
+    else:
+        owner, method = blosc2.NDArray, "_execute_menudet_prefilter"
+    original = getattr(owner, method)
     reports = []
 
     def record_typed(self, *args, **kwargs):
@@ -1168,10 +1175,13 @@ def test_numeric_reduction_retains_miniexpr(monkeypatch, automatic_native_runtim
         reports.append(report)
         return result, report
 
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", record_typed)
+    monkeypatch.setattr(owner, method, record_typed)
     np.testing.assert_array_equal(a.sum(), data.sum())
     assert len(reports) == 1
-    assert reports[0]["output_destination"] == "reduction"
+    if native_schedule:
+        assert reports[0]["route"] == "c-blosc2-typed-storage"
+    else:
+        assert reports[0]["output_destination"] == "reduction"
 
 
 @pytest.mark.parametrize(

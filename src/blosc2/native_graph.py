@@ -22,7 +22,7 @@ import numpy as np
 
 from .expression_graph import _NUMPY_VALUE_PROMOTION, expression_syntax, parse_expression, validate_operands
 
-REDUCERS = {"sum", "prod", "min", "max", "any", "all"}
+REDUCERS = {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax"}
 PARALLEL_GRAPH_REDUCERS = {"sum", "min", "max", "any", "all"}
 TRUTH_GRAPH_REDUCERS = {"any", "all"}
 # Non-sum operators that reduce straight from decoded block buffers.
@@ -384,6 +384,7 @@ class _ConfiguredResidentSchedule:
             from .resident_execution import prepare_kernel_schedule
 
             self.typed = prepare_kernel_schedule(kernel, inputs)
+        self.automatic = self.typed is not None and self.typed.automatic
 
     def info(self):
         return self._info
@@ -466,11 +467,15 @@ def prepare_resident(
                 optimization=optimization,
                 preferred_math=None if explicit else preferred_expression_math(policy["fp_accuracy"]),
             )
-        # Checked conversions and mixed-type errors retain their whole-domain execution order.
-        if plan.stages != 1 or (parallel and not plan.partitionable):
+        automatic = (
+            plan.info()["executor"] == "c-blosc2"
+            and getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+        )
+        # Configured kernels retain the graph's numerical safety proof.
+        if plan.stages != 1 or (parallel and not plan.partitionable and (configured or not automatic)):
             return None
         schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in inputs.items()}, 65536
+            {name: (value.dtype, value.shape) for name, value in inputs.items()}, 0 if automatic else 65536
         )
         info = schedule.info()
         if info["shape"] != next(iter(inputs.values())).shape or info["dtype"].kind not in "biuf":
@@ -493,7 +498,13 @@ def execute_resident(prepared, inputs, *, out=None):
     """Bind current arrays and thread count to an admitted native schedule."""
     import blosc2
 
-    workers = min(blosc2.nthreads, 32) if math.prod(prepared[0][2]) >= _MINIMUM_PARALLEL_ITEMS else 1
+    workers = (
+        max(1, blosc2.nthreads)
+        if getattr(prepared[2], "automatic", False)
+        else min(blosc2.nthreads, 32)
+        if math.prod(prepared[0][2]) >= _MINIMUM_PARALLEL_ITEMS
+        else 1
+    )
     return prepared[2].execute(inputs, out=out, workers=workers)
 
 
@@ -572,6 +583,12 @@ def _native_cached_output_ok(expr, schedule, output):
     ):
         return False
     operands = expr.values() if isinstance(expr, dict) else expr.operands.values()
+    if (
+        not output.flags.c_contiguous
+        and any(type(value) is blosc2.NDArray for value in operands)
+        and not getattr(blosc2.blosc2_ext, "_b2nd_exec_strided_storage_output_available", lambda: False)()
+    ):
+        return False
     return not any(type(value) is np.ndarray and np.shares_memory(output, value) for value in operands)
 
 
@@ -593,6 +610,19 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         return None
     if getattr(expr, "_eval_kwargs", None) is not None:
         return None
+    native_schedule = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    compressed = any(type(value) is blosc2.NDArray for value in expr.operands.values())
+    if compressed and native_schedule:
+        from .resident_execution import typed_storage_inputs_eligible
+
+        if not typed_storage_inputs_eligible(
+            {
+                name: value
+                for name, value in expr.operands.items()
+                if type(value) in (np.ndarray, blosc2.NDArray)
+            }
+        ):
+            return None
     options = options or {}
     output = options.get("out", getattr(expr, "_output", None))
     # Only a concrete, validated NumPy output extends the old admission gate.
@@ -607,9 +637,19 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             return None
         if explicit["op_str"] not in REDUCERS:
             return None
+        normalized_axis = explicit["axis"]
+        if expr.ndim == 0 and isinstance(normalized_axis, (int, np.integer)) and normalized_axis in (-1, 0):
+            normalized_axis = None
+        if normalized_axis is not None:
+            axes = normalized_axis if isinstance(normalized_axis, (tuple, list)) else (normalized_axis,)
+            for axis in axes:
+                if not isinstance(axis, (int, np.integer)):
+                    return None
+                if not -expr.ndim <= axis < expr.ndim:
+                    raise np.exceptions.AxisError(axis, expr.ndim)
         reduction_options = {
             "reduction": explicit["op_str"],
-            "axis": explicit["axis"],
+            "axis": normalized_axis,
             "dtype": explicit.get("dtype"),
             "keepdims": explicit["keepdims"],
         }
@@ -660,12 +700,11 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         return None
     if not all(_native_first_operand(value) for value in expr.operands.values()):
         return None
-    compressed = any(type(value) is blosc2.NDArray for value in expr.operands.values())
-    if output is not None and explicit is not None:
+    if output is not None and explicit is not None and not native_schedule:
         return None
     if compressed and not getattr(blosc2.blosc2_ext, "native_graph_sources_available", lambda: False)():
         return None
-    if compressed:
+    if compressed and not native_schedule:
         size = max(value.size for value in expr.operands.values() if type(value) is blosc2.NDArray)
         if size < min(MINIMUM_COMPRESSED_GRAPH_ITEMS, MINIMUM_COMPRESSED_MAP_ITEMS):
             return None
@@ -679,7 +718,12 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             return None
     if not any(type(value) in (np.ndarray, blosc2.NDArray) for value in expr.operands.values()):
         return None
-    if compressed and explicit is not None and explicit["op_str"] not in PARALLEL_GRAPH_REDUCERS:
+    if (
+        compressed
+        and not native_schedule
+        and explicit is not None
+        and explicit["op_str"] not in PARALLEL_GRAPH_REDUCERS
+    ):
         return None
     if not _native_first_syntax(expr.expression):
         return None
@@ -701,7 +745,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         )
         if prepared[2] and selection:
             return None
-        if output is not None and prepared[2] and compressed:
+        if output is not None and prepared[2] and compressed and not native_schedule:
             return None
         if compressed and prepared[0].info()["stages"] != 1:
             return None
@@ -715,6 +759,13 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         if output is not None and (
             output.shape != schedule.info()["shape"]
             or output.dtype != schedule.info()["dtype"]
+            or (
+                compressed
+                and not output.flags.c_contiguous
+                and not getattr(
+                    blosc2.blosc2_ext, "_b2nd_exec_strided_storage_output_available", lambda: False
+                )()
+            )
             or (
                 not output.flags.c_contiguous
                 and not getattr(blosc2.blosc2_ext, "native_graph_output_available", lambda: False)()
@@ -731,6 +782,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             return None
         if (
             compressed
+            and not (native_schedule and prepared[0].info()["executor"] == "c-blosc2")
             and _compressed_execution_layout(
                 prepared[0], prepared[1], schedule.info()["map_shape"], reduction=prepared[2]
             )
@@ -1362,6 +1414,9 @@ def compute_native_statistics_if_eligible(
             type(out) is np.ndarray
             and not out.flags.c_contiguous
             and any(type(value) is blosc2.NDArray for value in adapter.arrays.values())
+            and not getattr(
+                blosc2.blosc2_ext, "_b2nd_exec_strided_storage_output_available", lambda: False
+            )()
         )
     ):
         return None

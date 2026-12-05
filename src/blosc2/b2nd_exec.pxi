@@ -105,6 +105,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_mean_available()
     int b2_exec_masked_statistics_available()
     int b2_exec_automatic_schedule_available()
+    int b2_exec_strided_storage_output_available()
     int b2_exec_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int, void **, me_error *) nogil
     void b2_exec_free(void *)
     void b2_exec_schedule_free(void *)
@@ -118,7 +119,7 @@ cdef extern from "b2nd_exec_bridge.h":
                               size_t, unsigned, size_t, size_t, int, size_t, b2_exec_report *,
                               me_error *) nogil
     int b2_exec_execute_arrays(const void *, const void *const *, const b2_exec_view *, size_t,
-                               void *, size_t, unsigned, size_t, size_t, size_t, int, size_t,
+                               const b2_exec_output_view *, unsigned, size_t, size_t, size_t, int, size_t,
                                b2_exec_storage_report *, me_error *) nogil
     int b2_exec_execute_to_array(const void *, const void *const *, const b2_exec_view *, size_t,
                                  void *, unsigned, size_t, size_t, size_t, int, size_t,
@@ -160,6 +161,10 @@ def _b2nd_exec_masked_statistics_available():
 
 def _b2nd_exec_automatic_schedule_available():
     return bool(b2_exec_automatic_schedule_available())
+
+
+def _b2nd_exec_strided_storage_output_available():
+    return bool(b2_exec_strided_storage_output_available())
 
 
 def _b2nd_map_borrow_available():
@@ -878,6 +883,7 @@ cdef class _TypedExecSchedule:
         cdef me_error error
         cdef int rc, admitted = 0
         cdef size_t count = len(inputs)
+        check_access_mode(out.schunk.urlpath, out.schunk.mode)
         bindings = self._bind_array_inputs(inputs, arrays, views)
         cdef bint has_views = bindings[2]
         memset(&error, 0, sizeof(error))
@@ -900,7 +906,6 @@ cdef class _TypedExecSchedule:
         cdef np.ndarray output
         cdef int i, rc
         cdef size_t count = len(inputs)
-        cdef size_t output_bytes
         cdef size_t budget = 0
         cdef int has_budget = 0, has_views = 0
         if self._schedule == NULL or count != self._info.ninputs or count > 128:
@@ -921,6 +926,7 @@ cdef class _TypedExecSchedule:
         memset(&report, 0, sizeof(report))
         memset(&error, 0, sizeof(error))
         if isinstance(out, NDArray):
+            check_access_mode(out.schunk.urlpath, out.schunk.mode)
             sink_owner = out
             route = "c-blosc2-typed-storage-sink"
             with nogil:
@@ -937,14 +943,11 @@ cdef class _TypedExecSchedule:
                 if type(out) is not np.ndarray or out.shape != shape or out.dtype != dtype:
                     raise ValueError("Typed storage output dtype/shape mismatch")
                 output = out
-            if not output.flags.c_contiguous:
-                raise NotImplementedError("Typed storage output must be contiguous")
             owner = typed_output_view_binding(output, &output_view)
-            output_bytes = output.nbytes
             with nogil:
                 rc = b2_exec_execute_arrays(
                     self._schedule, arrays, views if has_views else NULL, count,
-                    <char *>output_view.base + output_view.offset, output_bytes, raise_mask,
+                    &output_view, raise_mask,
                     max_decode_bytes, max_gather_bytes, workers, has_budget, budget, &report, &error)
             result = output
         if rc:

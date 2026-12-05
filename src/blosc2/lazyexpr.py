@@ -5111,8 +5111,11 @@ class LazyExpr(LazyArray):
         fp_accuracy: blosc2.FPAccuracy | None = None,
         **kwargs,
     ):
+        if axis is not None:
+            axis = operator.index(axis)
         reduce_args = {
             "op": ReduceOp.ARGMAX,
+            "op_str": "argmax",
             "axis": axis,
             "keepdims": keepdims,
         }
@@ -5126,8 +5129,11 @@ class LazyExpr(LazyArray):
         fp_accuracy: blosc2.FPAccuracy | None = None,
         **kwargs,
     ):
+        if axis is not None:
+            axis = operator.index(axis)
         reduce_args = {
             "op": ReduceOp.ARGMIN,
+            "op_str": "argmin",
             "axis": axis,
             "keepdims": keepdims,
         }
@@ -5594,17 +5600,6 @@ class LazyExpr(LazyArray):
                 if typed is not None:
                     return typed
 
-            arg_reduction = compute_prefilter_argreduce_if_eligible(
-                self,
-                item,
-                jit=native_jit,
-                jit_backend=native_backend,
-                fp_accuracy=native_accuracy,
-                options=kwargs,
-            )
-            if arg_reduction is not None:
-                return arg_reduction
-
             resident = (
                 compute_resident_if_eligible(
                     self,
@@ -5653,6 +5648,17 @@ class LazyExpr(LazyArray):
                     parallel_reductions=True,
                     **native_options,
                 )
+            arg_reduction = compute_prefilter_argreduce_if_eligible(
+                self,
+                item,
+                jit=native_jit,
+                jit_backend=native_backend,
+                fp_accuracy=native_accuracy,
+                options=kwargs,
+            )
+            if arg_reduction is not None:
+                return arg_reduction
+
         # When NumPy ufuncs are called, the user may add an `out` parameter to kwargs
         if "out" in kwargs:  # use provided out preferentially
             kwargs["_output"] = kwargs.pop("out")

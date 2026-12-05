@@ -212,7 +212,8 @@ def test_parallel_map_keeps_compressed_compute_and_serial_fallback():
     np.testing.assert_array_equal(result[:], values + 1)
     blosc2.set_nthreads(1)
     np.testing.assert_array_equal(expression[:], values + 1)
-    assert not hasattr(expression, "_native_execution_report")
+    assert expression._native_execution_report["route"] == "c-blosc2-typed-storage"
+    assert expression._native_execution_report["tasks"] == 1
 
 
 def test_parallel_map_aggregates_late_floating_status():
@@ -237,7 +238,7 @@ def test_parallel_map_python_postfilter():
 
     expression = blosc2.lazyexpr("x + 1", {"x": x})
     np.testing.assert_array_equal(expression[:], values + 11)
-    assert expression._native_execution_report["route"] == "parallel-graph-bounded-map"
+    assert getattr(expression, "_native_execution_report", {}).get("route") != "c-blosc2-typed-storage"
 
 
 def test_parallel_map_worker_failure_is_not_replayed(monkeypatch):
@@ -316,7 +317,8 @@ def test_map_crossover_policy(dtype, threads, size, monkeypatch):
     x = blosc2.asarray(values, chunks=(size,), blocks=(15625,))
     expr = blosc2.lazyexpr("x + 1", {"x": x})
     prepared = native.prepare_native_first(expr, (), options={"_getitem": True})
-    eligible = dtype in ("float64", "int32") and threads >= 8 and size >= 2_000_000
+    native_schedule = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
+    eligible = native_schedule or (dtype in ("float64", "int32") and threads >= 8 and size >= 2_000_000)
     assert (prepared is not None) == eligible
     if eligible:
         result = expr[:]
@@ -328,8 +330,8 @@ def test_map_crossover_policy(dtype, threads, size, monkeypatch):
             assert report["worker_scratch_bytes"] <= 64 * 1024**2
         else:
             assert report["tile_items"] == x.blocks[0]
-    # Reductions keep their old floor even for the new map crossover.
-    assert native.prepare_native_first(blosc2.lazyexpr("sum(x + 1)", {"x": x}), ()) is None
+    reduction = native.prepare_native_first(blosc2.lazyexpr("sum(x + 1)", {"x": x}), ())
+    assert (reduction is not None) == native_schedule
 
 
 def test_map_schedules_are_immutable_and_operand_free(tmp_path):

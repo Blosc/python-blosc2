@@ -179,6 +179,14 @@ static int b2_exec_masked_statistics_available(void) {
 #endif
 }
 
+static int b2_exec_strided_storage_output_available(void) {
+#ifdef B2ND_EXEC_STRIDED_STORAGE_OUTPUT_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
 static int b2_exec_automatic_schedule_available(void) {
 #ifdef B2ND_EXEC_AUTOMATIC_SCHEDULE_API
     return b2_exec_available();
@@ -601,7 +609,7 @@ static b2nd_run_options_t b2_exec_make_run_options(unsigned raise_mask, size_t d
 
 static int b2_exec_execute_arrays(const void *schedule, const void *const *inputs,
                                   const b2_exec_view *views, size_t ninputs,
-                                  void *output, size_t output_bytes, unsigned raise_mask,
+                                  const b2_exec_output_view *output, unsigned raise_mask,
                                   size_t decode_budget, size_t gather_budget,
                                   size_t workers, int has_worker_scratch, size_t worker_scratch,
                                   b2_exec_storage_report *report, me_error *error) {
@@ -612,10 +620,8 @@ static int b2_exec_execute_arrays(const void *schedule, const void *const *input
         return prep;
     }
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    prep = b2_exec_init_buffer_output(schedule, output, output_bytes, &out_op);
-    if (prep != ME_SUCCESS) {
-        return prep;
-    }
+    if (!output) return ME_ERR_INVALID_ARG;
+    b2_exec_init_view_output(output, 0, 0, &out_op);
     b2nd_run_options_t ropts = b2_exec_make_run_options(
         raise_mask, decode_budget, gather_budget, 0, workers, has_worker_scratch, worker_scratch);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
@@ -982,11 +988,11 @@ static int b2_exec_admit_partitions(const void *schedule, const void *const *arr
 }
 static int b2_exec_execute_arrays(const void *schedule, const void *const *inputs,
                                   const b2_exec_view *views, size_t ninputs,
-                                  void *output, size_t output_bytes, unsigned raise_mask,
+                                  const b2_exec_output_view *output, unsigned raise_mask,
                                   size_t decode_budget, size_t gather_budget,
                                   size_t workers, int has_worker_scratch, size_t worker_scratch,
                                   b2_exec_storage_report *report, me_error *error) {
-    (void)schedule; (void)inputs; (void)views; (void)ninputs; (void)output; (void)output_bytes;
+    (void)schedule; (void)inputs; (void)views; (void)ninputs; (void)output;
     (void)raise_mask; (void)decode_budget; (void)gather_budget; (void)workers;
     (void)has_worker_scratch; (void)worker_scratch; (void)error;
     memset(report, 0, sizeof(*report));
@@ -1020,6 +1026,7 @@ static int b2_exec_available(void) { return 0; }
 static int b2_exec_mean_available(void) { return 0; }
 static int b2_exec_masked_statistics_available(void) { return 0; }
 static int b2_exec_automatic_schedule_available(void) { return 0; }
+static int b2_exec_strided_storage_output_available(void) { return 0; }
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
                            int integer_powers, int fp_mode, int accuracy, void **out, me_error *error) {

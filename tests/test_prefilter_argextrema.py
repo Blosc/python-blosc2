@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 import blosc2
+from conftest import typed_graph_route
 
 
 @pytest.fixture(autouse=True)
@@ -47,8 +48,11 @@ def test_argextrema_dispatch(op, mapped, monkeypatch):
             assert result.dtype == np.dtype(blosc2.DEFAULT_INDEX)
             assert result == 1000
             report = expr._native_execution_report
-            assert report["route"] == "parallel-prefilter-argextrema"
-            assert report["identity_map_skipped"] == (not mapped)
+            assert report["route"] == typed_graph_route("parallel-prefilter-argextrema", storage=True)
+            if report["route"] == "c-blosc2-typed-storage":
+                assert bool(report["direct_tiles"]) == (not mapped)
+            else:
+                assert report["identity_map_skipped"] == (not mapped)
             assert report["input_materialization_bytes"] == 0
             assert report["reduction_buffer_bytes"] <= 1024 * 1024
     finally:
@@ -66,7 +70,9 @@ def test_argextrema_nan_tail_and_keepdims():
             assert result[0] == 1024
     expr = blosc2.lazyexpr("a", {"a": array})
     assert expr.argmax() == 1024
-    assert expr._native_execution_report["route"] == "parallel-prefilter-argextrema"
+    assert expr._native_execution_report["route"] == typed_graph_route(
+        "parallel-prefilter-argextrema", storage=True
+    )
 
 
 def test_argextrema_integer_binding():
@@ -92,6 +98,12 @@ def test_argextrema_fallback_and_no_replay(monkeypatch):
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", fail)
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)():
+
+        def fail_native(*args, **kwargs):
+            raise RuntimeError("arg-extrema execution probe")
+
+        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", fail_native)
     with pytest.raises(RuntimeError, match="arg-extrema execution probe"):
         array.argmax()
 
@@ -108,12 +120,14 @@ def test_argextrema_serial_and_scratch_fallback():
         array = blosc2.arange(1000, dtype=np.float64, chunks=(100,), blocks=(10,))
         expr = blosc2.lazyexpr("a", {"a": array})
         assert expr.argmax() == 999
-        assert not hasattr(expr, "_native_execution_report")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+        assert expr._native_execution_report["tasks"] == 1
         blosc2.set_nthreads(4)
         # Each partial requires both a value and an index.
         array = blosc2.arange(100000, dtype=np.float64, chunks=(1000,), blocks=(1,))
         expr = blosc2.lazyexpr("a", {"a": array})
         assert expr.argmax() == 99999
-        assert not hasattr(expr, "_native_execution_report")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+        assert expr._native_execution_report["worker_scratch_bytes"] <= 64 * 1024**2
     finally:
         blosc2.set_nthreads(previous)
