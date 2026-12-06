@@ -79,7 +79,7 @@ def test_count_nonzero_structured_field(axis, monkeypatch):
     records["value"] = np.arange(35).reshape(5, 7) % 3 - 1
     arr = blosc2.asarray(records, chunks=(3, 4), blocks=(2, 2))
     field = arr.fields["value"]
-    if blosc2.blosc2_ext._field_source_available() and not blosc2.IS_WASM:
+    if blosc2.blosc2_ext._field_source_available():
 
         def reject_field_slice(*args, **kwargs):
             pytest.fail("Native count materialized a field slice")

@@ -1111,8 +1111,10 @@ def test_masked_integer_mean_preserves_out_on_error(native_first_runtime):
 
 @pytest.mark.parametrize("op", ["var", "std"])
 def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
-    if not blosc2.blosc2_ext._b2nd_exec_signed_ddof_available():
-        pytest.skip("Requires finite signed ddof")
+    if not (
+        blosc2.blosc2_ext._b2nd_exec_signed_ddof_available() and blosc2.blosc2_ext._field_source_available()
+    ):
+        pytest.skip("Requires signed ddof and native field decoding")
     x = np.arange(60, dtype=np.float64).reshape(6, 10)
     expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(x, chunks=(3, 4), blocks=(2, 3))})
     selection = (slice(None, None, -2), slice(1, None, 3))

@@ -483,7 +483,8 @@ cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count
 
 
 def _field_source_available():
-    return bool(b2_field_available() and b2_exec_available())
+    return bool(b2_field_available() and b2_exec_available() and not blosc2.IS_WASM
+                and not blosc2.ucodecs_registry and not blosc2.ufilters_registry)
 
 
 def _execute_field_schedule(schedule, NDArray owner, field, name="x", selection=None):
