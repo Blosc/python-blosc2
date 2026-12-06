@@ -211,6 +211,7 @@ and warning behavior for NaNs, infinities and out-of-range values.
 
 On native platforms, direct complex64 and complex128 scans carry both
 components across tiles and chunks in logical NumPy accumulation order.
+The binding detects fused multiplication for the installed NumPy loop.
 Rechunking either operand or destination preserves the result. This intentionally
 changes complex products that previously combined independently scanned chunks.
 Direct complex means maintain separate pairwise sums and a selected count per

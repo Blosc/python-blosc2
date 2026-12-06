@@ -15,6 +15,28 @@ import numpy as np
 from . import blosc2_ext
 from .expression_graph import _NUMPY_VALUE_PROMOTION, expression_syntax
 
+
+@lru_cache(maxsize=32)
+def numpy_complex_contraction(dtype, length, strided):
+    """Identify fused products in this NumPy build's complex accumulate loop."""
+    delta = 2.0 ** (-13 if dtype == np.dtype("complex64") else -27)
+    high, low = 1 + delta, 1 - delta
+    mode = 0
+    for bit, first, second in (
+        (1, complex(high, 1), complex(low, 1)),
+        (2, complex(1, high), complex(1, low)),
+        (4, complex(high, -1), complex(1, low)),
+        (8, complex(1, high), complex(low, -1)),
+    ):
+        # Cancellation leaves delta squared only when the indicated product is fused.
+        probe = np.ones((length, 3) if strided else (length,), dtype=dtype)
+        probe[0], probe[1] = first, second
+        value = np.cumprod(probe, axis=0)[1].flat[0]
+        if (value.real if bit < 4 else value.imag) != 0:
+            mode |= bit
+    return mode
+
+
 TYPED_RESIDENT_DTYPES = {
     "bool",
     "int8",

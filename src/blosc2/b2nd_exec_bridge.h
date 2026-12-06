@@ -257,7 +257,7 @@ static int b2_exec_mean_available(void) {
 }
 
 static int b2_exec_complex_reductions_available(void) {
-#ifdef B2ND_EXEC_COMPLEX_REDUCTIONS_API
+#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
     return b2_exec_available();
 #else
     return 0;
@@ -357,7 +357,7 @@ static void b2_exec_fill_plan_info(b2_exec_info *out, const b2nd_plan_info_t *in
     out->ninputs = info->ninputs;
     out->identity = info->identity ? 1 : 0;
     out->reduction = info->reduction ? 1 : 0;
-    out->reducer = info->reducer <= B2ND_REDUCTION_ALL ? (int)info->reducer : 0;
+    out->reducer = (int)info->reducer;
     out->partitionable = info->partitionable ? 1 : 0;
     out->has_jit = info->has_jit ? 1 : 0;
     out->fp_mode = b2_exec_fp_mode_name(info->fp_mode);
@@ -523,7 +523,7 @@ static int b2_exec_convert_meta(const b2_exec_meta *inputs, size_t ninputs,
 }
 
 static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
-                              size_t tile, size_t budget, int pairwise_sum, void **out,
+                              size_t tile, size_t budget, int pairwise_sum, unsigned contraction, void **out,
                               me_error *error) {
     *out = NULL;
     b2nd_exec_input_meta_t metadata[B2ND_EXEC_MAX_INPUTS];
@@ -535,6 +535,11 @@ static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size
     sopts.tile_items = tile;
     sopts.max_mapped_bytes = budget;
     sopts.pairwise_sum = pairwise_sum != 0;
+#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
+    sopts.complex_contraction = (uint8_t)contraction;
+#else
+    (void)contraction;
+#endif
     b2nd_schedule_t *schedule = NULL;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_schedule_create(
@@ -1170,10 +1175,10 @@ static int b2_exec_describe(const void *plan, b2_exec_info *out) {
     (void)plan; (void)out; return ME_ERR_UNSUPPORTED;
 }
 static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
-                              size_t tile, size_t budget, int pairwise_sum, void **out,
+                              size_t tile, size_t budget, int pairwise_sum, unsigned contraction, void **out,
                               me_error *error) {
     (void)plan; (void)inputs; (void)ninputs; (void)tile; (void)budget;
-    (void)pairwise_sum; (void)error;
+    (void)pairwise_sum; (void)contraction; (void)error;
     *out = NULL;
     return ME_ERR_UNSUPPORTED;
 }

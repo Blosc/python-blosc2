@@ -139,7 +139,7 @@ cdef extern from "b2nd_exec_bridge.h":
     void b2_exec_free(void *)
     void b2_exec_schedule_free(void *)
     int b2_exec_describe(const void *, b2_exec_info *)
-    int b2_exec_specialize(const void *, const b2_exec_meta *, size_t, size_t, size_t, int,
+    int b2_exec_specialize(const void *, const b2_exec_meta *, size_t, size_t, size_t, int, unsigned,
                           void **, me_error *) nogil
     int b2_exec_schedule_describe(const void *, b2_exec_info *)
     int b2_exec_execute_into(const void *, const b2_exec_view *, size_t, const b2_exec_output_view *,
@@ -991,6 +991,7 @@ cdef class _TypedExecPlan:
         cdef b2_exec_meta metadata[128]
         cdef size_t count = len(inputs)
         cdef int i, j, rc
+        cdef unsigned contraction = 0
         cdef me_error error
         cdef _TypedExecSchedule result
         cdef b2_st_info stage_info
@@ -1017,13 +1018,23 @@ cdef class _TypedExecPlan:
             metadata[i].ndim = len(shape)
             for j, extent in enumerate(shape):
                 metadata[i].shape[j] = extent
+        if (not self._staged and self._info.reducer == 13 and count == 1
+                and np.dtype(inputs[0][0]).kind == "c"):
+            import math
+            from .typed_exec import numpy_complex_contraction
+            shape = inputs[0][1]
+            axis = self._info.axes[0] % len(shape) if self._info.has_axes and shape else None
+            length = shape[axis] if axis is not None else math.prod(shape)
+            if length > 1:
+                strided = axis is not None and math.prod(shape[axis + 1:]) > 1
+                contraction = numpy_complex_contraction(np.dtype(inputs[0][0]), min(64, length), strided)
         with nogil:
             if self._staged:
                 rc = b2_st_specialize(self._plan, metadata, count, tile_items, max_mapped_bytes,
                                       intermediate_budget, &result._schedule, &diag, &error)
             else:
                 rc = b2_exec_specialize(self._plan, metadata, count, tile_items, max_mapped_bytes,
-                                        pairwise_sum, &result._schedule, &error)
+                                        pairwise_sum, contraction, &result._schedule, &error)
         if rc:
             if self._staged:
                 raise_staged_error(rc, &error, diag.stage, diag.node)

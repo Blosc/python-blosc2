@@ -3149,7 +3149,7 @@ cdef class MenudetArtifactHandle:
                     metadata[i].shape[j] = array.shape[j]
             with nogil:
                 rc = b2_exec_specialize(plan, metadata, n, tile_items, 64 * 1024 * 1024,
-                                          0, &schedule, &error)
+                                          0, 0, &schedule, &error)
             if rc == -2:
                 return None
             if rc:
@@ -3532,7 +3532,7 @@ cdef class MenudetArtifactHandle:
                     metadata[i].shape[j] = ext
             with nogil:
                 rc = b2_exec_specialize(plan, metadata, n, tile_items, 64 * 1024 * 1024,
-                                          0, &schedule, &error)
+                                          0, 0, &schedule, &error)
             if rc == -2:
                 return None
             if rc:
