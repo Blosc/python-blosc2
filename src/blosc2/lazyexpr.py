@@ -5188,29 +5188,7 @@ class LazyExpr(LazyArray):
         fp_accuracy: blosc2.FPAccuracy | None = None,
         **kwargs,
     ):
-        from .native_graph import compute_native_scan_if_eligible
-
-        native = compute_native_scan_if_eligible(
-            self,
-            operation="cumulative_sum",
-            axis=axis,
-            include_initial=include_initial,
-            fp_accuracy=fp_accuracy,
-            execution_kwargs=kwargs,
-        )
-        if native is not None:
-            return native
-        reduce_args = {
-            "op": ReduceOp.CUMULATIVE_SUM,
-            "axis": axis,
-            "include_initial": include_initial,
-            "dtype": kwargs.get("dtype"),
-        }
-        if self.ndim != 1 and axis is None:
-            raise ValueError("axis must be specified for cumulative_sum of non-1D array.")
-        result = self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
-        self._native_execution_report = {"route": "compatibility-python-scan", "tasks": 1}
-        return result
+        return self._scan(ReduceOp.CUMULATIVE_SUM, axis, include_initial, fp_accuracy, kwargs)
 
     def cumulative_prod(
         self,
@@ -5219,62 +5197,55 @@ class LazyExpr(LazyArray):
         fp_accuracy: blosc2.FPAccuracy | None = None,
         **kwargs,
     ):
-        from .native_graph import compute_native_scan_if_eligible
-
-        native = compute_native_scan_if_eligible(
-            self,
-            operation="cumulative_prod",
-            axis=axis,
-            include_initial=include_initial,
-            fp_accuracy=fp_accuracy,
-            execution_kwargs=kwargs,
-        )
-        if native is not None:
-            return native
-        reduce_args = {
-            "op": ReduceOp.CUMULATIVE_PROD,
-            "axis": axis,
-            "include_initial": include_initial,
-            "dtype": kwargs.get("dtype"),
-        }
-        if self.ndim != 1 and axis is None:
-            raise ValueError("axis must be specified for cumulative_prod of non-1D array.")
-        result = self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
-        self._native_execution_report = {"route": "compatibility-python-scan", "tasks": 1}
-        return result
+        return self._scan(ReduceOp.CUMULATIVE_PROD, axis, include_initial, fp_accuracy, kwargs)
 
     @expression_method
     def cumsum(self, axis=None, dtype=None, out=None):
-        return self._numpy_scan("cumulative_sum", axis, dtype, out)
+        return self._scan(
+            ReduceOp.CUMULATIVE_SUM, axis, False, None, {"dtype": dtype, "out": out}, flatten=True
+        )
 
     @expression_method
     def cumprod(self, axis=None, dtype=None, out=None):
-        return self._numpy_scan("cumulative_prod", axis, dtype, out)
+        return self._scan(
+            ReduceOp.CUMULATIVE_PROD, axis, False, None, {"dtype": dtype, "out": out}, flatten=True
+        )
 
-    def _numpy_scan(self, operation, axis, dtype, out):
+    def _scan(self, op, axis, include_initial, fp_accuracy, kwargs, *, flatten=False):
         from .native_graph import compute_native_scan_if_eligible
 
+        operation = op.name.lower()
         native = compute_native_scan_if_eligible(
             self,
             operation=operation,
             axis=axis,
-            include_initial=False,
-            fp_accuracy=None,
-            execution_kwargs={"dtype": dtype, "out": out},
-            flatten=True,
+            include_initial=include_initial,
+            fp_accuracy=fp_accuracy,
+            execution_kwargs=kwargs,
+            flatten=flatten,
         )
         if native is not None:
             return native
-        # shortcut: complex and configured scans retain NumPy execution until native parity is qualified.
-        values = self[:]
-        result = (np.cumsum if operation == "cumulative_sum" else np.cumprod)(
-            values, axis=axis, dtype=dtype, out=out
-        )
-        self._native_execution_report = {
-            "route": "compatibility-numpy-scan",
-            "tasks": 1,
-            "input_materialization_bytes": values.nbytes,
+        if flatten:
+            values = self[:]
+            scan = np.cumsum if op is ReduceOp.CUMULATIVE_SUM else np.cumprod
+            result = scan(values, axis=axis, **kwargs)
+            self._native_execution_report = {
+                "route": "compatibility-numpy-scan",
+                "tasks": 1,
+                "input_materialization_bytes": values.nbytes,
+            }
+            return result
+        if self.ndim != 1 and axis is None:
+            raise ValueError(f"axis must be specified for {operation} of non-1D array.")
+        reduce_args = {
+            "op": op,
+            "axis": axis,
+            "include_initial": include_initial,
+            "dtype": kwargs.get("dtype"),
         }
+        result = self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
+        self._native_execution_report = {"route": "compatibility-python-scan", "tasks": 1}
         return result
 
     def _eval_constructor(self, expression, constructor, operands):

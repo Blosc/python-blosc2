@@ -63,11 +63,11 @@ def test_parallel_resident_extrema(op, dtype, backend, keepdims, monkeypatch):
         np.testing.assert_array_equal(result, expected)
         assert result.shape == expected.shape
         assert result.dtype == expected.dtype
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert expr._native_execution_report["threads"] == admitted_tasks(2)
         serial = getattr(expr, op)(axis=(0, 1), keepdims=keepdims, _require_native=True, jit=True)
         assert result.tobytes() == serial.tobytes()
-        assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
     finally:
         blosc2.set_nthreads(previous)
 
@@ -88,7 +88,7 @@ def test_parallel_extrema_special_values_match_serial(op, dtype, backend, case, 
         serial = getattr(expr, op)(_require_native=True, jit=True)
         serial_flags = expr._native_execution_report["fp_flags"]
         parallel = getattr(expr, op)()
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert parallel.tobytes() == serial.tobytes()
         assert expr._native_execution_report["fp_flags"] == serial_flags
         if case == "zeros":
@@ -99,7 +99,7 @@ def test_parallel_extrema_special_values_match_serial(op, dtype, backend, case, 
 
 @pytest.mark.parametrize("op", ["min", "max"])
 @pytest.mark.parametrize("kind", ["axis", "initial", "strided", "broadcast"])
-def test_parallel_extrema_unsupported_layout_stays_serial(op, kind):
+def test_native_extrema_layout_and_initial(op, kind):
     x = np.ones((4, 128 * 1024))
     if kind == "strided":
         x = x[:, ::-1]
@@ -109,7 +109,7 @@ def test_parallel_extrema_unsupported_layout_stays_serial(op, kind):
     result = getattr(expr, op)(**options)
     expected = getattr(np, op)(x + y, **options)
     np.testing.assert_array_equal(result, expected)
-    assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
 
 
 @pytest.mark.parametrize("op", ["min", "max"])

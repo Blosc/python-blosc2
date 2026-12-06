@@ -38,8 +38,7 @@ def typed_runtime(monkeypatch, request):
         raise AssertionError("Typed execution entered Python scheduling or a dummy prefilter")
 
     for name in (
-        "_parallel_resident_graph",
-        "_parallel_resident_reduction",
+        "_parallel_resident_map",
         "_parallel_compressed_map",
         "_parallel_compressed_reduction",
         "_execute_resident_kernel",

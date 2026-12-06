@@ -394,11 +394,11 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
         expr = blosc2.lazyexpr("x + 1", {"x": x})
         result = expr.sum(keepdims=keepdims)
         np.testing.assert_allclose(result, np.sum(x + 1, keepdims=keepdims), rtol=1e-12)
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert expr._native_execution_report["threads"] == admitted_tasks(2)
         serial = expr.sum(keepdims=keepdims, _require_native=True, jit=True)
         np.testing.assert_allclose(result, serial, rtol=1e-12)
-        assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         legacy = expr.sum(keepdims=keepdims, _require_native=False)
         np.testing.assert_allclose(result, legacy, rtol=1e-12)
         assert not hasattr(expr, "_native_execution_report")
@@ -409,12 +409,10 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
 @pytest.mark.parametrize("right_dtype", ["int32", "uint32"])
 @pytest.mark.parametrize("op", ["sum", "min", "max"])
 def test_native_first_parallel_integer_reduction(native_first_runtime, right_dtype, op, monkeypatch):
-    import blosc2.native_graph as native
-
     def forbidden(*args, **kwargs):
         pytest.fail("Typed integer reduction used Python partitioning")
 
-    monkeypatch.setattr(native, "_parallel_resident_reduction", forbidden)
+    monkeypatch.setattr("blosc2.resident_execution.resident_pool", forbidden)
     previous = blosc2.set_nthreads(2)
     try:
         x = np.arange(2_000_003, dtype=np.int32) + np.int32(2**30)
@@ -792,7 +790,7 @@ def test_native_statistics_respect_opt_out(operation, native_first_runtime, monk
 
 
 @pytest.mark.parametrize("case", ["broadcast", "strided", "initial", "axis", "single_thread"])
-def test_native_first_sum_keeps_serial_when_not_parallel_eligible(case, native_first_runtime):
+def test_native_first_sum_layout_and_thread_options(case, native_first_runtime):
     previous = blosc2.set_nthreads(1 if case == "single_thread" else 2)
     try:
         x = np.ones((4, 128 * 1024))
@@ -803,34 +801,21 @@ def test_native_first_sum_keeps_serial_when_not_parallel_eligible(case, native_f
         options = {"initial": 3} if case == "initial" else {"axis": 0} if case == "axis" else {}
         result = expr.sum(**options)
         np.testing.assert_array_equal(result, np.sum(x + y, **options))
-        assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
     finally:
         blosc2.set_nthreads(previous)
 
 
 def test_native_first_parallel_sum_failure_is_not_replayed(native_first_runtime, monkeypatch):
-    import blosc2.resident_execution as resident
-
-    class FailedPool:
-        def submit(self, *args, **kwargs):
-            from concurrent.futures import Future
-
-            future = Future()
-            future.set_exception(FloatingPointError("Reduction worker failed"))
-            return future
+    def fail_exec(*args, **kwargs):
+        raise FloatingPointError("Reduction worker failed")
 
     def forbidden(*args, **kwargs):
         pytest.fail("Reduction failure was replayed")
 
     previous = blosc2.set_nthreads(2)
     try:
-        monkeypatch.setattr(resident, "resident_pool", lambda: FailedPool())
-        if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-
-            def fail_exec(*args, **kwargs):
-                raise FloatingPointError("Reduction worker failed")
-
-            monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail_exec)
+        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail_exec)
         monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
         expr = blosc2.lazyexpr("x + 1", {"x": np.ones(4 * 128 * 1024)})
         with pytest.raises(FloatingPointError, match="Reduction worker failed"):
@@ -847,7 +832,7 @@ def test_native_first_parallel_sum_combination_status(native_first_runtime):
         expr = blosc2.lazyexpr("x + 0", {"x": x})
         assert np.isposinf(expr.sum())
         assert expr._native_execution_report["fp_flags"] & 4
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
     finally:
         blosc2.set_nthreads(previous)
 

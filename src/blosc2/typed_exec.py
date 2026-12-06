@@ -145,7 +145,10 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
                     "cumulative_sum",
                     "cumulative_prod",
                 }
-                or node["dtype"] not in TYPED_RESIDENT_DTYPES
+                or (
+                    node["dtype"] not in TYPED_RESIDENT_DTYPES
+                    and not (op in {"cumulative_sum", "cumulative_prod"} and node["dtype"] == "complex128")
+                )
             )
         )
         or (node["where"] is not None and not allow_stages)

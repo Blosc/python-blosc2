@@ -1198,66 +1198,6 @@ def _compute_native_stored_output(expr, output, options, *, jit=True):
     return output
 
 
-def _parallel_resident_reduction(plan, inputs, shape, tile_items):
-    """Automatic whole-domain reductions; strict native execution keeps serial order."""
-    from concurrent.futures import wait
-
-    import blosc2
-
-    from .resident_execution import MAXIMUM_WORKERS, MINIMUM_WORKER_ITEMS, resident_pool
-
-    count = math.prod(shape)
-    workers = min(blosc2.nthreads, MAXIMUM_WORKERS, count // MINIMUM_WORKER_ITEMS)
-    if workers < 2 or blosc2.IS_WASM or plan.info()["stages"] != 1 or not inputs:
-        return None
-    info = plan.reduction_info()
-    if info is None or info["op"] not in PARALLEL_GRAPH_REDUCERS or info["initial"] or info["where"]:
-        return None
-    axes = info["axes"]
-    if axes is not None and {a % len(shape) for a in axes} != set(range(len(shape))):
-        return None
-    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
-    output_kinds = "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
-    if any(
-        type(value) is not np.ndarray
-        or value.shape != shape
-        or value.dtype.kind not in input_kinds
-        or not value.flags.c_contiguous
-        or not value.flags.aligned
-        for value in inputs.values()
-    ):
-        return None
-    # Keep the original rank/axes; split the first dimension into full C-order slabs.
-    workers = min(workers, shape[0])
-    if workers < 2:
-        return None
-    schedules = []
-    # Map calls validate bindings and isolate FP state per tile. Small tiles
-    # amplify that overhead and environment-lock contention between workers;
-    # 4096 lanes keeps float64 scratch at 32 KiB per worker.
-    worker_tile_items = max(tile_items, 4096)
-    for worker in range(workers):
-        start, stop = shape[0] * worker // workers, shape[0] * (worker + 1) // workers
-        arrays = {name: value[start:stop] for name, value in inputs.items()}
-        schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in arrays.items()}, worker_tile_items
-        )
-        if schedule.info()["dtype"].kind not in output_kinds:
-            return None
-        schedules.append((schedule, arrays))
-    futures = []
-    try:
-        for schedule, arrays in schedules:
-            futures.append(resident_pool().submit(schedule.execute, arrays))
-    finally:
-        # Never replay failures; join all workers before releasing their inputs.
-        wait(futures)
-    results, reports = zip(*(future.result() for future in futures), strict=True)
-    result, report = _combine_graph_reductions(info["op"], results, reports)
-    report.update(route="parallel-resident-reduction", threads=workers)
-    return result, report
-
-
 def _combine_graph_reductions(op, results, reports):
     # Combine in logical region order through the same native reducer. Extrema
     # retain first-NaN payload selection and their deterministic signed-zero rule;
@@ -2156,7 +2096,15 @@ def compute_native_scan_if_eligible(
         options.pop("jit", policy["jit"]), options.pop("jit_backend", policy["jit_backend"])
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
-    complex_scan = _direct_complex_reduction(expr, dtype)
+    widen_complex = (
+        dtype is not None
+        and expr.dtype == np.dtype("complex64")
+        and np.dtype(dtype) == np.dtype("complex128")
+        # NumPy finishes the checked cast before it can modify a caller's output.
+        and (output is None or np.geterr()["invalid"] == "ignore")
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_widened_complex_scan_available", lambda: False)()
+    )
+    complex_scan = _direct_complex_reduction(expr, None if widen_complex else dtype)
     if (
         _NUMPY_VALUE_PROMOTION
         or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
@@ -2217,7 +2165,7 @@ def compute_native_scan_if_eligible(
             keepdims=False,
             initial=None,
             where=None,
-            dtype="auto" if dtype is None or complex_scan else np.dtype(dtype).name,
+            dtype="auto" if dtype is None or (complex_scan and not widen_complex) else np.dtype(dtype).name,
             include_initial=bool(include_initial),
         )
         plan = _compile_reduction_plan(adapter, root, jit, backend, accuracy, math_backend)
@@ -3002,15 +2950,13 @@ def resident_map_kernel(plan, *, jit=_RESIDENT_JIT_UNSET, configuration=None):
     return kernel
 
 
-def _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=None):
+def _parallel_resident_map(plan, inputs, shape, selection, out=None):
     from types import SimpleNamespace
 
     import blosc2
 
     from .resident_execution import MINIMUM_WORKER_ITEMS, evaluate_resident, evaluate_resident_if_eligible
 
-    if not reduction and math.prod(shape) < 2 * MINIMUM_WORKER_ITEMS:
-        return None
     full_selection = not selection or all(
         isinstance(part, slice) and part.indices(size) == (0, size, 1)
         for part, size in zip(selection, shape, strict=True)
@@ -3018,8 +2964,7 @@ def _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=None
     count = math.prod(shape)
     workers = min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS)
     if (
-        not reduction
-        and full_selection
+        full_selection
         and not blosc2.IS_WASM
         and workers >= 2
         and plan.has_jit
@@ -3063,8 +3008,7 @@ def _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=None
             }
 
     if (
-        not reduction
-        and not selection
+        not selection
         and all(type(value) is np.ndarray for value in inputs.values())
         and getattr(blosc2.blosc2_ext, "native_graph_output_available", lambda: False)()
     ):
@@ -3087,9 +3031,9 @@ def _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=None
             "normalization_bytes": report.get("normalization_bytes", 0),
             "output_copy_bytes": 0,
         }
-    if reduction or not plan.has_jit or plan.info()["stages"] != 1:
+    if not plan.has_jit or plan.info()["stages"] != 1:
         return None
-    if blosc2.nthreads < 2 or math.prod(shape) < 2 * MINIMUM_WORKER_ITEMS:
+    if blosc2.nthreads < 2:
         return None
     if any(type(value) is not np.ndarray for value in inputs.values()):
         return None
@@ -3539,13 +3483,7 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     )
     pinfo = plan.info()
     typed_result = None
-    if (
-        typed_result is None
-        and typed
-        and full_selection
-        and storage_ok
-        and not (compressed and plan.stages > 1)
-    ):
+    if typed and full_selection and storage_ok and not (compressed and plan.stages > 1):
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
         workers = max(1, blosc2.nthreads) if automatic and parallel_reductions else 1
@@ -3584,8 +3522,6 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
                 if report.get("decodes", 0)
                 else 0,
             )
-    if typed_result is not None:
-        result, report = typed_result
         arrays = inputs
     elif reduction and not selection and compressed:
         streamed = (
@@ -3648,14 +3584,13 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
                 {name: (value.dtype, value.shape) for name, value in arrays.items()}, tile_items
             )
         parallel = (
-            _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=output)
+            _parallel_resident_map(plan, inputs, shape, selection, out=output)
             if not typed
+            and not reduction
             and tile_items == 1024
-            and (reduction or math.prod(shape) >= _MINIMUM_PARALLEL_ITEMS)
+            and math.prod(shape) >= _MINIMUM_PARALLEL_ITEMS
             else None
         )
-        if not typed and reduction and parallel_reductions:
-            parallel = _parallel_resident_reduction(plan, arrays, shape, tile_items)
         if parallel is None:
             if (
                 output is not None
@@ -3690,7 +3625,12 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     }
     if scan:
         operation = "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
-        _translate_statistical_fp_flags(report["fp_flags"], operation)
+        flags = report["fp_flags"]
+        if report.get("cast_invalid"):
+            _translate_statistical_fp_flags(1, "cast")
+            if not report["scan_arithmetic_invalid"]:
+                flags &= ~1
+        _translate_statistical_fp_flags(flags, operation)
         if scan_selection:
             result = result[scan_selection]
     if getitem or reduction:

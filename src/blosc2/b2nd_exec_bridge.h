@@ -78,6 +78,7 @@ typedef struct {
     size_t tasks, worker_bytes, gather_bytes, gathered_bytes;
     size_t staging_bytes;
     size_t interpreter_calls, jit_calls;
+    int cast_invalid, scan_arithmetic_invalid;
 } b2_exec_report;
 
 typedef struct {
@@ -256,9 +257,16 @@ static int b2_exec_mean_available(void) {
 #endif
 }
 
+#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3
+#include "miniexpr_reduce.h"
+#endif
 static int b2_exec_complex_reductions_available(void) {
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
-    return b2_exec_available();
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3 && ME_SCAN_SPAN_API >= 4
+    return b2_exec_available() ? 3 : 0;
+#else
+    return b2_exec_available() ? 2 : 0;
+#endif
 #else
     return 0;
 #endif
@@ -603,6 +611,12 @@ static void b2_exec_fill_report(b2_exec_report *report, const b2nd_exec_report_t
     report->direct_tiles = native->direct_tiles;
     report->mapped_bytes = native->mapped_bytes;
     report->fp.flags = native->fp.flags;
+#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3
+    report->cast_invalid = native->cast_invalid;
+    report->scan_arithmetic_invalid = native->scan_arithmetic_invalid;
+#else
+    report->cast_invalid = report->scan_arithmetic_invalid = 0;
+#endif
     report->fp.supported = native->fp.supported;
     report->tasks = native->tasks;
     report->worker_bytes = native->worker_bytes;

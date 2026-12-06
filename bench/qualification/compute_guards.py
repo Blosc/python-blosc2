@@ -6,6 +6,7 @@ import statistics
 import subprocess
 import sys
 import time
+from functools import partial
 from pathlib import Path
 
 
@@ -25,7 +26,14 @@ def complex_cases():
                     ("cumulative_sum", np.cumsum),
                     ("cumulative_prod", np.cumprod),
                 ):
-                    yield f"{method}_{dtype.__name__}_{layout}_{size}", getattr(expr, method), ref(values)
+                    call = getattr(expr, method)
+                    yield f"{method}_{dtype.__name__}_{layout}_{size}", call, ref(values)
+                    if method != "mean" and dtype is np.complex64:
+                        yield (
+                            f"{method}_complex64_to_complex128_{layout}_{size}",
+                            partial(call, dtype=np.complex128),
+                            ref(values, dtype=np.complex128),
+                        )
 
 
 def sample(complex_only=False):

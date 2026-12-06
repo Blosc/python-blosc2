@@ -56,6 +56,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t tasks, worker_bytes, gather_bytes, gathered_bytes
         size_t staging_bytes
         size_t interpreter_calls, jit_calls
+        int cast_invalid, scan_arithmetic_invalid
     ctypedef struct b2_exec_storage_report:
         b2_exec_report execution
         size_t decode_bytes, storage_metadata_bytes, decodes, decoded_bytes, cache_hits, read_spans
@@ -198,6 +199,10 @@ def _b2nd_exec_masked_integer_mean_available():
 
 def _b2nd_exec_complex_reductions_available():
     return bool(b2_exec_complex_reductions_available())
+
+
+def _b2nd_exec_widened_complex_scan_available():
+    return b2_exec_complex_reductions_available() >= 3
 
 
 def _b2nd_exec_scan_available():
@@ -1027,7 +1032,7 @@ cdef class _TypedExecPlan:
             length = shape[axis] if axis is not None else math.prod(shape)
             if length > 1:
                 strided = axis is not None and math.prod(shape[axis + 1:]) > 1
-                contraction = numpy_complex_contraction(np.dtype(inputs[0][0]), min(64, length), strided)
+                contraction = numpy_complex_contraction(_numpy_dtype_from_me_dtype(<me_dtype>self._info.dtype), min(64, length), strided)
         with nogil:
             if self._staged:
                 rc = b2_st_specialize(self._plan, metadata, count, tile_items, max_mapped_bytes,
@@ -1222,6 +1227,8 @@ cdef class _TypedExecSchedule:
             "worker_scratch_bytes": report.execution.worker_bytes,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
+            "cast_invalid": bool(report.execution.cast_invalid),
+            "scan_arithmetic_invalid": bool(report.execution.scan_arithmetic_invalid),
             "fp_flags": report.execution.fp.flags, "fp_supported": bool(report.execution.fp.supported)}
 
     def execute_sources(self, inputs, unsigned raise_mask=0, *, out=None, sink=None,
@@ -1363,6 +1370,8 @@ cdef class _TypedExecSchedule:
             "input_materialization_bytes": 0, "tasks": report.execution.tasks or 1,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
+            "cast_invalid": bool(report.execution.cast_invalid),
+            "scan_arithmetic_invalid": bool(report.execution.scan_arithmetic_invalid),
             "fp_flags": report.execution.fp.flags, "fp_supported": bool(report.execution.fp.supported)}
 
     cdef object _run_into(self, object inputs, object out, bint use_alias,
@@ -1438,6 +1447,8 @@ cdef class _TypedExecSchedule:
                         "gather_bytes": report.gather_bytes, "gathered_bytes": report.gathered_bytes,
                         "staging_bytes": report.staging_bytes,
                         "tasks": report.tasks or 1, "worker_scratch_bytes": report.worker_bytes,
+                        "cast_invalid": bool(report.cast_invalid),
+                        "scan_arithmetic_invalid": bool(report.scan_arithmetic_invalid),
                         "fp_flags": report.fp.flags, "fp_supported": bool(report.fp.supported)}
 
     def execute(self, inputs, unsigned raise_mask=0, *, out=None, size_t workers=1,

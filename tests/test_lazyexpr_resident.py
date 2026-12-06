@@ -121,7 +121,7 @@ def test_graph_execution_failure_never_replays(parallel_runtime, monkeypatch):
     if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
         monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail)
     else:
-        monkeypatch.setattr("blosc2.native_graph._parallel_resident_graph", fail)
+        monkeypatch.setattr("blosc2.native_graph._parallel_resident_map", fail)
         monkeypatch.setattr("blosc2.native_graph.prepare_resident", lambda *args, **kwargs: None)
     x = np.ones(600_003)
     expr = blosc2.lazyexpr("x + 1", {"x": x})

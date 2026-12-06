@@ -304,3 +304,55 @@ def test_multidimensional_scan_streams_above_default_staging_budget(monkeypatch,
     report = expr._native_execution_report
     assert report["route"] == "c-blosc2-typed-storage-sink"
     assert report["output_buffer_bytes"] <= 64 * 1024**2 < output.nbytes
+
+
+@pytest.mark.parametrize(("method", "alias"), [("cumulative_sum", "cumsum"), ("cumulative_prod", "cumprod")])
+def test_precision_changing_complex_scan_fallbacks(method, alias):
+    values = np.array([[1j, 2], [3j, -1]], dtype=np.complex128)
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values)})
+    with pytest.raises(ValueError, match=f"axis must be specified for {method}"):
+        getattr(expr, method)(dtype="complex64")
+    prefix = getattr(np, alias)(values, axis=1, dtype="complex64")
+    identity = np.full((2, 1), 0 if alias == "cumsum" else 1, dtype="complex64")
+    result = getattr(expr, method)(axis=1, include_initial=True, dtype="complex64")
+    np.testing.assert_array_equal(result, np.concatenate((identity, prefix), axis=1))
+    assert expr._native_execution_report["route"] == "compatibility-python-scan"
+    out = np.empty(values.size, dtype="complex64")
+    assert getattr(expr, alias)(dtype=out.dtype, out=out) is out
+    np.testing.assert_array_equal(out, getattr(np, alias)(values, dtype=out.dtype))
+    assert expr._native_execution_report["route"] == "compatibility-numpy-scan"
+
+
+@pytest.mark.skipif(
+    blosc2.IS_WASM
+    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_widened_complex_scan_available", lambda: False)(),
+    reason="Requires native complex scan widening and floating exception reporting",
+)
+@pytest.mark.parametrize(("method", "alias"), [("cumulative_sum", "cumsum"), ("cumulative_prod", "cumprod")])
+def test_widened_complex_scan(method, alias):
+    values = np.array([[16777216, 1, -16777216], [1e30j, 1e30, 1j]], dtype="complex64")
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    expected = getattr(np, alias)(values, axis=1, dtype="complex128")
+    out = blosc2.empty((2, 4), dtype="complex128", chunks=(2, 1), blocks=(1, 1))
+    with np.errstate(invalid="ignore"):
+        assert getattr(expr, method)(axis=1, include_initial=True, dtype=out.dtype, out=out) is out
+    identity = np.full((2, 1), int(alias == "cumprod"), dtype=out.dtype)
+    np.testing.assert_array_equal(out[:], np.concatenate((identity, expected), axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    resident = blosc2.lazyexpr("x", {"x": values[:, ::-1]})
+    actual = getattr(resident, alias)(dtype="complex128")
+    np.testing.assert_array_equal(actual, getattr(np, alias)(values[:, ::-1], dtype="complex128"))
+    assert actual.dtype == np.dtype("complex128")
+    assert resident._native_execution_report["route"] == "c-blosc2-typed-resident"
+
+    # A signaling NaN raises during the cast, before the first output write.
+    signaling = np.array([0x7F800001, 0, 0, 0], dtype=np.uint32).view(np.complex64)
+    resident = blosc2.lazyexpr("x", {"x": signaling})
+    with pytest.warns(RuntimeWarning) as warnings_seen:
+        getattr(resident, alias)(dtype="complex128")
+    assert [str(w.message) for w in warnings_seen] == ["invalid value encountered in cast"]
+    out = np.full(2, 42, dtype="complex128")
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="encountered in cast"):
+        getattr(resident, alias)(dtype=out.dtype, out=out)
+    np.testing.assert_array_equal(out, [42, 42])
