@@ -618,6 +618,34 @@ def _native_cached_output_ok(expr, schedule, output):
     return not any(type(value) is np.ndarray and np.shares_memory(output, value) for value in operands)
 
 
+def _native_select_expression(expr, options):
+    import copy
+
+    from .lazyexpr import check_reopened_output
+
+    arms = expr._where_args
+    if arms.keys() != {"_where_x", "_where_y"} or not _native_first_syntax(expr.expression):
+        return None
+    operands = dict(expr.operands)
+    names = []
+    for name in ("_where_x", "_where_y"):
+        value = arms[name]
+        if not _native_first_operand(value, allow_empty=True):
+            return None
+        while name in operands:
+            name += "_"
+        operands[name] = value
+        names.append(name)
+    if np.broadcast_shapes(*(getattr(value, "shape", ()) for value in operands.values())) != expr.shape:
+        return None
+    check_reopened_output(operands, (options or {}).get("out", getattr(expr, "_output", None)))
+    mapped = copy.copy(expr)
+    del mapped._where_args
+    mapped.expression = f"where(({expr.expression}), {names[0]}, {names[1]})"
+    mapped.operands = operands
+    return mapped
+
+
 def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=None, options=None):  # noqa: C901 -- conservative metadata-only admission gates
     """Prepare the conservative automatic subset, without reading array values.
 
@@ -630,10 +658,12 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
 
     if _NUMPY_VALUE_PROMOTION:
         return None
-    if type(expr) is not blosc2.LazyExpr or any(
-        hasattr(expr, name) for name in ("_where_args", "_indices", "_order")
-    ):
+    if type(expr) is not blosc2.LazyExpr or any(hasattr(expr, name) for name in ("_indices", "_order")):
         return None
+    if hasattr(expr, "_where_args"):
+        expr = _native_select_expression(expr, options)
+        if expr is None:
+            return None
     if getattr(expr, "_eval_kwargs", None) is not None:
         return None
     native_schedule = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
@@ -1476,7 +1506,187 @@ def _compile_reduction_plan(adapter, root, jit, backend, fp_accuracy, math_backe
     return compile_plan(graph, jit, _graph_configuration(jit))
 
 
-def compute_native_statistics_if_eligible(
+def _selected_source_geometry(source_shape, item):
+    from ndindex import ndindex
+
+    selection = item if type(item) is tuple else (item,)
+    if (
+        not selection
+        or all(type(part) is slice and part == slice(None) for part in selection)
+        or any(part is not Ellipsis and type(part) not in (int, slice) for part in selection)
+    ):
+        return None
+    normalized = ndindex(item).expand(source_shape).raw
+    geometry, shape = [], []
+    for part, size in zip(normalized, source_shape, strict=True):
+        if type(part) is int:
+            geometry.append((part, 1, 1))
+        else:
+            start, stop, step = part.indices(size)
+            extent = len(range(start, stop, step))
+            if not extent or not -(1 << 63) < step < (1 << 63):
+                return None
+            geometry.append((start, step, extent))
+            shape.append(extent)
+    if not shape:
+        return None
+    return geometry, tuple(shape)
+
+
+def compute_selected_source(  # noqa: C901 -- validate slice and reduction metadata before native execution
+    expr,
+    item,
+    *,
+    operation=None,
+    axis=None,
+    dtype=None,
+    ddof=0,
+    keepdims=False,
+    where=None,
+    out=None,
+    fp_accuracy=None,
+    execution_kwargs=None,
+):
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if (
+        _NUMPY_VALUE_PROMOTION
+        or where is not None
+        or out is not None
+        or len(expr.operands) != 1
+        or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
+        or getattr(expr, "_eval_kwargs", None) is not None
+        or not getattr(blosc2.blosc2_ext, "_field_source_available", lambda: False)()
+        or not _native_first_syntax(expr.expression)
+    ):
+        return None
+    name, owner = next(iter(expr.operands.items()))
+    if (
+        type(owner) is not blosc2.NDArray
+        or not _native_first_operand(owner, allow_empty=True)
+        or not typed_storage_inputs_eligible(expr.operands)
+    ):
+        return None
+    if any(
+        isinstance(node, ast.Call)
+        and (not isinstance(node.func, ast.Name) or node.func.id not in NATIVE_ELEMENTWISE_CALLS)
+        for node in expression_syntax(expr.expression)[1]
+    ):
+        return None
+    selected = _selected_source_geometry(owner.shape, item)
+    if selected is None:
+        return None
+    geometry, shape = selected
+    if operation:
+        if axis is not None and type(axis) not in (int, tuple):
+            return None
+        axes = tuple(range(len(shape))) if axis is None else (axis,) if type(axis) is int else axis
+        if any(type(a) is not int or not -len(shape) <= a < len(shape) for a in axes) or len(
+            {a % len(shape) for a in axes}
+        ) != len(axes):
+            return None
+        if (
+            not isinstance(ddof, (int, float, np.integer, np.floating))
+            or not 0 <= ddof < math.prod(shape[a] for a in axes) <= 2**53
+        ):
+            return None
+        if dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")):
+            return None
+    policy = blosc2.jit_config.execution_options()
+    options = execution_kwargs or {}
+    if options.keys() - {"jit", "jit_backend", "math_backend"} or any(
+        policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")
+    ):
+        return None
+    backend = options.get("jit_backend") or policy["jit_backend"]
+    if backend not in {None, "cc", "tcc"}:
+        return None
+    try:
+        adapter = GraphAdapter(dict(expr.operands))
+        mapped = adapter.visit(
+            ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval").body
+        )
+        root = (
+            adapter.reduction(operation, mapped, {"axis": axis, "keepdims": keepdims, "dtype": dtype})
+            if operation
+            else mapped
+        )
+        if operation:
+            adapter.nodes[root]["ddof"] = float(ddof)
+        plan = _compile_reduction_plan(
+            adapter,
+            root,
+            options.get("jit", policy["jit"]),
+            backend,
+            fp_accuracy or policy["fp_accuracy"],
+            options.get("math_backend", policy["math_backend"]),
+        )
+        schedule = plan.specialize({name: (owner.dtype, tuple(shape))}, tile_items=0)
+    except blosc2.MenudetError as error:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
+            raise
+        return None
+    except (NotImplementedError, KeyError):
+        return None
+    if not operation and schedule.info()["dtype"] != expr.dtype:
+        return None
+    result = blosc2.blosc2_ext._execute_field_schedule(schedule, owner, None, name, (geometry, tuple(shape)))
+    if result is None:
+        return None
+    values, expr._native_execution_report = result
+    if operation:
+        _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+    return values
+
+
+def count_nonzero_field_if_eligible(field, axis):
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if (
+        field.dtype.kind not in "biuf"
+        or field.dtype.itemsize not in (1, 2, 4, 8)
+        or (field.dtype.kind == "f" and field.dtype.itemsize < 4)
+        or not field.dtype.isnative
+        or not typed_storage_inputs_eligible({"x": field.ndarr})
+        or not getattr(blosc2.blosc2_ext, "_field_source_available", lambda: False)()
+    ):
+        return None
+    axes = () if axis is None else (axis,) if type(axis) is int else axis
+    if type(axes) is not tuple or any(
+        type(a) is not int or not -len(field.shape) <= a < len(field.shape) for a in axes
+    ):
+        return None
+    if len({a % len(field.shape) for a in axes}) != len(axes):
+        return None
+    adapter = GraphAdapter({}, input_dtypes={"x": field.dtype})
+    mapped = adapter.visit(ast.parse("x != 0", mode="eval").body)
+    root = adapter.reduction("sum", mapped, {"axis": axis, "dtype": np.intp})
+    policy = blosc2.jit_config.execution_options()
+    try:
+        plan = _compile_reduction_plan(
+            adapter,
+            root,
+            policy["jit"],
+            policy["jit_backend"],
+            policy["fp_accuracy"],
+            policy["math_backend"],
+        )
+        schedule = plan.specialize({"x": (field.dtype, field.shape)}, tile_items=0)
+    except NotImplementedError:
+        return None
+    result = blosc2.blosc2_ext._execute_field_schedule(schedule, field.ndarr, field.field)
+    if result is None:
+        return None
+    values, report = result
+    _translate_statistical_fp_flags(report["fp_flags"], "count_nonzero")
+    return values
+
+
+def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves public dtype and warning policies
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
     """Submit a whole-domain statistical reduction to C-Blosc2."""
@@ -1496,7 +1706,10 @@ def compute_native_statistics_if_eligible(
         and requested is not None
         and requested.kind in "iu"
         and requested.isnative
-        and where is None
+        and (
+            where is None
+            or getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_integer_mean_available", lambda: False)()
+        )
         and expr.dtype.kind in "biu"
         and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
     )
@@ -1629,11 +1842,32 @@ def compute_native_statistics_if_eligible(
         )
     ):
         return None
+    if integer_mean and where is not None:
+        return _masked_integer_mean(expr, (plan, adapter.arrays, True), out)
     # Execution failures propagate: never replay after the native request starts.
     result = compute_native_graph(
         expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=out
     )
     _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+    return result
+
+
+def _masked_integer_mean(expr, prepared, out):
+    import blosc2
+
+    # Empty groups can raise during division. Publish out after the warning handler succeeds.
+    if out is not None and out.nbytes > 64 * 1024**2:
+        return None
+    try:
+        result = compute_native_graph(expr, prepared=prepared, parallel_reductions=True, _getitem=True)
+    except blosc2.MenudetError as exc:
+        if str(exc) == "evaluation_error: mean of an empty array is not defined":
+            raise ValueError("mean of an empty array is not defined") from None
+        raise
+    _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], "divide")
+    if out is not None:
+        out[...] = result
+        return out
     return result
 
 

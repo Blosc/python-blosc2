@@ -3,6 +3,7 @@
 #ifndef B2_EXEC_BRIDGE_H
 #define B2_EXEC_BRIDGE_H
 #include "miniexpr_kernel.h"
+#include "b2nd.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -116,6 +117,34 @@ typedef struct {
     int64_t strides[16];
 } b2_exec_output_view;
 
+#ifdef B2ND_AFFINE_API
+#define b2_affine_available() 1
+#define b2_affine b2nd_affine
+#else
+#define b2_affine_available() 0
+static int b2_affine(b2nd_context_t *ctx, b2nd_array_t **array, double start, double step) {
+    return -1;
+}
+#endif
+
+#ifdef B2ND_FIELD_READER_API
+typedef b2nd_field_reader_t b2_field_reader;
+#define b2_field_available() 1
+#define b2_field_select b2nd_field_reader_select
+#define b2_field_open b2nd_field_reader_open
+#define b2_field_free b2nd_field_reader_free
+#define b2_field_read b2nd_field_reader_read
+#else
+typedef void b2_field_reader;
+#define b2_field_available() 0
+static int b2_field_select(b2_field_reader *r, const int64_t *a, const int64_t *b, const int64_t *c) { return -1; }
+static int b2_field_open(b2nd_array_t *array, size_t offset, size_t width, size_t budget,
+                         b2_field_reader **reader) { return -1; }
+static void b2_field_free(b2_field_reader *r) { (void)r; }
+static int b2_field_read(b2_field_reader *r, const size_t *indices, size_t count, void *dst,
+                         size_t capacity) { return -1; }
+#endif
+
 typedef int (*b2_exec_source_read_fn)(void *context, const size_t *indices, size_t count,
                                       void *dst, size_t dst_capacity, me_error *error);
 typedef struct {
@@ -144,6 +173,21 @@ typedef struct {
 } b2_exec_callback_report;
 
 #include "dsl_artifact_bridge.h"
+#ifdef B2_HAVE_B2ND_EXEC
+#include "b2nd_exec.h"
+#endif
+#ifdef B2ND_ARGSORT_API
+typedef b2nd_exec_dtype_t b2_sort_dtype;
+#define b2_sort_available() 1
+#define b2_sort_indices b2nd_argsort
+#else
+typedef int b2_sort_dtype;
+#define b2_sort_available() 0
+static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_sort_dtype *types,
+                           size_t nkeys, int64_t *positions, size_t capacity, size_t budget) {
+    return -1;
+}
+#endif
 #ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"
 #include "b2nd_exec_kernel.h"

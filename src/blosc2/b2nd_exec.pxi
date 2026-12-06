@@ -83,6 +83,18 @@ cdef extern from "b2nd_exec_bridge.h":
         void *base
         size_t capacity, offset
         int64_t strides[16]
+    int b2_affine_available()
+    int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
+    ctypedef int b2_sort_dtype
+    int b2_sort_available()
+    int b2_sort_indices(b2nd_array_t *, const size_t *, const b2_sort_dtype *, size_t,
+                        int64_t *, size_t, size_t) nogil
+    ctypedef void b2_field_reader
+    int b2_field_available()
+    int b2_field_select(b2_field_reader *, const int64_t *, const int64_t *, const int64_t *)
+    int b2_field_open(b2nd_array_t *, size_t, size_t, size_t, b2_field_reader **)
+    void b2_field_free(b2_field_reader *)
+    int b2_field_read(b2_field_reader *, const size_t *, size_t, void *, size_t) nogil
     ctypedef int (*b2_exec_source_read_fn)(void *, const size_t *, size_t, void *, size_t, me_error *) noexcept nogil
     ctypedef struct b2_exec_source:
         int dtype, ndim
@@ -161,6 +173,10 @@ def _b2nd_exec_mean_available():
 
 def _b2nd_exec_integer_mean_available():
     return b2_exec_mean_available() >= 2
+
+
+def _b2nd_exec_masked_integer_mean_available():
+    return b2_exec_mean_available() >= 3
 
 
 def _b2nd_exec_scan_available():
@@ -396,6 +412,101 @@ cdef object typed_output_view_binding(np.ndarray array, b2_exec_output_view *out
     if <size_t>array.dtype.itemsize > view.capacity - high:
         raise ValueError("Typed buffer exceeds its allocation extent")
     return root
+
+
+def _native_order_indices(NDArray array, order, include_remaining):
+    cdef size_t offsets[128], nkeys, capacity, width = 0, budget = 64 * 1024**2
+    cdef b2_sort_dtype types[128]
+    cdef np.ndarray positions
+    cdef int rc
+    with array._handle_lock:
+        if not b2_sort_available() or array.array.ndim != 1 or not _can_release_gil(array.array.sc):
+            return None
+        dtype = array.dtype
+        if dtype.names:
+            names = list(dtype.names) if order is None else [order] if isinstance(order, str) else order
+            if type(names) not in (tuple, list) or not all(type(name) is str and name in dtype.names for name in names):
+                return None
+            if len(set(names)) != len(names):
+                return None
+            if include_remaining:
+                names = [*names, *(name for name in dtype.names if name not in names)]
+            fields = [dtype.fields[name][:2] for name in names]
+        elif order is None:
+            fields = [(dtype, 0)]
+        else:
+            return None
+        nkeys = len(fields)
+        if not 1 <= nkeys <= 128:
+            return None
+        for i, (field_dtype, offset) in enumerate(fields):
+            if (not field_dtype.isnative or field_dtype.kind not in "biuf" or field_dtype.itemsize not in (1, 2, 4, 8)
+                    or (field_dtype.kind == "f" and field_dtype.itemsize < 4)):
+                return None
+            types[i] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(field_dtype)
+            offsets[i] = offset
+            width = max(width, <size_t>field_dtype.itemsize)
+        if array.array.sc.chunksize + array.size * (16 + width) > budget:
+            return None
+        positions = np.empty(array.shape, dtype=np.int64)
+        capacity = positions.nbytes
+        if not _nogil_enter(True):
+            return None
+        with nogil:
+            rc = b2_sort_indices(array.array, offsets, types, nkeys, <int64_t *>positions.data,
+                                 capacity, budget)
+        _nogil_exit()
+        _check_rc(rc, "Native stable argsort failed")
+        return positions
+
+
+cdef class _TypedFieldSource:
+    cdef b2_field_reader *reader
+    cdef readonly object dtype, shape
+
+    def __dealloc__(self):
+        b2_field_free(self.reader)
+
+
+cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count,
+                              void *dst, size_t capacity, me_error *error) noexcept nogil:
+    if b2_field_read(<b2_field_reader *>context, indices, count, dst, capacity) < 0:
+        if error != NULL:
+            strcpy(error.message, "Structured field read failed")
+        return -5
+    return 0
+
+
+def _field_source_available():
+    return bool(b2_field_available() and b2_exec_available())
+
+
+def _execute_field_schedule(schedule, NDArray owner, field, name="x", selection=None):
+    cdef _TypedFieldSource source = _TypedFieldSource()
+    cdef int64_t start[B2ND_MAX_DIM], step[B2ND_MAX_DIM], length[B2ND_MAX_DIM]
+    cdef int rc, d
+    with owner._handle_lock:
+        dtype, offset = (owner.dtype, 0) if field is None else owner.dtype.fields[field][:2]
+        if (not b2_field_available() or not _can_release_gil(owner.array.sc)
+                or owner.array.sc.chunksize > 64 * 1024**2 or not dtype.isnative):
+            return None
+        source.dtype = dtype
+        source.shape = owner.shape
+        rc = b2_field_open(owner.array, offset, dtype.itemsize, 64 * 1024**2, &source.reader)
+        _check_rc(rc, "Could not open structured field reader")
+        if selection is not None:
+            geometry, source.shape = selection
+            if len(geometry) != owner.array.ndim:
+                raise ValueError("Selected source rank mismatch")
+            for d, (origin, stride, extent) in enumerate(geometry):
+                start[d], step[d], length[d] = origin, stride, extent
+            _check_rc(b2_field_select(source.reader, start, step, length), "Invalid selected source")
+        if not _nogil_enter(True):
+            return None
+        try:
+            return schedule.execute_sources({name: source})
+        finally:
+            _nogil_exit()
 
 
 cdef class _TypedSourceState:
@@ -1042,6 +1153,12 @@ cdef class _TypedExecSchedule:
                 has_views = 1
                 src_dtype = exp_dtype
                 src_shape = exp_shape
+            elif type(value) is _TypedFieldSource:
+                src_dtype, src_shape = value.dtype, value.shape
+                if src_dtype != exp_dtype or src_shape != exp_shape:
+                    raise ValueError("Field binding changed after specialization")
+                sources[i].read = _typed_field_read_cb
+                sources[i].context = (<_TypedFieldSource>value).reader
             else:
                 rstate = value if isinstance(value, ReaderState) else None
                 if isinstance(value, NDArray):

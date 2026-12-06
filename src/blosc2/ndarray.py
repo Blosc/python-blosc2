@@ -2257,7 +2257,12 @@ def count_nonzero(ndarr: blosc2.Array, axis: int | Sequence[int] | None = None) 
     ----------
     `np.count_nonzero <https://numpy.org/doc/stable/reference/generated/numpy.count_nonzero.html#numpy.count_nonzero>`_
     """
-    # TODO: Optimise this
+    if type(ndarr) is NDField:
+        from .native_graph import count_nonzero_field_if_eligible
+
+        result = count_nonzero_field_if_eligible(ndarr, axis)
+        if result is not None:
+            return result
     return sum(ndarr.__ne__(0), axis=axis)
 
 
@@ -6869,6 +6874,33 @@ def _compute_menudet_ramp(
         # byte order. Use it for the allocation as well as for the kernel.
         dtype = dtype.newbyteorder("=")
     storage_kwargs = {key: value for key, value in kwargs.items() if key not in execution}
+    if (
+        dtype.kind == "f"
+        and dtype.itemsize in (4, 8)
+        and execution["jit"] is False
+        and not builtins.any(
+            execution.get(k)
+            for k in (
+                "jit_backend",
+                "compiler",
+                "cflags",
+                "trace",
+                "compiler_output",
+                "cache_dir",
+                "math_backend",
+            )
+        )
+        and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
+        and not blosc2.IS_WASM
+        and math.isfinite(start)
+        and math.isfinite(step)
+        and getattr(blosc2_ext, "_affine_available", lambda: False)()
+    ):
+        storage_kwargs = _check_ndarray_kwargs(**storage_kwargs)
+        chunks = storage_kwargs.pop("chunks", None)
+        blocks = storage_kwargs.pop("blocks", None)
+        chunks, blocks = compute_chunks_blocks(shape, chunks, blocks, dtype, **storage_kwargs)
+        return blosc2_ext._affine(shape, chunks, blocks, dtype, start, step, **storage_kwargs)
     output = blosc2.empty(shape, dtype=dtype, **storage_kwargs)
     kernel_lazy = _menudet_ramp(
         start,
@@ -8211,9 +8243,8 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
     When the primary order key has a matching ``full`` field or expression
     index, the permutation is returned directly from that index in ascending
     stable order. Secondary keys refine ties after the primary indexed order.
-    Without a matching ``full`` index, :func:`argsort` falls back to
-    materializing the input values and delegating ordering to
-    :func:`numpy.argsort`.
+    Without a matching ``full`` index, eligible numeric keys use a bounded
+    native stable sort. Other inputs use :func:`numpy.argsort`.
 
     The result is always a new array materialization. For persistent inputs,
     the returned permutation is in memory by default; pass storage kwargs such
@@ -8228,6 +8259,12 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
             return blosc2.asarray(ordered, **kwargs)
         if indexing.is_expression_order(array, order):
             raise ValueError("expression order requires a matching full expression index")
+
+        native = getattr(blosc2_ext, "_native_order_indices", None)
+        if native is not None:
+            positions = native(array, order, True)
+            if positions is not None:
+                return blosc2.asarray(positions, **kwargs)
 
     values = array[:]
     positions = np.argsort(values, order=order, kind="stable")
@@ -8282,6 +8319,12 @@ def sort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: An
             return blosc2.asarray(ordered, **kwargs)
         if indexing.is_expression_order(array, order):
             raise ValueError("expression order requires a matching full expression index")
+
+        native = getattr(blosc2_ext, "_native_order_indices", None)
+        if native is not None:
+            positions = native(array, order, False)
+            if positions is not None:
+                return blosc2.asarray(array[positions], **kwargs)
 
     # Create a lazy array to access the sort machinery there
     # This is a bit of a hack, but it is the simplest way to do it

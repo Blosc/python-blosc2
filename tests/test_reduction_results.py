@@ -74,11 +74,17 @@ def test_count_nonzero_array_result():
 
 
 @pytest.mark.parametrize("axis", [None, 0, (0, 1)])
-def test_count_nonzero_structured_field(axis):
+def test_count_nonzero_structured_field(axis, monkeypatch):
     records = np.ones((5, 7), dtype=[("other", "i2"), ("value", "i4")])
     records["value"] = np.arange(35).reshape(5, 7) % 3 - 1
     arr = blosc2.asarray(records, chunks=(3, 4), blocks=(2, 2))
     field = arr.fields["value"]
+    if blosc2.blosc2_ext._field_source_available() and not blosc2.IS_WASM:
+
+        def reject_field_slice(*args, **kwargs):
+            pytest.fail("Native count materialized a field slice")
+
+        monkeypatch.setattr(type(field), "__getitem__", reject_field_slice)
     result = blosc2.count_nonzero(field, axis=axis)
     assert isinstance(result, np.ndarray)
     np.testing.assert_array_equal(result, np.count_nonzero(records["value"], axis=axis))

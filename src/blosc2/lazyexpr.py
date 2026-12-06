@@ -4824,7 +4824,7 @@ class LazyExpr(LazyArray):
             execution_kwargs["_require_native"] = kwargs.pop("_require_native")
         where = self._normalize_where(where, keep_resident=True)
         item = kwargs.pop("item", ())
-        from .native_graph import compute_native_statistics_if_eligible
+        from .native_graph import compute_native_statistics_if_eligible, compute_selected_source
 
         self.__dict__.pop("_native_execution_report", None)
         native = (
@@ -4840,7 +4840,18 @@ class LazyExpr(LazyArray):
                 out=kwargs.get("out"),
             )
             if item == ()
-            else None
+            else compute_selected_source(
+                self,
+                item,
+                operation="mean",
+                axis=axis,
+                dtype=dtype,
+                keepdims=keepdims,
+                where=where,
+                out=kwargs.get("out"),
+                fp_accuracy=fp_accuracy,
+                execution_kwargs=execution_kwargs,
+            )
         )
         if native is not None:
             destination = kwargs.pop("out", None)
@@ -4918,6 +4929,7 @@ class LazyExpr(LazyArray):
         from .native_graph import (
             compute_native_statistics_if_eligible,
             compute_prefilter_moments_if_eligible,
+            compute_selected_source,
         )
 
         self.__dict__.pop("_native_execution_report", None)
@@ -4937,6 +4949,20 @@ class LazyExpr(LazyArray):
             )
             if out is not None and kwargs.get("out") is not None:
                 return kwargs["out"]
+        else:
+            out = compute_selected_source(
+                self,
+                item,
+                operation="std" if finish is not None else "var",
+                axis=axis,
+                dtype=dtype,
+                ddof=ddof,
+                keepdims=keepdims,
+                where=where,
+                out=kwargs.get("out"),
+                fp_accuracy=fp_accuracy,
+                execution_kwargs=execution_kwargs,
+            )
         out = (
             compute_prefilter_moments_if_eligible(
                 self,
@@ -5680,6 +5706,18 @@ class LazyExpr(LazyArray):
                 typed = compute_typed_resident_if_eligible(self, item, _native_tile_items, kwargs)
                 if typed is not None:
                     return typed
+
+            if kwargs == {"_getitem": True} and _native_tile_items == 1024:
+                from .native_graph import compute_selected_source
+
+                selected = compute_selected_source(
+                    self,
+                    item,
+                    fp_accuracy=native_accuracy,
+                    execution_kwargs={"jit": native_jit, "jit_backend": native_backend},
+                )
+                if selected is not None:
+                    return selected
 
             resident = (
                 compute_resident_if_eligible(

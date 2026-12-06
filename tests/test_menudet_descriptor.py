@@ -174,7 +174,7 @@ def test_constructor_ramp_explicit_interpreter():
     np.testing.assert_array_equal(lazy[:], np.arange(19))
 
 
-def test_constructor_ramp_imports_once_and_keeps_default_partitions(monkeypatch):
+def test_constructor_ramp_uses_native_affine_or_imports_once_and_keeps_partitions(monkeypatch):
     from importlib import import_module
 
     imports = []
@@ -192,8 +192,11 @@ def test_constructor_ramp_imports_once_and_keeps_default_partitions(monkeypatch)
     shape = (9, 11, 13)
     partitions = blosc2.compute_chunks_blocks(shape, dtype=np.float64)
     result = blosc2.linspace(0, 1, shape=shape, jit=False)
-    assert len(imports) == 1
-    assert imports[0]["jit"] is False
+    if blosc2_ext._affine_available() and not blosc2.IS_WASM:
+        assert not imports
+    else:
+        assert len(imports) == 1
+        assert imports[0]["jit"] is False
     assert (result.chunks, result.blocks) == partitions
     np.testing.assert_array_equal(result[:], np.linspace(0, 1, np.prod(shape)).reshape(shape))
 
