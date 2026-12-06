@@ -2301,12 +2301,27 @@ def compute_native_scan_if_eligible(
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
+    return _execute_native_scan(expr, plan, adapter.arrays, schedule, output, change_precision)
+
+
+def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision):
+    import blosc2
+
+    callback_output = type(output) is blosc2.NDArray and (
+        output.schunk._has_prefilter or output.schunk._has_postfilter
+    )
+    if callback_output:
+        blosc2.blosc2_ext.check_access_mode(output.schunk.urlpath, output.schunk.mode)
     if output is not None and (
         type(output) not in (np.ndarray, blosc2.NDArray)
         or output.shape != schedule.info()["shape"]
         or output.dtype != schedule.info()["dtype"]
         or (type(output) is np.ndarray and not output.flags.writeable)
-        or (type(output) is blosc2.NDArray and not schedule.admit_array_output(adapter.arrays, output))
+        or (
+            type(output) is blosc2.NDArray
+            and not callback_output
+            and not schedule.admit_array_output(inputs, output)
+        )
     ):
         return None
     checked_out = (
@@ -2318,15 +2333,21 @@ def compute_native_scan_if_eligible(
     if output is None and nbytes > 4 * blosc2.MAX_FAST_PATH_SIZE:
         return None
     expr.__dict__.pop("_native_execution_report", None)
-    with _checked_output_scratch(checked_out) as scratch:
-        return compute_native_graph(
+    with _checked_output_scratch(output if callback_output else checked_out) as scratch:
+        result = compute_native_graph(
             expr,
-            prepared=(plan, adapter.arrays, True),
+            prepared=(plan, inputs, True),
             parallel_reductions=True,
             _getitem=True,
-            out=output if checked_out is None else scratch,
-            checked_scan_out=checked_out,
+            out=scratch if callback_output or checked_out is not None else output,
+            checked_scan_out=None if callback_output else checked_out,
+            scan_fp_operation="accumulate" if callback_output else None,
         )
+        if callback_output:
+            output[...] = result
+            expr._native_execution_report["output_copy_bytes"] = result.nbytes
+            return output
+        return result
 
 
 def _translate_statistical_fp_flags(flags, operation):
@@ -3516,6 +3537,7 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     prepared=None,
     parallel_reductions=False,
     checked_scan_out=None,
+    scan_fp_operation=None,
     **kwargs,
 ):
     import blosc2
@@ -3762,7 +3784,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         ),
     }
     if scan:
-        operation = "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
+        operation = scan_fp_operation or (
+            "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
+        )
         flags = report["fp_flags"]
         if report.get("cast_flags"):
             _translate_statistical_fp_flags(report["cast_flags"], "cast")

@@ -242,18 +242,23 @@ def test_scan_streams_compressed_destination_within_budget(monkeypatch, stored):
     not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
     reason="requires destination callback admission checks",
 )
-def test_scan_destination_postfilter_retains_callback_contract():
+@pytest.mark.parametrize("callback", ["prefilter", "postfilter"])
+def test_scan_destination_retains_callback_contract(callback):
     values = np.arange(17, dtype=np.int64)
-    output = blosc2.empty_like(blosc2.asarray(values), dparams={"nthreads": 1})
+    output = blosc2.empty_like(blosc2.asarray(values), cparams={"nthreads": 1}, dparams={"nthreads": 1})
 
-    @output.schunk.postfilter(np.int64, np.int64)
+    @getattr(output.schunk, callback)(np.int64, np.int64)
     def add_one(inputs, result, offset):
         result[:] = inputs + 1
 
-    expr = blosc2.lazyexpr("x", {"x": values})
-    assert expr.cumulative_sum(out=output) is output
-    np.testing.assert_array_equal(output[:], np.cumsum(values) + 1)
-    assert expr._native_execution_report["route"] == "compatibility-python-scan"
+    try:
+        expr = blosc2.lazyexpr("x", {"x": values})
+        assert expr.cumulative_sum(out=output) is output
+        np.testing.assert_array_equal(output[:], np.cumsum(values) + 1)
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+        assert expr._native_execution_report["output_copy_bytes"] == output.nbytes
+    finally:
+        getattr(output.schunk, "remove_" + callback)("add_one")
 
 
 @pytest.mark.heavy
