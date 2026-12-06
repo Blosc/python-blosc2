@@ -488,7 +488,8 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
         else:
             return None
         key_count = sum(dt.itemsize // (4 if dt.kind == "U" and dt.isnative else 1)
-                        if dt.kind in "SU" else 1 for dt, _ in fields)
+                        if dt.kind in "SU" or (dt.kind in "iu" and not dt.isnative)
+                        else 1 for dt, _ in fields)
         if key_count > 128:
             if not b2_sort_text_available():
                 return None
@@ -502,6 +503,15 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             types = <b2_sort_dtype *>extra_types.data
         nkeys = 0
         for field_dtype, offset in fields:
+            if field_dtype.kind in "iu" and not field_dtype.isnative:
+                # Integer order is lexicographic in significance order, with a signed leading byte.
+                for byte in range(field_dtype.itemsize):
+                    types[nkeys] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(
+                        np.dtype("i1" if byte == 0 and field_dtype.kind == "i" else "u1"))
+                    offsets[nkeys] = offset + (byte if field_dtype.byteorder == ">" else field_dtype.itemsize - 1 - byte)
+                    nkeys += 1
+                width = max(width, <size_t>1)
+                continue
             # Stable lexicographic refinement uses one unsigned key per code unit.
             if field_dtype.kind in "SU":
                 unit = np.dtype("u4" if field_dtype.kind == "U" and field_dtype.isnative else "u1")

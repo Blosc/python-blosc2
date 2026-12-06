@@ -243,6 +243,8 @@ and WASM floating-point diagnostics still require compatibility coverage.
 One-dimensional selections can bind several compressed operands or fixed-width
 fields on independent chunk grids. The compactor preserves logical row order.
 Stable ordering can refine fixed-width byte strings and Unicode strings by
-code unit, including wide keys and opposite-endian Unicode. Variable-length UTF-8 fill
+code unit, including wide keys and opposite-endian Unicode. Opposite-endian
+integer fields refine by byte significance, respecting signed leading bytes.
+Variable-length UTF-8 fill
 constructors generate int64 offsets and repeated encoded bytes directly in
 compressed storage, including fills that cross a chunk within a code point.
