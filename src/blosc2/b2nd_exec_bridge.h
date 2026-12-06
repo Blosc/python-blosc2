@@ -117,6 +117,15 @@ typedef struct {
     int64_t strides[16];
 } b2_exec_output_view;
 
+#if defined(B2ND_AFFINE_API) && B2ND_AFFINE_API >= 2
+#define b2_integer_affine_available() 1
+#define b2_integer_affine b2nd_integer_affine
+#define b2_eye b2nd_eye
+#else
+#define b2_integer_affine_available() 0
+static int b2_integer_affine(b2nd_context_t *ctx, b2nd_array_t **a, int64_t start, int64_t step) { return -1; }
+static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1; }
+#endif
 #ifdef B2ND_AFFINE_API
 #define b2_affine_available() 1
 #define b2_affine b2nd_affine
@@ -127,6 +136,15 @@ static int b2_affine(b2nd_context_t *ctx, b2nd_array_t **array, double start, do
 }
 #endif
 
+#if B2ND_FIELD_READER_API >= 2
+#define b2_field_counts_available() 1
+#define b2_field_decodes b2nd_field_reader_decodes
+#define b2_take_rows b2nd_take_rows
+#else
+#define b2_field_counts_available() 0
+#define b2_field_decodes(r) 0
+#define b2_take_rows(s,p,n,d,b) (-1)
+#endif
 #ifdef B2ND_FIELD_READER_API
 typedef b2nd_field_reader_t b2_field_reader;
 #define b2_field_available() 1
@@ -192,6 +210,23 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
                            size_t nkeys, int64_t *positions, size_t capacity, size_t budget) {
     return -1;
 }
+#endif
+#if B2ND_ARGSORT_API >= 2
+#define b2_sort_runs_available() b2nd_exec_available()
+#define b2_sort_subset b2nd_argsort_subset
+#else
+#define b2_sort_runs_available() 0
+#define b2_sort_subset(a,o,t,k,s,n,p,c,b) (-1)
+#endif
+#ifdef B2ND_SELECT_API
+#define b2_select_available() b2nd_exec_available()
+static int b2_select(void *plan, b2nd_array_t *source, size_t offset, int dtype,
+                     b2nd_array_t *values, int positions, b2nd_array_t *out, int64_t *matched, size_t n, size_t budget) {
+    return b2nd_select(plan, source, offset, dtype, values, positions, out, matched, n, budget, NULL, NULL);
+}
+#else
+#define b2_select_available() 0
+#define b2_select(p,s,o,d,v,i,a,m,n,b) (-1)
 #endif
 #ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"

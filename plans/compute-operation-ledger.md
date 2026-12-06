@@ -11,10 +11,10 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v3, masked and unmasked Boolean and integer maps also accept signed or unsigned integer accumulators, and return float64 after modular summation. | Qualify float-to-integer accumulator conversion, complex means, and remaining destination/options cases before removing decomposition. |
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; partial reads, unsupported dtypes and some policy overrides retain compatibility |
 | `count_nonzero` | The public numeric NDArray call captures a nonzero comparison and submits one C sum. Numeric NDField inputs use a bounded C field reader. | Public tests cover the NDArray route and field values for scalar and grouped results. Unsupported field types retain compatibility. |
-| Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs include eligible two-arm selections and bounded single-source basic slices; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and selection pushdown |
+| Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs include eligible two-arm selections and bounded multi-input basic slices on independent compressed grids; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and broader predicate coverage. One-dimensional real comparisons can compact directly into compressed output |
 | `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; qualify remaining dtypes and policies and the compressed writer before deleting `reduce_slices` scan loops |
-| `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then bounded C ordering for fixed-width real keys, with NumPy fallback | Qualify larger sorts, unsupported keys and LazyExpr ordering |
-| `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eligible interpreter float ramps use C affine construction. Other constructors retain existing bindings and Python setup | Audit Cython and bundled helpers; close each constructor separately |
+| `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real keys, including filtered positions and temporary-file runs above the scratch budget | Qualify temporary-file throughput and additional ordering keys |
+| `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Lazy construction and explicit compiler policies retain their existing paths. Qualify remaining constructors separately |
 | `blosc2.random.default_rng` and `Generator` methods | Python assigns per-chunk streams, schedules workers and writes compressed output; NumPy draws the values | Native generation and bounded output with a decision on preserving seeded results for a fixed call order, shape and chunk grid |
 | `matmul`, `tensordot`, `vecdot` and related linalg operations | Python chunk loops and NumPy kernels remain in `linalg.py` | C-owned planning, bounded storage, kernel dispatch and merging |
 | FFT family | `fft.py` functions currently raise `NotImplementedError` | Record as unsupported baseline API; no existing successful operation to migrate |
@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`120f471864574c8e9e5a42f02815f2bc76833e52`, paired with miniexpr
+`c2693f10d9e01b0139eae31c50aac00a9695a67c`, paired with miniexpr
 `c72ecf0f9653855649a873dc585c40d7064be9d3`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -160,19 +160,16 @@ compatibility routes.
 
 ## Selection, ordering and statistics checkpoint
 
-A fixed-width field reader caches one decoded chunk. A single-source numeric
-map or statistic can use it for basic slices, including reversed axes and
-padded chunks. Scans apply indexing to the accumulated result. Two-arm
-elementwise selection can enter typed evaluation. Variable-length predicates,
-multiple sliced sources and unsupported expression signatures retain the
-existing evaluation routes.
+A fixed-width field reader caches one decoded chunk per source. Numeric maps and
+statistics use it for basic slices on independent compressed grids. Two-arm
+elementwise selection can enter typed evaluation.
 
-Ordering refines numeric keys stably in miniexpr. C-Blosc2 reads the fields
-and enforces the scratch budget. The bindings preserve index precedence,
-the implicit record tie breakers of argsort, and the named-key stability of
-sort. Floating arange and linspace can use C affine construction with the
-default interpreter policy. Integer ramps, eye and explicit compiler policies
-continue through their existing constructors.
+Ordering refines numeric keys stably in miniexpr. The bindings preserve index
+precedence, the implicit record tie breakers of argsort, and the named-key
+stability of sort. Under the default interpreter policy, floating arange and
+linspace use C affine construction. Integer arange uses exact integer captures.
+Native eye schedules diagonal chunks and skips zero-only blocks within them.
+Explicit compiler policies retain their existing constructor routes.
 
 Finite negative ddof is eligible for native moments over nonempty reduction
 domains. Zero denominators and empty reductions retain the Python warning
@@ -180,3 +177,22 @@ and exception behavior. Complex means/scans and floating-to-integer means
 still need native conversion and warning contracts. Local comparisons confirm
 that nonfinite float conversion depends on the platform and accumulator width.
 The calibrated performance gate remains open for these families.
+
+## Compressed selection and ordering
+
+Basic slices project the requested domain onto each compressed operand, including
+singleton broadcast dimensions and negative strides. Execution reports include
+per-source chunk decodes. Scan indexing still applies after accumulation.
+
+A one-dimensional comparison against a numeric literal can compact matching
+values or logical positions in source order. Index plans and cached coordinates
+retain precedence. Supported LazyExpr ordering sorts the selected positions by
+the requested fields. The ordering scratch budget covers key buffers and a
+decoded chunk. The returned permutation still needs eight bytes per match.
+Larger sorts use temporary files, and large record results gather in bounded
+batches into compressed storage.
+
+The performance workflow records individual warm ratios and upper confidence
+bounds for masked integer mean, structured argsort and a short strided map.
+The observation threshold is 5% per case. Approving a runner profile still
+requires independent A/A and held-out evidence.

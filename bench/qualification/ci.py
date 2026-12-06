@@ -122,6 +122,10 @@ def measure(identity, envs):
             "authored-slabs-compressed",
         ]
     subprocess.run([sys.executable, str(Path(__file__).parent / script), *common, *options], check=True)
+    if mode in {"observation", "calibration"}:
+        from qualification.compute_guards import compare
+
+        compare(envs, Path("artifacts/compute-guards.json"))
 
 
 def summary(artifacts):

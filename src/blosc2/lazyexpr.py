@@ -5700,6 +5700,15 @@ class LazyExpr(LazyArray):
             if native_accuracy is None and policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT:
                 native_accuracy = policy["fp_accuracy"]
 
+            if hasattr(self, "_where_args"):
+                from .native_graph import compute_filtered_source
+
+                filtered = compute_filtered_source(
+                    self, item, kwargs, native_jit, native_backend, native_accuracy
+                )
+                if filtered is not None:
+                    return filtered
+
             if native_jit is False and native_backend is None and native_accuracy is None:
                 from .typed_exec import compute_typed_resident_if_eligible
 

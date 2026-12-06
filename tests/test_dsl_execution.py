@@ -67,9 +67,13 @@ def test_small_constructors_use_menudet_without_jit(monkeypatch):
 
     monkeypatch.setattr(blosc2.MenudetKernel, "from_recipe", load)
     np.testing.assert_array_equal(blosc2.arange(31)[:], np.arange(31))
-    assert observed[-1] is False
+    if getattr(blosc2.blosc2_ext, "_integer_affine_available", lambda: False)() and not blosc2.IS_WASM:
+        assert observed == []
+    else:
+        assert observed == [False]
+    observed.clear()
     np.testing.assert_allclose(blosc2.linspace(0, 1, 31)[:], np.linspace(0, 1, 31))
-    assert observed[-1] is False
+    assert all(jit is False for jit in observed)
     blosc2.arange(31, jit=True)
     assert observed[-1] is (not blosc2.IS_WASM)
 

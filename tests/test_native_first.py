@@ -1121,3 +1121,48 @@ def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
     result = getattr(expr, op)(item=selection, axis=1, ddof=-0.5)
     np.testing.assert_allclose(result, getattr(np, op)((x + 1)[selection], axis=1, ddof=-0.5))
     assert expr._native_execution_report["fp_flags"] == 0
+
+
+@pytest.mark.skipif(
+    not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
+    reason="requires current C scheduler",
+)
+def test_compressed_selection_and_subset_ordering(tmp_path):
+    keys = np.arange(211) % 19
+    records = np.rec.fromarrays([keys, keys % 3], names=["i", "j"])
+    array = blosc2.asarray(records, chunks=(17,), blocks=(5,))
+    expr = array[array.fields["i"] > 7]
+    positions = np.flatnonzero(keys > 7)
+    ordered = positions[np.argsort(records.j[positions], kind="stable")]
+    np.testing.assert_array_equal(expr.argsort("j").compute()[:], ordered)
+    np.testing.assert_array_equal(expr.sort("j").compute()[:], records[ordered])
+    path = tmp_path / "selected.b2nd"
+    expr.compute(urlpath=path, chunks=(13,), blocks=(4,))
+    assert expr._native_execution_report["selected_items"] == len(positions)
+    np.testing.assert_array_equal(blosc2.open(path)[:], records[positions])
+    assert array[array.fields["i"] > 30].compute().shape == (0,)
+    numeric = blosc2.asarray(keys, chunks=(17,), blocks=(5,))
+    query = numeric[numeric > 7]
+    np.testing.assert_array_equal(query.compute()[:], keys[positions])
+    np.testing.assert_array_equal(query.compute()[:], keys[positions])
+    assert query._native_execution_report["route"] == "cached-selection"
+    numeric[:] = 0
+    assert query.compute().shape == (0,)
+    actual = blosc2.blosc2_ext._native_order_indices(array, ["j", "i"], False, budget=1500)
+    np.testing.assert_array_equal(actual, np.lexsort((keys, records.j)))
+
+
+@pytest.mark.skipif(
+    not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
+    reason="requires current C scheduler",
+)
+def test_compressed_slice_skips_chunks_on_both_grids():
+    x = np.arange(360).reshape(18, 20)
+    y = np.arange(20)
+    a = blosc2.asarray(x, chunks=(5, 7), blocks=(3, 4))
+    b = blosc2.asarray(y, chunks=(9,), blocks=(4,))
+    expr = a + b
+    key = (1, slice(5, 1, -1))
+    np.testing.assert_array_equal(expr[key], (x + y)[key])
+    assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1, 1]
+    np.testing.assert_equal(expr.mean(item=key), (x + y)[key].mean())

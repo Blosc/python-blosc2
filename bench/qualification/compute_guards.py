@@ -1,0 +1,82 @@
+"""Measure the three compute-migration warm latency budgets independently."""
+
+import json
+import random
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+
+def sample():
+    import numpy as np
+
+    import blosc2
+
+    rng = np.random.default_rng(42)
+    x = np.arange(1024**2, dtype=np.int32).reshape(1024, 1024)
+    mask = x % 3 != 0
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(x)})
+    records = np.rec.fromarrays(
+        [rng.integers(0, 200, 100000, dtype=np.int32), rng.random(100000)], names=["i", "x"]
+    )
+    source = blosc2.asarray(records)
+    values = rng.random(100_000)
+    selected = blosc2.asarray(values)
+    cases = (
+        (
+            "masked_mean",
+            lambda: expr.mean(axis=1, dtype="i2", where=mask),
+            np.sum(x, axis=1, dtype="i2", where=mask) / mask.sum(axis=1),
+        ),
+        (
+            "structured_argsort",
+            lambda: blosc2.argsort(source, order="i"),
+            np.argsort(records, order="i", kind="stable"),
+        ),
+        ("short_strided_map", lambda: (selected + 2)[::3], (values + 2)[::3]),
+    )
+    timings = {}
+    for name, run, expected in cases:
+        result = run()
+        np.testing.assert_array_equal(result[:] if isinstance(result, blosc2.NDArray) else result, expected)
+        start = time.perf_counter_ns()
+        run()
+        batch = max(1, min(64, 10_000_000 // max(1, time.perf_counter_ns() - start)))
+        samples = []
+        for _ in range(9):
+            start = time.perf_counter_ns()
+            for _ in range(batch):
+                result = run()
+            samples.append((time.perf_counter_ns() - start) / batch)
+        timings[name] = statistics.median(samples)
+    return timings
+
+
+def compare(environments, output):
+    rng = random.Random(582)
+    blocks = []
+    for _ in range(11):
+        block = {}
+        for arm in rng.sample(list(environments), len(environments)):
+            block[arm] = json.loads(subprocess.check_output([environments[arm], __file__, "--sample"]))
+        blocks.append(block)
+    results = {}
+    for name in blocks[0]["baseline"]:
+        ratios = [row["candidate"][name] / row["baseline"][name] for row in blocks]
+        upper = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(4000))[3800]
+        results[name] = {
+            "median_ratio": statistics.median(ratios),
+            "upper_95": upper,
+            "within_5_percent": upper <= 1.05,
+        }
+    output.write_text(json.dumps({"blocks_ns": blocks, "cases": results}, indent=2))
+    print(json.dumps(results, indent=2))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--sample"]:
+        print(json.dumps(sample()))
+    else:
+        compare(json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]))

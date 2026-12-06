@@ -1535,7 +1535,7 @@ def _selected_source_geometry(source_shape, item):
             shape.append(extent)
     if not shape:
         return None
-    return geometry, tuple(shape)
+    return geometry, tuple(shape), tuple(type(part) is slice for part in normalized)
 
 
 def compute_selected_source(  # noqa: C901 -- validate slice and reduction metadata before native execution
@@ -1556,23 +1556,23 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
 
     from .resident_execution import typed_storage_inputs_eligible
 
+    if expr._is_full_slice(item):
+        return None
     if (
         _NUMPY_VALUE_PROMOTION
         or where is not None
         or out is not None
-        or len(expr.operands) != 1
+        or not expr.operands
         or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
         or not getattr(blosc2.blosc2_ext, "_field_source_available", lambda: False)()
         or not _native_first_syntax(expr.expression)
     ):
         return None
-    name, owner = next(iter(expr.operands.items()))
-    if (
-        type(owner) is not blosc2.NDArray
-        or not _native_first_operand(owner, allow_empty=True)
-        or not typed_storage_inputs_eligible(expr.operands)
-    ):
+    if any(
+        type(owner) is not blosc2.NDArray or not _native_first_operand(owner, allow_empty=True)
+        for owner in expr.operands.values()
+    ) or not typed_storage_inputs_eligible(expr.operands):
         return None
     if any(
         isinstance(node, ast.Call)
@@ -1580,10 +1580,19 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         for node in expression_syntax(expr.expression)[1]
     ):
         return None
-    selected = _selected_source_geometry(owner.shape, item)
+    domain = np.broadcast_shapes(*(owner.shape for owner in expr.operands.values()))
+    selected = _selected_source_geometry(domain, item)
     if selected is None:
         return None
-    geometry, shape = selected
+    geometry, shape, kept = selected
+    selections = {}
+    for name, owner in expr.operands.items():
+        offset = len(domain) - owner.ndim
+        projected = [
+            g if size != 1 else (0, 1, 1) for size, g in zip(owner.shape, geometry[offset:], strict=True)
+        ]
+        owner_shape = tuple(g[2] for g, keep in zip(projected, kept[offset:], strict=True) if keep)
+        selections[name] = projected, owner_shape, owner.shape
     if operation:
         if axis is not None and type(axis) not in (int, tuple):
             return None
@@ -1632,7 +1641,10 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         )
         if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
             return None
-        schedule = plan.specialize({name: (owner.dtype, shape)}, tile_items=0)
+        owners = adapter.arrays
+        schedule = plan.specialize(
+            {key: (value.dtype, selections[key][1]) for key, value in owners.items()}, tile_items=0
+        )
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
@@ -1641,13 +1653,163 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         return None
     if not operation and schedule.info()["dtype"] != expr.dtype:
         return None
-    result = blosc2.blosc2_ext._execute_field_schedule(schedule, owner, None, name, (geometry, shape))
+    result = blosc2.blosc2_ext._execute_selected_schedule(schedule, owners, selections)
     if result is None:
         return None
     values, expr._native_execution_report = result
     if operation:
         _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
     return values
+
+
+def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noqa: C901
+    """Compact a one-dimensional comparison into compressed values or logical positions."""
+    import blosc2
+
+    from . import indexing
+
+    if (
+        len(expr._where_args) != 1
+        or len(expr.operands) != 1
+        or not expr._is_full_slice(item)
+        or options.keys()
+        - {
+            "_getitem",
+            "_use_index",
+            "chunks",
+            "blocks",
+            "cparams",
+            "dparams",
+            "urlpath",
+            "contiguous",
+            "mode",
+        }
+        or hasattr(expr, "_output")
+        or getattr(expr, "_eval_kwargs", None) is not None
+        or not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)()
+    ):
+        return None
+    target = expr._where_args["_where_x"]
+    name, operand = next(iter(expr.operands.items()))
+    if type(operand) is blosc2.NDField:
+        source, field = operand.ndarr, operand.field
+    else:
+        source, field = operand, None
+    if (
+        type(target) is not blosc2.NDArray
+        or type(source) is not blosc2.NDArray
+        or target.ndim != 1
+        or source.shape != target.shape
+        or not target.size
+        or not operand.dtype.isnative
+        or operand.dtype.kind not in "biuf"
+        or operand.dtype == np.dtype("float16")
+        or backend not in {None, "cc", "tcc"}
+    ):
+        return None
+    tree = expression_syntax(expr.expression)[0].body
+    if not (
+        isinstance(tree, ast.Compare)
+        and len(tree.ops) == 1
+        and isinstance(tree.left, ast.Name)
+        and isinstance(tree.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+    ):
+        return None
+    literal = tree.comparators[0]
+    if isinstance(literal, ast.UnaryOp) and isinstance(literal.op, (ast.UAdd, ast.USub)):
+        literal = literal.operand
+    if not isinstance(literal, ast.Constant) or type(literal.value) not in (bool, float, int):
+        return None
+    policy = blosc2.jit_config.execution_options()
+    if any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")):
+        return None
+    order = getattr(expr, "_order", None)
+    if order:
+        keys = [order] if isinstance(order, str) else order
+        if (
+            type(keys) not in (tuple, list)
+            or not target.dtype.names
+            or any(type(k) is not str or k not in target.dtype.names for k in keys)
+            or len(keys) != len(set(keys))
+        ):
+            return None
+    indices = getattr(expr, "_indices", False)
+    getitem = options.get("_getitem", False)
+    if options.get("_use_index", True) and indexing.will_use_index(expr):
+        return None
+    cacheable = (
+        field is None and source is target and not indices and not order and options.get("_use_index", True)
+    )
+    cache_tokens = [indexing.SELF_TARGET_NAME]
+    storage = {k: v for k, v in options.items() if not k.startswith("_")}
+    if cacheable:
+        with target._handle_lock:
+            cached = indexing.get_cached_coords(target, expr.expression, cache_tokens, None)
+            if cached is not None:
+                plan = indexing.IndexPlan(
+                    usable=True, reason="cache-hit", base=target, exact_positions=cached
+                )
+                values = indexing.evaluate_full_query(expr._where_args, plan)
+                expr._native_execution_report = {"route": "cached-selection", "selected_items": len(cached)}
+                return values if getitem else blosc2.asarray(values, **storage)
+    positions = indices or bool(order) or getitem
+    dt = np.dtype("int64") if positions else target.dtype
+    grid = target.chunks if positions else options.get("chunks") or target.chunks
+    blocks = None if positions else options.get("blocks")
+    grid, blocks = blosc2.compute_chunks_blocks(target.shape, grid, blocks, dt)
+    remaining = 64 * 1024**2 - source.schunk.chunksize - grid[0] * dt.itemsize
+    if not positions:
+        remaining -= target.schunk.chunksize
+    if remaining < 0:
+        return None
+    adapter = GraphAdapter({}, input_dtypes={name: operand.dtype})
+    try:
+        root = adapter.visit(tree)
+        plan = _compile_reduction_plan(
+            adapter, root, jit, backend, accuracy or policy["fp_accuracy"], policy["math_backend"]
+        )
+        if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
+            return None
+        schedule = plan.specialize({name: (operand.dtype, operand.shape)}, tile_items=0)
+    except blosc2.MenudetError as error:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
+            raise
+        return None
+    except NotImplementedError:
+        return None
+    # Finish reading the source before opening any user-supplied output path.
+    transient = {} if positions else {k: v for k, v in storage.items() if k in {"cparams", "dparams"}}
+    dest = blosc2.empty((0,), dtype=dt, chunks=grid, blocks=blocks, **transient)
+    matched = None
+    if cacheable and not positions:
+        # Keep at most one eighth of the reader budget for opportunistic cache coordinates.
+        matched = np.empty(min(target.size, remaining // 64), dtype=np.int64)
+    with blosc2.blosc2_ext.HandleLocks([source, target, dest]):
+        if not schedule._native.select(source, field, target, dest, positions, matched):
+            return None
+        if matched is not None and dest.size <= matched.size:
+            indexing.store_cached_coords(target, expr.expression, cache_tokens, None, matched[: dest.size])
+        elif getitem and cacheable:
+            indexing.store_cached_coords(target, expr.expression, cache_tokens, None, dest[:])
+    expr._native_execution_report = {"route": "compressed-selection", "selected_items": dest.size}
+    if not positions:
+        if storage.keys() & {"urlpath", "contiguous", "mode"}:
+            return dest.copy(**storage)
+        return dest
+    coords = dest[:]
+    if order:
+        ordered = blosc2.blosc2_ext._native_order_indices(target, order, False, subset=coords)
+        if ordered is None:
+            keys = [order] if isinstance(order, str) else list(order)
+            records = target[coords]
+            ordered = coords[np.lexsort(tuple(records[k] for k in reversed(keys)))]
+        coords = ordered
+    if not getitem and not indices:
+        from .ndarray import materialize_ordered_rows
+
+        return materialize_ordered_rows(target, coords, storage)
+    result = coords if indices else target[coords] if len(coords) else np.empty(0, dtype=target.dtype)
+    return result if getitem else blosc2.asarray(result, **storage)
 
 
 def count_nonzero_field_if_eligible(field, axis):

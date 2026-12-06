@@ -6865,19 +6865,11 @@ def _ramp_fits_integer_dtype(start, step, size, dtype):
     return bounds.min <= math.trunc(start) <= bounds.max and bounds.min <= math.trunc(last) <= bounds.max
 
 
-def _compute_menudet_ramp(
-    start, step, dtype, shape, execution, kwargs, *, endpoint_stop=None, integer_inputs=False
-):
-    """Evaluate a Menudet ramp and materialize it into Blosc2 storage."""
-    if dtype.kind in "biuf" and not dtype.isnative:
-        # Source-authored eager ramps already materialize the native artifact's
-        # byte order. Use it for the allocation as well as for the kernel.
-        dtype = dtype.newbyteorder("=")
-    storage_kwargs = {key: value for key, value in kwargs.items() if key not in execution}
-    if (
-        dtype.kind == "f"
-        and dtype.itemsize in (4, 8)
-        and execution["jit"] is False
+def _native_constructor_policy(execution):
+    return (
+        execution["jit"] in (None, False)
+        and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
+        and not blosc2.IS_WASM
         and not builtins.any(
             execution.get(k)
             for k in (
@@ -6890,11 +6882,27 @@ def _compute_menudet_ramp(
                 "math_backend",
             )
         )
-        and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
-        and not blosc2.IS_WASM
-        and math.isfinite(start)
-        and math.isfinite(step)
-        and getattr(blosc2_ext, "_affine_available", lambda: False)()
+    )
+
+
+def _compute_menudet_ramp(
+    start, step, dtype, shape, execution, kwargs, *, endpoint_stop=None, integer_inputs=False
+):
+    """Evaluate a Menudet ramp and materialize it into Blosc2 storage."""
+    if dtype.kind in "biuf" and not dtype.isnative:
+        # Source-authored eager ramps already materialize the native artifact's
+        # byte order. Use it for the allocation as well as for the kernel.
+        dtype = dtype.newbyteorder("=")
+    storage_kwargs = {key: value for key, value in kwargs.items() if key not in execution}
+    if _native_constructor_policy(execution) and (
+        (integer_inputs and getattr(blosc2_ext, "_integer_affine_available", lambda: False)())
+        or (
+            dtype.kind == "f"
+            and dtype.itemsize in (4, 8)
+            and math.isfinite(start)
+            and math.isfinite(step)
+            and getattr(blosc2_ext, "_affine_available", lambda: False)()
+        )
     ):
         storage_kwargs = _check_ndarray_kwargs(**storage_kwargs)
         chunks = storage_kwargs.pop("chunks", None)
@@ -7035,6 +7043,8 @@ def arange(  # noqa: C901
     """
 
     def _arange_num_elements(start, stop, step):
+        if builtins.all(isinstance(v, (int, np.integer)) for v in (start, stop, step)):
+            return builtins.max(-((int(start) - int(stop)) // int(step)), 0)
         return builtins.max(math.ceil((stop - start) / step), 0)
 
     def arange_fill(inputs, output, offset):
@@ -7077,6 +7087,17 @@ def arange(  # noqa: C901
     )
     execution = blosc2.jit_config.execution_options()
     execution.update(blosc2.jit_config.pop_execution_options(kwargs))
+    if (
+        not lazy
+        and dtype.kind == "u"
+        and not integer_inputs
+        and _native_constructor_policy(execution)
+        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
+        and builtins.all(isinstance(v, (int, np.integer)) for v in (start, step))
+    ):
+        # The C ramp captures signed 64-bit bit patterns and computes modulo the output width.
+        start, step = ((int(v) + 2**63) % 2**64 - 2**63 for v in (start, step))
+        integer_inputs = True
     _resolve_ramp_jit(execution, NUM, dtype, integer_inputs=integer_inputs)
     storage_kwargs = kwargs.copy()
     if lazy:
@@ -7410,6 +7431,21 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         lazyarr = blosc2.lazyudf(fill_eye, (k,), dtype=dtype, shape=shape)
         return lazyarr.compute(**kwargs)
 
+    # Square blocks localize the diagonal. Row-wide default blocks would all
+    # intersect it, preventing the scheduler from skipping zero-only blocks.
+    if kwargs.get("chunks") is None:
+        kwargs["chunks"] = tuple(builtins.min(1024, builtins.max(1, n)) for n in shape)
+    if kwargs.get("blocks") is None:
+        kwargs["blocks"] = tuple(builtins.min(128, c) for c in kwargs["chunks"])
+    if (
+        _native_constructor_policy(execution)
+        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
+    ):
+        storage = _check_ndarray_kwargs(**kwargs)
+        chunks, blocks = compute_chunks_blocks(
+            shape, storage.pop("chunks"), storage.pop("blocks"), dtype, **storage
+        )
+        return blosc2_ext._affine(shape, chunks, blocks, dtype, k, 0, diagonal=True, **storage)
     from .menudet_kernel import prepare_menudet_generator
 
     source = "def diagonal(k):\n    return _i1 - _i0 == k\n"
@@ -7419,12 +7455,6 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
     kernel = prepare_menudet_generator(
         source, "diagonal", dtype, constants={"k": k}, ndim=2, jit=execution["jit"]
     )
-    # Square blocks localize the diagonal. Row-wide default blocks would all
-    # intersect it, preventing the scheduler from skipping zero-only blocks.
-    if kwargs.get("chunks") is None:
-        kwargs["chunks"] = tuple(builtins.min(1024, builtins.max(1, n)) for n in shape)
-    if kwargs.get("blocks") is None:
-        kwargs["blocks"] = tuple(builtins.min(128, c) for c in kwargs["chunks"])
     output = blosc2.zeros(shape, dtype=dtype, **kwargs)
     if not output.size:
         return output
@@ -8324,6 +8354,8 @@ def sort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: An
         if native is not None:
             positions = native(array, order, False)
             if positions is not None:
+                if positions.size * array.dtype.itemsize > 64 * 1024**2:
+                    return materialize_ordered_rows(array, positions, kwargs)
                 return blosc2.asarray(array[positions], **kwargs)
 
     # Create a lazy array to access the sort machinery there
@@ -8332,6 +8364,17 @@ def sort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: An
     lbool = blosc2.lazyexpr(blosc2.ones(array.shape, dtype=np.bool_))
     larr = array[lbool]
     return larr.sort(order).compute(**kwargs)
+
+
+def materialize_ordered_rows(array, positions, storage):
+    """Gather a permutation into compressed storage with bounded record buffers."""
+    if positions.nbytes and getattr(blosc2_ext, "_select_available", lambda: False)():
+        params = {k: v for k, v in storage.items() if k in {"chunks", "blocks", "cparams", "dparams"}}
+        dest = blosc2.empty(positions.shape, dtype=array.dtype, **params)
+        if blosc2_ext._take_ordered_rows(array, positions, dest):
+            # A persistent output may share a path with the input.
+            return dest.copy(**storage) if storage.keys() - params.keys() else dest
+    return blosc2.asarray(array[positions] if positions.size else np.empty(0, dtype=array.dtype), **storage)
 
 
 def iter_sorted(

@@ -83,13 +83,24 @@ cdef extern from "b2nd_exec_bridge.h":
         void *base
         size_t capacity, offset
         int64_t strides[16]
+    int b2_integer_affine_available()
+    int b2_integer_affine(b2nd_context_t *, b2nd_array_t **, int64_t, int64_t)
+    int b2_eye(b2nd_context_t *, b2nd_array_t **, int64_t)
     int b2_affine_available()
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
+    int b2_select_available()
+    int b2_select(void *, b2nd_array_t *, size_t, int, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
+    int b2_sort_runs_available()
+    int b2_sort_subset(b2nd_array_t *, const size_t *, const b2_sort_dtype *, size_t,
+                       const int64_t *, size_t, int64_t *, size_t, size_t) nogil
     int b2_sort_available()
     int b2_sort_indices(b2nd_array_t *, const size_t *, const b2_sort_dtype *, size_t,
                         int64_t *, size_t, size_t) nogil
     ctypedef void b2_field_reader
+    int b2_take_rows(b2nd_array_t *, const int64_t *, size_t, b2nd_array_t *, size_t) nogil
+    int b2_field_counts_available()
+    size_t b2_field_decodes(b2_field_reader *)
     int b2_field_available()
     int b2_field_select(b2_field_reader *, const int64_t *, const int64_t *, const int64_t *)
     int b2_field_open(b2nd_array_t *, size_t, size_t, size_t, b2_field_reader **)
@@ -419,10 +430,11 @@ cdef object typed_output_view_binding(np.ndarray array, b2_exec_output_view *out
     return root
 
 
-def _native_order_indices(NDArray array, order, include_remaining):
-    cdef size_t offsets[128], nkeys, capacity, width = 0, budget = 64 * 1024**2
+def _native_order_indices(NDArray array, order, include_remaining, subset=None, size_t budget=64 * 1024**2):
+    cdef size_t offsets[128], nkeys, capacity, width = 0, count, rowbytes
     cdef b2_sort_dtype types[128]
-    cdef np.ndarray positions
+    cdef np.ndarray positions, indices
+    cdef const int64_t *selected = NULL
     cdef int rc
     with array._handle_lock:
         if not b2_sort_available() or array.array.ndim != 1 or not _can_release_gil(array.array.sc):
@@ -451,18 +463,53 @@ def _native_order_indices(NDArray array, order, include_remaining):
             types[i] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(field_dtype)
             offsets[i] = offset
             width = max(width, <size_t>field_dtype.itemsize)
-        if array.array.sc.chunksize + array.size * (16 + width) > budget:
+        count = array.size
+        if subset is not None:
+            if not b2_sort_runs_available():
+                return None
+            indices = np.ascontiguousarray(subset, dtype=np.int64)
+            if indices.ndim != 1:
+                return None
+            selected = <const int64_t *>indices.data
+            count = indices.size
+        rowbytes = (1 + nkeys) * sizeof(uint64_t)
+        if array.array.sc.chunksize + count * (16 + width) > budget and (
+                not b2_sort_runs_available() or blosc2.IS_WASM or
+                array.array.sc.chunksize + 3 * rowbytes + width + 24 > budget):
             return None
-        positions = np.empty(array.shape, dtype=np.int64)
+        positions = np.empty(count, dtype=np.int64)
         capacity = positions.nbytes
         if not _nogil_enter(True):
             return None
         with nogil:
-            rc = b2_sort_indices(array.array, offsets, types, nkeys, <int64_t *>positions.data,
-                                 capacity, budget)
+            if selected != NULL:
+                rc = b2_sort_subset(array.array, offsets, types, nkeys, selected, count,
+                                    <int64_t *>positions.data, capacity, budget)
+            else:
+                rc = b2_sort_indices(array.array, offsets, types, nkeys, <int64_t *>positions.data,
+                                     capacity, budget)
         _nogil_exit()
         _check_rc(rc, "Native stable argsort failed")
         return positions
+
+
+def _take_ordered_rows(NDArray array, np.ndarray positions, NDArray dest):
+    cdef size_t count = positions.size, batch
+    cdef int rc
+    if positions.ndim != 1 or positions.dtype != np.int64 or not positions.flags.c_contiguous:
+        raise ValueError("Expected contiguous int64 logical positions")
+    with HandleLocks([array, dest]):
+        if (not b2_sort_runs_available() or not _can_release_gil(array.array.sc)
+                or not _cctx_can_release_gil(dest.array.sc.cctx) or not _can_release_gil(dest.array.sc)):
+            return False
+        batch = min(65536, max(1, (4 * 1024**2) // array.dtype.itemsize))
+        if not _nogil_enter(True):
+            return False
+        with nogil:
+            rc = b2_take_rows(array.array, <const int64_t *>positions.data, count, dest.array, batch)
+        _nogil_exit()
+        _check_rc(rc, "Could not materialize ordered rows")
+        return True
 
 
 cdef class _TypedFieldSource:
@@ -482,35 +529,54 @@ cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count
     return 0
 
 
+def _select_available():
+    return bool(b2_select_available() and _field_source_available())
+
+
 def _field_source_available():
     return bool(b2_field_available() and b2_exec_available() and not blosc2.IS_WASM
                 and not blosc2.ucodecs_registry and not blosc2.ufilters_registry)
 
 
-def _execute_field_schedule(schedule, NDArray owner, field, name="x", selection=None):
-    cdef _TypedFieldSource source = _TypedFieldSource()
+def _execute_field_schedule(schedule, NDArray owner, field, name="x"):
+    return _execute_selected_schedule(schedule, {name: owner}, {}, field)
+
+
+def _execute_selected_schedule(schedule, owners, selections, field=None):
+    cdef _TypedFieldSource source
+    cdef NDArray owner
     cdef int64_t start[B2ND_MAX_DIM], step[B2ND_MAX_DIM], length[B2ND_MAX_DIM]
     cdef int rc, d
-    with owner._handle_lock:
-        dtype, offset = (owner.dtype, 0) if field is None else owner.dtype.fields[field][:2]
-        if (not b2_field_available() or not _can_release_gil(owner.array.sc)
-                or owner.array.sc.chunksize > 64 * 1024**2 or not dtype.isnative):
-            return None
-        source.dtype = dtype
-        source.shape = owner.shape
-        rc = b2_field_open(owner.array, offset, dtype.itemsize, 64 * 1024**2, &source.reader)
-        _check_rc(rc, "Could not open structured field reader")
-        if selection is not None:
-            geometry, source.shape = selection
-            if len(geometry) != owner.array.ndim:
-                raise ValueError("Selected source rank mismatch")
-            for d, (origin, stride, extent) in enumerate(geometry):
-                start[d], step[d], length[d] = origin, stride, extent
-            _check_rc(b2_field_select(source.reader, start, step, length), "Invalid selected source")
+    sources = {}
+    with HandleLocks(owners.values()):
+        remaining = 64 * 1024**2
+        for name, owner in owners.items():
+            dtype, offset = (owner.dtype, 0) if field is None else owner.dtype.fields[field][:2]
+            if (not b2_field_available() or not _can_release_gil(owner.array.sc)
+                    or owner.array.sc.chunksize > remaining or not dtype.isnative):
+                return None
+            source = _TypedFieldSource()
+            source.dtype = dtype
+            source.shape = owner.shape
+            rc = b2_field_open(owner.array, offset, dtype.itemsize, remaining, &source.reader)
+            _check_rc(rc, "Could not open structured field reader")
+            remaining -= owner.array.sc.chunksize
+            if name in selections:
+                geometry, source.shape, original_shape = selections[name]
+                if original_shape != owner.shape:
+                    return None
+                for d, (origin, stride, extent) in enumerate(geometry):
+                    start[d], step[d], length[d] = origin, stride, extent
+                _check_rc(b2_field_select(source.reader, start, step, length), "Invalid selected source")
+            sources[name] = source
         if not _nogil_enter(True):
             return None
         try:
-            return schedule.execute_sources({name: source})
+            values, report = schedule.execute_sources(sources)
+            if b2_field_counts_available():
+                report["source_chunk_decodes"] = {name: b2_field_decodes((<_TypedFieldSource>src).reader)
+                                               for name, src in sources.items()}
+            return values, report
         finally:
             _nogil_exit()
 
@@ -983,6 +1049,32 @@ cdef class _TypedExecSchedule:
 
     def __dealloc__(self):
         b2_exec_schedule_free(self._schedule)
+
+    def select(self, NDArray source, field, NDArray values, NDArray dest, bint positions, np.ndarray matched=None):
+        cdef int dtype, rc
+        cdef size_t offset
+        cdef int64_t *coords = NULL
+        cdef size_t capacity = 0, budget = 64 * 1024**2
+        if matched is not None:
+            if (matched.ndim != 1 or matched.dtype != np.int64 or not matched.flags.c_contiguous
+                    or not matched.flags.writeable or matched.nbytes >= budget):
+                raise ValueError("Invalid cache coordinate buffer")
+            coords = <int64_t *>matched.data
+            capacity = matched.size
+            budget -= matched.nbytes
+        with HandleLocks([source, values, dest]):
+            dt, offset = (source.dtype, 0) if field is None else source.dtype.fields[field][:2]
+            dtype = _me_dtype_from_numpy_dtype(dt)
+            if (not _can_release_gil(source.array.sc) or not _can_release_gil(values.array.sc)
+                    or not _can_release_gil(dest.array.sc) or not _cctx_can_release_gil(dest.array.sc.cctx)
+                    or not _nogil_enter(True)):
+                return False
+            with nogil:
+                rc = b2_select(self._schedule, source.array, offset, dtype, values.array,
+                               positions, dest.array, coords, capacity, budget)
+            _nogil_exit()
+            _check_rc(rc, "Native compressed selection failed")
+            return True
 
     def info(self):
         return {"items": self._info.nitems, "tile_items": self._info.tile_items,

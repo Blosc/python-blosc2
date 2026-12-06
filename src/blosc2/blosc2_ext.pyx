@@ -9467,12 +9467,21 @@ def _affine_available():
     return bool(b2_affine_available())
 
 
-def _affine(shape, chunks, blocks, dtype, double start, double step, **kwargs):
+def _integer_affine_available():
+    return bool(b2_integer_affine_available())
+
+
+def _affine(shape, chunks, blocks, dtype, start, step, *, diagonal=False, **kwargs):
     cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, dtype, kwargs)
     if ctx.ptr == NULL:
         raise RuntimeError("Error while creating the context")
     cdef b2nd_array_t *array
-    _check_rc(b2_affine(ctx.ptr, &array, start, step), "Could not create ramp")
+    if diagonal:
+        _check_rc(b2_eye(ctx.ptr, &array, start), "Could not create diagonal")
+    elif dtype.kind in "biu":
+        _check_rc(b2_integer_affine(ctx.ptr, &array, start, step), "Could not create integer ramp")
+    else:
+        _check_rc(b2_affine(ctx.ptr, &array, start, step), "Could not create ramp")
     result = blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
                             _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
     result._schunk.mode = kwargs.get("mode", "a")

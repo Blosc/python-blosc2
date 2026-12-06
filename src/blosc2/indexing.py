@@ -4902,6 +4902,8 @@ def _append_full_descriptor(
 
 
 def append_to_indexes(array: blosc2.NDArray, old_size: int, appended_values: np.ndarray) -> None:
+    if _HOT_CACHE:
+        _hot_cache_clear(scope=_array_key(array))
     store = _load_store(array)
     if not store["indexes"]:
         return
@@ -5114,6 +5116,8 @@ def get_index(array: blosc2.NDArray, field: str | None = None, name: str | None 
 
 
 def mark_indexes_stale(array: blosc2.NDArray) -> None:
+    if _HOT_CACHE:
+        _hot_cache_clear(scope=_array_key(array))
     if not _may_have_indexes(array):
         return
     store = _load_store(array)

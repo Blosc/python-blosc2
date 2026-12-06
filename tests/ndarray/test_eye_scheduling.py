@@ -77,11 +77,19 @@ def test_eye_only_updates_diagonal_chunks(monkeypatch, shape, chunks, blocks, k,
         jit=False,
         cparams={"codec": blosc2.Codec.LZ4, "nthreads": 2, "clevel": clevel},
     )
-    assert len(reports) == 1
+    if getattr(blosc2.blosc2_ext, "_integer_affine_available", lambda: False)():
+        assert not reports
+        diagonal = set(ndarray_module._diagonal_chunk_indices(shape, chunks, k))
+        for chunk in result.iterchunks_info():
+            if chunk.nchunk not in diagonal:
+                assert chunk.special == blosc2.SpecialValue.ZERO
+    else:
+        assert len(reports) == 1
     np.testing.assert_array_equal(result[:], expected)
 
 
 def test_eye_selected_chunks_fallback(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_integer_affine_available", lambda: False, raising=False)
     monkeypatch.setattr(
         blosc2.blosc2_ext, "menudet_prefilter_inputs_eligible", lambda *args, **kwargs: False
     )
@@ -155,3 +163,11 @@ def test_selected_prefilter_bounds_and_cleanup(bad_index):
     expected[0] = 3
     expected[8:16] = 7
     np.testing.assert_array_equal(output[:], expected)
+
+
+@pytest.mark.parametrize(("start", "step", "dtype"), [(2**53 + 7, -3, "i8"), (2**63 + 7, 3, "u8")])
+def test_exact_integer_arange(start, step, dtype):
+    if not getattr(blosc2.blosc2_ext, "_integer_affine_available", lambda: False)():
+        pytest.skip("requires native integer affine")
+    actual = blosc2.arange(start, start + 11 * step, step, dtype=dtype, chunks=(7,), blocks=(4,))
+    np.testing.assert_array_equal(actual[:], np.array([start + i * step for i in range(11)], dtype=dtype))
