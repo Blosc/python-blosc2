@@ -634,6 +634,11 @@ def _native_select_expression(expr, options):
             return None
         while name in operands:
             name += "_"
+        # Python integer branches use NumPy's platform integer width for Boolean selection.
+        if type(value) is int and expr.dtype == np.dtype(np.intp):
+            if not np.iinfo(np.intp).min <= value <= np.iinfo(np.intp).max:
+                return None
+            value = np.intp(value)
         operands[name] = value
         names.append(name)
     if np.broadcast_shapes(*(getattr(value, "shape", ()) for value in operands.values())) != expr.shape:
