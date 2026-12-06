@@ -1304,6 +1304,22 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
 }
 #endif
 #include "b2nd_exec_stages_bridge.h"
+#if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_GENERATOR_API)
+#define b2_generator_available() 1
+static int b2_generate(b2nd_context_t *ctx, b2nd_array_t **out, const void *handle,
+                       int is_core, const int64_t *diagonal) {
+    const me_kernel *kernel = NULL;
+    if (is_core) kernel = b2_core_kernel_unwrap(handle);
+#ifdef B2_HAVE_MENUDET_ARTIFACT
+    else kernel = me_artifact_borrow_core((const me_artifact *)handle);
+#endif
+    return b2nd_generate(ctx, out, kernel, diagonal);
+}
+#else
+#define b2_generator_available() 0
+#define b2_generate(c,o,h,b,d) (-1)
+#endif
+
 static int b2_exec_map_borrow_available(void) {
 #if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_PLAN_BORROW_MAP_KERNEL_API)
     return 1;

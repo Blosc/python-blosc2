@@ -9475,6 +9475,31 @@ def _repeat_bytes(shape, chunks, blocks, bytes pattern):
                           _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
 
 
+def _generator_available():
+    return bool(b2_generator_available())
+
+
+def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagonal, **kwargs):
+    cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, dtype, kwargs)
+    cdef b2nd_array_t *array = NULL
+    cdef int64_t k
+    cdef const int64_t *offset = NULL
+    cdef int rc
+    if diagonal is not None:
+        k = diagonal
+        offset = &k
+    if not _nogil_enter(not blosc2.IS_WASM and not blosc2.ucodecs_registry and not blosc2.ufilters_registry):
+        return None
+    with nogil:
+        rc = b2_generate(ctx.ptr, &array, handle._handle, handle._is_core, offset)
+    _nogil_exit()
+    _check_rc(rc, "Could not materialize generator")
+    result = blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
+                            _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
+    result._schunk.mode = kwargs.get("mode", "a")
+    return result
+
+
 def _affine_available():
     return bool(b2_affine_available())
 

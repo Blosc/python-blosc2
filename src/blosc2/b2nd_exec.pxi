@@ -87,6 +87,8 @@ cdef extern from "b2nd_exec_bridge.h":
         int64_t strides[16]
     int b2_integer_affine_available()
     int b2_integer_affine(b2nd_context_t *, b2nd_array_t **, int64_t, int64_t)
+    int b2_generator_available()
+    int b2_generate(b2nd_context_t *, b2nd_array_t **, const void *, int, const int64_t *) nogil
     int b2_repeat_available()
     int b2_repeat_bytes(b2nd_context_t *, b2nd_array_t **, const uint8_t *, size_t)
     int b2_eye(b2nd_context_t *, b2nd_array_t **, int64_t)

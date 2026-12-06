@@ -6775,10 +6775,49 @@ def _resolve_ramp_jit(execution, size, dtype=None, *, integer_inputs=False):
             execution["jit"] = bool(size >= _RAMP_JIT_MIN_ITEMS)
 
 
-def _menudet_ramp(
-    start, step, dtype, shape, *, execution, partitions=None, endpoint_stop=None, integer_inputs=False
-):
-    """Build an input-free Menudet ramp and bind it to a logical shape."""
+_RAMP_INTEGER = "def ramp(start, step):\n    return start + _flat_idx * step\n"
+_RAMP_FLOAT = "def ramp(start, step):\n    return float(start) + _flat_idx * float(step)\n"
+_RAMP_ENDPOINT = (
+    "def ramp(start, step, stop, last):\n"
+    "    if _flat_idx == last:\n"
+    "        return stop\n"
+    "    return start + _flat_idx * step\n"
+)
+
+
+def materialize_generator(kernel, shape, dtype, options, *, diagonal=None):
+    if (
+        not shape
+        or not dtype.isnative
+        or options.get("out") is not None
+        or blosc2.IS_WASM
+        or blosc2.ucodecs_registry
+        or blosc2.ufilters_registry
+        or not getattr(blosc2_ext, "_generator_available", lambda: False)()
+    ):
+        return None
+    handle = kernel._cblosc2_handle()
+    if handle is None:
+        return None
+    storage = _check_ndarray_kwargs(**options)
+    chunks, blocks = compute_chunks_blocks(
+        shape, storage.pop("chunks", None), storage.pop("blocks", None), dtype, **storage
+    )
+    return blosc2_ext._generate(shape, chunks, blocks, dtype, handle, diagonal, **storage)
+
+
+def materialize_ramp(lazy, options):
+    if lazy.inputs or lazy.kernel.result_cardinality != "elementwise":
+        return None
+    source = lazy.kernel._handle.info()["source"]
+    body = "\n".join(line for line in source.splitlines() if not line.startswith("#")).strip()
+    if body not in (_RAMP_INTEGER.strip(), _RAMP_FLOAT.strip(), _RAMP_ENDPOINT.strip()):
+        return None
+    return materialize_generator(lazy.kernel, lazy.shape, lazy.dtype, options)
+
+
+def _prepare_ramp(start, step, dtype, shape, *, execution, endpoint_stop=None, integer_inputs=False):
+    """Prepare the input-free Menudet kernel for a ramp."""
     from .menudet_kernel import prepare_menudet_generator
 
     # Complex kernels have no JIT backend; use portable interpretation even
@@ -6801,20 +6840,15 @@ def _menudet_ramp(
         step = float(step)
 
     if dtype.kind == "f" or (dtype.kind in "biu" and not isinstance(start, int)):
-        source = "def ramp(start, step):\n    return float(start) + _flat_idx * float(step)\n"
+        source = _RAMP_FLOAT
     else:
-        source = "def ramp(start, step):\n    return start + _flat_idx * step\n"
+        source = _RAMP_INTEGER
 
     constants = {"start": start, "step": step}
     if endpoint_stop is not None:
         # Avoid accumulated rounding at the endpoint, also for partial reads
         # and rechunked materialization of a complex lazy linspace.
-        source = (
-            "def ramp(start, step, stop, last):\n"
-            "    if _flat_idx == last:\n"
-            "        return stop\n"
-            "    return start + _flat_idx * step\n"
-        )
+        source = _RAMP_ENDPOINT
         constants.update(stop=complex(endpoint_stop), last=math.prod(shape) - 1)
 
     backend = execution.get("jit_backend")
@@ -6824,10 +6858,9 @@ def _menudet_ramp(
             backend = env_backend
         source = f"# me:compiler={backend}\n{source}"
     with blosc2.compute_options(**execution):
-        kernel = prepare_menudet_generator(
+        return prepare_menudet_generator(
             source, "ramp", dtype, constants=constants, ndim=len(shape), jit=execution["jit"]
         )
-    return kernel.lazy({}, shape=shape, partitions=partitions)
 
 
 def _menudet_ramp_supported(dtype, execution, *, eager=False):
@@ -6907,26 +6940,26 @@ def _compute_menudet_ramp(
         blocks = storage_kwargs.pop("blocks", None)
         chunks, blocks = compute_chunks_blocks(shape, chunks, blocks, dtype, **storage_kwargs)
         return blosc2_ext._affine(shape, chunks, blocks, dtype, start, step, **storage_kwargs)
-    output = blosc2.empty(shape, dtype=dtype, **storage_kwargs)
-    kernel_lazy = _menudet_ramp(
+    kernel = _prepare_ramp(
         start,
         step,
         dtype,
         shape,
         execution=execution,
-        partitions=output.chunks,
         endpoint_stop=endpoint_stop,
         integer_inputs=integer_inputs,
     )
+    generated = materialize_generator(kernel, shape, dtype, storage_kwargs)
+    if generated is not None:
+        return generated
+    output = blosc2.empty(shape, dtype=dtype, **storage_kwargs)
     if blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({}, output=output):
-        kernel_lazy.kernel._handle.evaluate_prefilter({}, out=output)
+        kernel._handle.evaluate_prefilter({}, out=output)
         return output
     for origin in itertools.product(*(range(0, n, c) for n, c in zip(shape, output.chunks, strict=True))):
         extent = tuple(builtins.min(c, n - o) for o, c, n in zip(origin, output.chunks, shape, strict=True))
         item = tuple(slice(o, o + e) for o, e in zip(origin, extent, strict=True))
-        values = kernel_lazy.kernel.evaluate_block(
-            {}, block_shape=extent, logical_shape=shape, block_origin=origin
-        )
+        values = kernel.evaluate_block({}, block_shape=extent, logical_shape=shape, block_origin=origin)
         output[item] = values
     return output
 
@@ -7108,7 +7141,7 @@ def arange(  # noqa: C901
             raise NotImplementedError(
                 "lazy=True requires an int64, float32, or float64 Menudet ramp, or complex64/128"
             )
-        return _menudet_ramp(start, step, dtype, tuple(shape), execution=execution)
+        return _prepare_ramp(start, step, dtype, tuple(shape), execution=execution).lazy({}, shape=shape)
 
     _ramp_storage_defaults(kwargs)
     storage_kwargs = kwargs.copy()
@@ -7290,9 +7323,9 @@ def linspace(  # noqa: C901
             raise NotImplementedError(
                 "lazy=True requires a float32/64 or complex64/128 Menudet ramp for linspace"
             )
-        return _menudet_ramp(
+        return _prepare_ramp(
             start, step, dtype, tuple(shape), execution=execution, endpoint_stop=endpoint_stop
-        )
+        ).lazy({}, shape=shape)
 
     _ramp_storage_defaults(kwargs)
     storage_kwargs = kwargs.copy()
@@ -7352,6 +7385,24 @@ def _diagonal_chunk_indices(shape, chunks, k):
             yield row_chunk * column_chunks + column_chunk
 
 
+def _prepare_eye(dtype, k, execution):
+    from .menudet_kernel import prepare_menudet_generator
+
+    source = "def diagonal(k):\n    return _i1 - _i0 == k\n"
+    constants = {"k": k}
+    if dtype.kind == "c":
+        source = "def diagonal(k, one, zero):\n    if _i1 - _i0 == k:\n        return one\n    return zero\n"
+        constants.update(one=1 + 0j, zero=0j)
+        execution = {**execution, "jit": False, "jit_backend": None}
+    backend = execution.get("jit_backend")
+    if backend in {"tcc", "cc"}:
+        source = f"# me:compiler={backend}\n{source}"
+    with blosc2.compute_options(**execution):
+        return prepare_menudet_generator(
+            source, "diagonal", dtype, constants=constants, ndim=2, jit=execution["jit"]
+        )
+
+
 def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
     """Return a 2-D array with ones on the diagonal and zeros elsewhere.
 
@@ -7380,7 +7431,7 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         shapes localize the diagonal. Zero-only chunks retain their special
         zero representation; within diagonal chunks, zero-only blocks skip
         kernel evaluation on the native prefilter path.
-        Complex output and WebAssembly retain the chunkwise NumPy callback.
+        WebAssembly uses the chunkwise NumPy callback.
 
     Returns
     -------
@@ -7413,13 +7464,13 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
 
     execution = blosc2.jit_config.execution_options()
     execution.update(blosc2.jit_config.pop_execution_options(kwargs))
-    # This constructor route do not yet support complex output.
     if 0 in shape:
         return blosc2.empty(shape, dtype=dtype, **kwargs)
     if k >= shape[1] or k <= -shape[0]:
         return blosc2.zeros(shape, dtype=dtype, **kwargs)
     if (
-        dtype.kind not in "biuf"
+        dtype.kind not in "biufc"
+        or (dtype.kind == "c" and dtype.itemsize not in (8, 16))
         or not dtype.isnative
         or (dtype.kind == "f" and dtype.itemsize not in (4, 8))
         or blosc2.IS_WASM
@@ -7435,7 +7486,8 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
     if kwargs.get("blocks") is None:
         kwargs["blocks"] = tuple(builtins.min(128, c) for c in kwargs["chunks"])
     if (
-        _native_constructor_policy(execution)
+        dtype.kind in "biuf"
+        and _native_constructor_policy(execution)
         and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
     ):
         storage = _check_ndarray_kwargs(**kwargs)
@@ -7443,15 +7495,10 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
             shape, storage.pop("chunks"), storage.pop("blocks"), dtype, **storage
         )
         return blosc2_ext._affine(shape, chunks, blocks, dtype, k, 0, diagonal=True, **storage)
-    from .menudet_kernel import prepare_menudet_generator
-
-    source = "def diagonal(k):\n    return _i1 - _i0 == k\n"
-    backend = execution.get("jit_backend")
-    if backend in {"tcc", "cc"}:
-        source = f"# me:compiler={backend}\n{source}"
-    kernel = prepare_menudet_generator(
-        source, "diagonal", dtype, constants={"k": k}, ndim=2, jit=execution["jit"]
-    )
+    kernel = _prepare_eye(dtype, k, execution)
+    generated = materialize_generator(kernel, shape, dtype, kwargs, diagonal=k)
+    if generated is not None:
+        return generated
     output = blosc2.zeros(shape, dtype=dtype, **kwargs)
     if not output.size:
         return output

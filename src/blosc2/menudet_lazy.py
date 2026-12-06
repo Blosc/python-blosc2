@@ -435,6 +435,13 @@ class MenudetLazyArray(LazyArray):
                 kwargs["cparams"] = inherited
         if item is not None:
             return blosc2.asarray(self._values(item), **kwargs)
+        if not self.inputs:
+            from .ndarray import materialize_ramp
+
+            output = materialize_ramp(self, kwargs)
+            if output is not None:
+                self._source_execution_report = {"route": "c-blosc2-generator"}
+                return output
         from .storage_readers import compute_storage_if_eligible
 
         streamed = compute_storage_if_eligible(self, kwargs)

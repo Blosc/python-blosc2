@@ -512,6 +512,8 @@ def test_complex_menudet_ramps(dtype, constructor, monkeypatch):
     np.testing.assert_allclose(lazy[1::2, 2::3], expected[1::2, 2::3], rtol=tolerance, atol=tolerance)
     result = lazy.compute(chunks=(2, 5), blocks=(1, 3))
     np.testing.assert_allclose(result[:], expected, rtol=tolerance, atol=tolerance)
+    if not blosc2.IS_WASM and getattr(blosc2.blosc2_ext, "_generator_available", lambda: False)():
+        assert lazy._source_execution_report["route"] == "c-blosc2-generator"
     if constructor == "linspace":
         assert eager[-1, -1] == result[-1, -1] == expected[-1, -1]
 
