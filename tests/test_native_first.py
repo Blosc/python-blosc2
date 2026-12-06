@@ -1283,6 +1283,24 @@ def test_complex_mean_checked_precision(automatic_native_runtime):
     assert e._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
+def test_checked_scan_spilled_output(automatic_native_runtime, monkeypatch):
+    from blosc2 import native_graph
+
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)():
+        pytest.skip("Requires precision-changing complex scans")
+    monkeypatch.setattr(native_graph, "_SCAN_STAGING_BYTES", 1)
+    values = np.array([3j, 2, 1e100], dtype=np.complex128)
+    source = blosc2.asarray(values)
+    expr = blosc2.lazyexpr("x", {"x": source})
+    for dest in (np.zeros(3, dtype=np.complex64), blosc2.zeros(3, dtype=np.complex64)):
+        with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="cast"):
+            expr.cumulative_sum(dtype=np.complex64, out=dest)
+        np.testing.assert_array_equal(dest[:], 0)
+        with pytest.warns(RuntimeWarning, match="cast"):
+            assert expr.cumulative_sum(dtype=np.complex64, out=dest) is dest
+        np.testing.assert_array_equal(dest[:], [3j, 2 + 3j, np.inf + 3j])
+
+
 def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
     values = np.array([complex(1e38, 2e38), 10 + 3j], dtype=np.complex64)
     with np.errstate(over="ignore", invalid="ignore"):

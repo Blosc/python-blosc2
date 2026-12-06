@@ -14,6 +14,7 @@ import operator
 import os
 import struct
 import sys
+import tempfile
 import threading
 import warnings
 from collections import OrderedDict
@@ -39,6 +40,7 @@ MINIMUM_COMPRESSED_MAP_ITEMS = 2_000_000
 # this size the legacy chunked route is at least as fast and keeps its own JIT
 # tracing, so the adapter must not claim these requests.
 MINIMUM_PREFILTER_ITEMS = 4_096
+_SCAN_STAGING_BYTES = 64 * 1024**2
 _NATIVE_PLAN_CACHE_SIZE = 128
 _MINIMUM_PARALLEL_ITEMS = 2 * 128 * 1024
 _native_plan_cache = OrderedDict()
@@ -2255,21 +2257,23 @@ def compute_native_scan_if_eligible(
     checked_out = (
         output if change_precision and output is not None and _scan_cast_can_signal(expr.dtype) else None
     )
-    if (
-        (output is None or checked_out is not None)
-        and math.prod(schedule.info()["shape"]) * schedule.info()["dtype"].itemsize
-        > 4 * blosc2.MAX_FAST_PATH_SIZE
-    ):
+    shape = schedule.info()["shape"]
+    dtype = schedule.info()["dtype"]
+    nbytes = math.prod(shape) * dtype.itemsize
+    if output is None and nbytes > 4 * blosc2.MAX_FAST_PATH_SIZE:
         return None
+    spill = checked_out is not None and nbytes > _SCAN_STAGING_BYTES
     expr.__dict__.pop("_native_execution_report", None)
-    return compute_native_graph(
-        expr,
-        prepared=(plan, adapter.arrays, True),
-        parallel_reductions=True,
-        _getitem=True,
-        out=output if checked_out is None else None,
-        checked_scan_out=checked_out,
-    )
+    with tempfile.TemporaryFile() if spill else nullcontext() as staging:
+        scratch = np.memmap(staging, mode="w+", shape=shape, dtype=dtype).view(np.ndarray) if spill else None
+        return compute_native_graph(
+            expr,
+            prepared=(plan, adapter.arrays, True),
+            parallel_reductions=True,
+            _getitem=True,
+            out=output if checked_out is None else scratch,
+            checked_scan_out=checked_out,
+        )
 
 
 def _translate_statistical_fp_flags(flags, operation):
