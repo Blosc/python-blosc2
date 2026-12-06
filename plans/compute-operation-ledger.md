@@ -135,9 +135,9 @@ The bounded writer is exercised with resident/compressed sources, persistent
 outputs, padded chunks, budget rejection, alias rejection and late decode errors
 after partial writes. Normal and ASan/UBSan installed public clients pass. The
 binding test also crosses the real default 64 MiB staging threshold without
-entering Python evaluation. Destination postfilters retain their Python callback
-contract through observable compatibility dispatch. Cumulative compatibility
-routes now publish `compatibility-python-scan` rather than concealing fallback.
+entering Python evaluation. Admitted scans publish callback-backed destinations
+through the registered array writer after checking numerical diagnostics.
+Cumulative compatibility routes report `compatibility-python-scan`.
 
 ## Multidimensional destination follow-up
 
@@ -234,20 +234,15 @@ reductions are enabled. The native storage reader declines that callback.
 
 The public scan spellings share one native dispatch. The Array API methods
 require an axis for a multidimensional input and can prepend an identity.
-The NumPy spellings flatten by default. Some requests still use compatibility code.
-
-| Public request | Compatibility owner |
-| --- | --- |
-| A checked precision-changing scan with an explicit destination exceeding the resident budget | Retains compatibility scheduling to preserve the destination on cast failure |
-| `expr.cumulative_sum(out=destination)` with a Python postfilter on the destination | The Array API fallback preserves the output callback |
-
-Mapped complex scans still enter these fallbacks. Destination callbacks and WASM floating-point
-warning behavior still need separate coverage to retire the whole loop.
+The NumPy spellings flatten by default. Checked precision-changing scans stage
+explicit destinations in memory or a temporary file mapping. A cast exception
+leaves the destination untouched. Mapped complex scans, callback-backed sources
+and WASM floating-point diagnostics still require compatibility coverage.
 
 
 One-dimensional selections can bind several compressed operands or fixed-width
 fields on independent chunk grids. The compactor preserves logical row order.
-Stable ordering can refine fixed-width byte strings and native Unicode strings
-by code unit, within the binding's 128-key budget. Variable-length UTF-8 fill
+Stable ordering can refine fixed-width byte strings and Unicode strings by
+code unit, including wide keys and opposite-endian Unicode. Variable-length UTF-8 fill
 constructors generate int64 offsets and repeated encoded bytes directly in
 compressed storage, including fills that cross a chunk within a code point.
