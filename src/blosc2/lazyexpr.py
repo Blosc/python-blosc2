@@ -3770,6 +3770,17 @@ def convert_none_out(dtype, reduce_op, reduced_shape, chunks=None):
     return out
 
 
+def check_reopened_output(operands, out):
+    """Separate handles can cache conflicting chunk offsets for the same file."""
+    if not isinstance(out, blosc2.NDArray) or out.urlpath is None:
+        return
+    for source in operands.values():
+        if not isinstance(source, blosc2.NDArray) or source is out or source.urlpath is None:
+            continue
+        if source.urlpath == out.urlpath or os.path.samefile(source.urlpath, out.urlpath):
+            raise ValueError("out refers to the same persisted array through a separate handle")
+
+
 def _validate_chunked_eval_inputs(operands: dict, out, shape, reduce_args: dict) -> bool:
     if operands:
         _, _, _, fast_path = validate_inputs(operands, out, reduce=reduce_args != {})
@@ -4690,7 +4701,7 @@ class LazyExpr(LazyArray):
         return new_expr
 
     @staticmethod
-    def _normalize_where(where):
+    def _normalize_where(where, *, keep_resident=False):
         if where is None:
             return None
         if evaluation_mode() == "safe":
@@ -4699,6 +4710,8 @@ class LazyExpr(LazyArray):
         if raw_col is not None:
             where = raw_col
         if isinstance(where, np.ndarray) and where.dtype == np.bool_:
+            if keep_resident and type(where) is np.ndarray:
+                return where
             where = blosc2.asarray(where)
         if not (
             isinstance(where, (blosc2.NDArray, blosc2.LazyExpr))
@@ -4809,7 +4822,7 @@ class LazyExpr(LazyArray):
         execution_kwargs = blosc2.jit_config.pop_execution_options(kwargs)
         if "_require_native" in kwargs:
             execution_kwargs["_require_native"] = kwargs.pop("_require_native")
-        where = self._normalize_where(where)
+        where = self._normalize_where(where, keep_resident=True)
         item = kwargs.pop("item", ())
         from .native_graph import compute_native_statistics_if_eligible
 
@@ -4835,6 +4848,7 @@ class LazyExpr(LazyArray):
                 return destination
             out = np.asarray(native)
             return blosc2.asarray(out, **kwargs) if kwargs and out.ndim else out
+        where = self._normalize_where(where)
         expr = self if where is None else where.where(self, 0)
         total_sum = expr.sum(
             axis=axis,
@@ -4899,7 +4913,7 @@ class LazyExpr(LazyArray):
         execution_kwargs = blosc2.jit_config.pop_execution_options(kwargs)
         if "_require_native" in kwargs:
             execution_kwargs["_require_native"] = kwargs.pop("_require_native")
-        where = self._normalize_where(where)
+        where = self._normalize_where(where, keep_resident=True)
         item = kwargs.pop("item", ())
         from .native_graph import (
             compute_native_statistics_if_eligible,
@@ -4938,6 +4952,8 @@ class LazyExpr(LazyArray):
             else out
         )
         native_moments = out is not None
+        if not native_moments:
+            where = self._normalize_where(where)
         if (
             not native_moments
             and item == ()
@@ -5612,6 +5628,7 @@ class LazyExpr(LazyArray):
         **kwargs,
     ) -> blosc2.NDArray:
         self.__dict__.pop("_native_execution_report", None)
+        check_reopened_output(self.operands, kwargs.get("out", getattr(self, "_output", None)))
         if (
             kwargs.get("cparams") is None
             and kwargs.get("out") is None
@@ -5693,7 +5710,7 @@ class LazyExpr(LazyArray):
             native_options = dict(kwargs)
             if hasattr(self, "_output"):
                 native_options.setdefault("out", self._output)
-            if type(native_options.get("out")) is np.ndarray:
+            if type(native_options.get("out")) in (np.ndarray, blosc2.NDArray):
                 native_options["_getitem"] = True
 
             prepared = prepare_native_first(

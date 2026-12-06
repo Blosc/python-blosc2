@@ -13,6 +13,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def test_scan_rejects_reopened_output_before_writing(tmp_path):
+    path = tmp_path / "input.b2nd"
+    values = np.arange(60, dtype=np.int64).reshape(10, 6)
+    source = blosc2.asarray(values, urlpath=str(path), chunks=(3, 4), blocks=(2, 2))
+    out = blosc2.open(str(path), mode="a")
+    with pytest.raises(ValueError, match="separate handle"):
+        source.cumulative_sum(axis=0, out=out)
+    with pytest.raises(ValueError, match="separate handle"):
+        blosc2.lazyexpr("cumsum(x, axis=0)", {"x": source}).compute(out=out)
+    np.testing.assert_array_equal(blosc2.open(str(path), mode="r")[:], values)
+
+
 @pytest.mark.parametrize("stored", [False, True])
 @pytest.mark.parametrize("operation", ["cumulative_sum", "cumulative_prod"])
 def test_scan_one_request_and_strided_destination(monkeypatch, stored, operation):
@@ -265,4 +277,30 @@ def test_scan_destination_exceeds_default_staging_budget(monkeypatch):
     assert output[0] == output[count // 2] == output[-1] == 0
     report = expr._native_execution_report
     assert report["tasks"] == 1
+    assert report["output_buffer_bytes"] <= 64 * 1024**2 < output.nbytes
+
+
+@pytest.mark.heavy
+@pytest.mark.skipif(
+    blosc2.IS_WASM
+    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_nd_reductions_available", lambda: False)(),
+    reason="requires the multidimensional compressed writer on a native host",
+)
+def test_multidimensional_scan_streams_above_default_staging_budget(monkeypatch, tmp_path):
+    shape = (4097, 2048)
+    layout = {"chunks": (257, 512), "blocks": (65, 128)}
+    source = blosc2.ones(shape, dtype=np.int16, **layout)
+    output = blosc2.empty((shape[0] + 1, shape[1]), dtype=np.int64, urlpath=tmp_path / "scan.b2nd", **layout)
+    expr = blosc2.lazyexpr("x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Large compressed scan entered a Python numerical evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    assert expr.cumulative_sum(axis=0, dtype=np.int64, include_initial=True, out=output) is output
+    assert output[0, 0] == 0
+    assert output[257, 1000] == 257
+    assert output[-1, -1] == shape[0]
+    report = expr._native_execution_report
+    assert report["route"] == "c-blosc2-typed-storage-sink"
     assert report["output_buffer_bytes"] <= 64 * 1024**2 < output.nbytes

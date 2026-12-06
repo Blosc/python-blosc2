@@ -590,7 +590,10 @@ def test_reduction_backend_preserves_scalar_accumulator(monkeypatch, backend, ji
     expr = blosc2.asarray(values) * 2 + 1
     assert expr.sum(jit=jit, jit_backend=backend) == (values * 2 + 1).sum()
     assert not calls
-    if not blosc2.IS_WASM:
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)():
+        assert not typed_calls
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    elif not blosc2.IS_WASM:
         assert typed_calls == [1]
 
 

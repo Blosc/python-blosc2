@@ -182,7 +182,7 @@ static int b2_exec_scan_available(void) {
 
 static int b2_exec_streamed_reductions_available(void) {
 #ifdef B2ND_EXEC_STREAMED_REDUCTIONS_API
-    return b2_exec_available();
+    return b2_exec_available() ? B2ND_EXEC_STREAMED_REDUCTIONS_API : 0;
 #else
     return 0;
 #endif

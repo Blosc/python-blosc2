@@ -585,6 +585,43 @@ def test_native_grouped_mean_has_no_spurious_fp_flags(native_first_runtime):
     assert expr._native_execution_report["fp_flags"] == 0
 
 
+@pytest.mark.skipif(blosc2.IS_WASM, reason="floating scans require native exception reporting")
+def test_native_reductions_and_scans_honor_call_math_policy(native_first_runtime, monkeypatch):
+    from blosc2 import native_graph
+
+    monkeypatch.delenv("ME_SIMD_MATH_BACKEND", raising=False)
+    values = np.linspace(0, 1, 24)
+    expr = blosc2.lazyexpr("sin(x)", {"x": values})
+    plans = []
+    execute = native_graph.compute_native_graph
+
+    def checked(*args, **kwargs):
+        plans.append(kwargs["prepared"][0])
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(native_graph, "compute_native_graph", checked)
+    mapped = np.sin(values)
+    automatic_backend = native_graph.preferred_expression_math(blosc2.FPAccuracy.MEDIUM)
+    for operation, expected in (
+        ("sum", mapped.sum()),
+        ("mean", mapped.mean()),
+        ("var", mapped.var()),
+        ("std", mapped.std()),
+        ("cumulative_sum", mapped.cumsum()),
+    ):
+        call = getattr(expr, operation)
+        np.testing.assert_allclose(call(), expected)
+        default = plans[-1]
+        np.testing.assert_allclose(call(fp_accuracy=blosc2.FPAccuracy.MEDIUM), expected, rtol=1e-6)
+        assert plans[-1].info()["math_backend"] == (automatic_backend or default.info()["math_backend"])
+        np.testing.assert_allclose(call(math_backend="system", fp_accuracy=blosc2.FPAccuracy.HIGH), expected)
+        assert plans[-1].info()["math_backend"] == "system"
+        assert plans[-1] is not default
+        np.testing.assert_allclose(call(), expected)
+        assert plans[-1] is default
+    assert len(plans) == 20
+
+
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
 @pytest.mark.parametrize("stored", [False, True])
 def test_native_masked_statistics(operation, stored, native_first_runtime, monkeypatch):
@@ -606,7 +643,7 @@ def test_native_masked_statistics(operation, stored, native_first_runtime, monke
     destination = np.empty_like(expected)
     assert getattr(expr, operation)(out=destination, **options) is destination
     np.testing.assert_allclose(destination, expected, rtol=1e-14)
-    assert expr._native_execution_report["route"] == typed_graph_route("", storage=True)
+    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
@@ -810,6 +847,57 @@ def test_native_small_grouped_reduction_output(operation, native_first_runtime, 
     np.testing.assert_array_equal(destination, expected)
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
     assert expr._native_execution_report["tasks"] == 1
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_empty_reduction_domains(stored, native_first_runtime, monkeypatch):
+    values = np.empty((0, 3), dtype=np.int16)
+    source = blosc2.asarray(values) if stored else values
+    expr = blosc2.lazyexpr("x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Empty reduction entered the compatibility evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    for operation, axis in (("prod", 0), ("mean", 1)):
+        actual = getattr(expr, operation)(axis=axis)
+        expected = getattr(values, operation)(axis=axis)
+        np.testing.assert_array_equal(actual, expected)
+        assert actual.dtype == expected.dtype
+        assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("operation", ["min", "max", "argmin", "argmax"])
+@pytest.mark.parametrize("columns", [0, 3])
+def test_empty_extrema_preserve_public_errors(operation, stored, columns, native_first_runtime):
+    values = np.empty((0, columns), dtype=np.int16)
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values) if stored else values})
+    with pytest.raises(ValueError) as expected:
+        getattr(values, operation)(axis=0)
+    with pytest.raises(ValueError) as actual:
+        getattr(expr, operation)(axis=0)
+    assert type(actual.value) is ValueError
+    assert str(actual.value) == str(expected.value)
+    if columns:
+        np.testing.assert_array_equal(getattr(expr, operation)(axis=1), getattr(values, operation)(axis=1))
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_sum_writes_compressed_destination(stored, native_first_runtime, monkeypatch):
+    values = np.arange(60, dtype=np.int16).reshape(3, 5, 4)
+    source = blosc2.asarray(values, chunks=(2, 3, 3), blocks=(1, 2, 2)) if stored else values
+    expr = blosc2.lazyexpr("x + 1", {"x": source})
+    expected = (values + 1).sum(axis=1)
+    destination = blosc2.empty(expected.shape, dtype=expected.dtype, chunks=(2, 3), blocks=(1, 2))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Compressed reduction destination entered the Python evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    assert expr.sum(axis=1, out=destination) is destination
+    np.testing.assert_array_equal(destination[:], expected)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
 
 
 @pytest.mark.parametrize("operation", ["argmin", "argmax"])

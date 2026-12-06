@@ -167,6 +167,10 @@ def _b2nd_exec_streamed_reductions_available():
     return bool(b2_exec_streamed_reductions_available())
 
 
+def _b2nd_exec_streamed_nd_reductions_available():
+    return b2_exec_streamed_reductions_available() >= 2
+
+
 def _b2nd_exec_expression_mask_available():
     return bool(b2_exec_expression_mask_available())
 

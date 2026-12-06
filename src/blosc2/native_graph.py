@@ -17,6 +17,7 @@ import sys
 import threading
 import warnings
 from collections import OrderedDict
+from contextlib import nullcontext
 from functools import lru_cache
 
 import numpy as np
@@ -627,7 +628,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
     """
     import blosc2
 
-    if _NUMPY_VALUE_PROMOTION or jit_backend is not None or fp_accuracy is not None:
+    if _NUMPY_VALUE_PROMOTION:
         return None
     if type(expr) is not blosc2.LazyExpr or any(
         hasattr(expr, name) for name in ("_where_args", "_indices", "_order")
@@ -650,12 +651,29 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             return None
     options = options or {}
     output = options.get("out", getattr(expr, "_output", None))
-    # Only a concrete, validated NumPy output extends the old admission gate.
     if "out" in options and output is None:
         return None
-    if output is not None and type(output) is not np.ndarray:
+    stored_output = type(output) is blosc2.NDArray
+    if output is not None and type(output) not in (np.ndarray, blosc2.NDArray):
+        return None
+    if stored_output and not native_schedule:
         return None
     explicit = options.get("_reduce_args")
+    configured = jit_backend is not None or fp_accuracy is not None
+    if configured:
+        policy = blosc2.jit_config.execution_options()
+        if (
+            not native_schedule
+            or jit_backend not in {None, "cc", "tcc"}
+            or (fp_accuracy is not None and not isinstance(fp_accuracy, blosc2.FPAccuracy))
+            or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+            or (explicit is None and not _native_first_syntax(expr.expression, reduction_only=True))
+        ):
+            return None
+        if jit_backend is not None:
+            policy["jit_backend"] = jit_backend
+        if fp_accuracy is not None:
+            policy["fp_accuracy"] = fp_accuracy
     reduction_options = None
     if explicit is not None:
         if not {"op", "op_str", "axis", "keepdims"} <= explicit.keys():
@@ -690,7 +708,8 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         return None
     cache_key = None
     if (
-        ((isinstance(item, tuple) and not item) or (isinstance(item, slice) and item == slice(None)))
+        not (stored_output or configured)
+        and ((isinstance(item, tuple) and not item) or (isinstance(item, slice) and item == slice(None)))
         and explicit is None
         and "initial" not in options
     ):
@@ -729,7 +748,9 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
     # Only whole-domain reads: even a full slice of a staged graph is currently
     # treated as a partial read by the strict adapter.
     selection = item if isinstance(item, tuple) else (item,)
-    if not all(_native_first_operand(value) for value in expr.operands.values()):
+    if not all(
+        _native_first_operand(value, allow_empty=native_schedule) for value in expr.operands.values()
+    ):
         return None
     if output is not None and explicit is not None and not native_schedule:
         return None
@@ -768,16 +789,33 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
     ):
         return None
     try:
-        prepared = lower_native_graph(
-            expr,
-            jit=jit,
-            reduction_options=reduction_options,
-            root_options={"initial": options["initial"]} if "initial" in options else None,
-            allow_output=True,
-        )
+        with blosc2.compute_options(**policy) if configured else nullcontext():
+            prepared = lower_native_graph(
+                expr,
+                jit=jit,
+                reduction_options=reduction_options,
+                root_options={"initial": options["initial"]} if "initial" in options else None,
+                allow_output=True,
+            )
+        if configured and (not prepared[2] or prepared[0].info()["executor"] != "c-blosc2"):
+            return None
         if not native_weak_scalars_eligible(prepared[0], expr.expression, expr.operands):
             return None
-        scan = prepared[2] and prepared[0].reduction_info()["op"] in SCAN_OPERATIONS
+        reducer = prepared[0].reduction_info() if prepared[2] else None
+        scan = reducer and reducer["op"] in SCAN_OPERATIONS
+        if (
+            reducer
+            and reducer["op"] in {"min", "max", "argmin", "argmax"}
+            and not reducer["initial"]
+            and any(value.size == 0 for value in prepared[1].values())
+        ):
+            # The public empty-domain contract also applies when there are zero output groups.
+            if prepared[0].info()["stages"] != 1:
+                return None
+            shape = np.broadcast_shapes(*(value.shape for value in prepared[1].values()))
+            axes = reducer["axes"]
+            if axes is None or any(-len(shape) <= axis < len(shape) and shape[axis] == 0 for axis in axes):
+                return None
         if not scan and any(not isinstance(s, slice) or s != slice(None) for s in selection):
             return None
         if scan and (
@@ -798,9 +836,18 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         schedule = prepared[0].specialize(
             {name: (value.dtype, value.shape) for name, value in prepared[1].items()}
         )
+        if not prepared[2] and 0 in schedule.info()["map_shape"]:
+            return None
         if scan and blosc2.IS_WASM and schedule.info()["dtype"].kind == "f":
             return None  # Preserve NumPy warning policy without native floating exception support.
-        if output is not None and (
+        if stored_output:
+            if (
+                not prepared[2]
+                or prepared[0].info()["executor"] != "c-blosc2"
+                or not schedule.admit_array_output(prepared[1], output)
+            ):
+                return None
+        elif output is not None and (
             output.shape != schedule.info()["shape"]
             or output.dtype != schedule.info()["dtype"]
             or (
@@ -1415,6 +1462,20 @@ def _bind_statistics_mask(adapter, where):
         return adapter.add("input", name=name, dtype="bool")
 
 
+def _compile_reduction_plan(adapter, root, jit, backend, fp_accuracy, math_backend):
+    import blosc2
+
+    graph = json.dumps(_graph_document(adapter, root), sort_keys=True, separators=(",", ":"))
+    policy = blosc2.jit_config.execution_options()
+    if math_backend is None:
+        math_backend = preferred_expression_math(fp_accuracy)
+    options = {"jit_backend": backend, "fp_accuracy": fp_accuracy, "math_backend": math_backend}
+    if any(value != policy[name] for name, value in options.items()):
+        with blosc2.compute_options(**(policy | options)):
+            return compile_plan(graph, jit, _graph_configuration(jit))
+    return compile_plan(graph, jit, _graph_configuration(jit))
+
+
 def compute_native_statistics_if_eligible(
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
@@ -1428,6 +1489,7 @@ def compute_native_statistics_if_eligible(
         execution_kwargs.get("jit", policy["jit"]),
         execution_kwargs.get("jit_backend", policy["jit_backend"]),
     )
+    accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
     if (
         _NUMPY_VALUE_PROMOTION
         or type(expr) is not blosc2.LazyExpr
@@ -1452,7 +1514,10 @@ def compute_native_statistics_if_eligible(
                         )
                         or getattr(where, "_eval_kwargs", None) is not None
                         or not _native_first_syntax(where.expression)
-                        or not all(_native_first_operand(value) for value in where.operands.values())
+                        or not all(
+                            _native_first_operand(value, allow_empty=True)
+                            for value in where.operands.values()
+                        )
                     )
                 )
                 or not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)()
@@ -1461,17 +1526,17 @@ def compute_native_statistics_if_eligible(
         or (dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")))
         or expr.dtype.kind not in "biuf"
         or execution_kwargs.get("_require_native") is False
-        or backend is not None
-        or fp_accuracy is not None
-        or policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT
-        or execution_kwargs.keys() - {"jit", "jit_backend", "_require_native"}
+        or backend not in {None, "cc", "tcc"}
+        or not isinstance(accuracy, blosc2.FPAccuracy)
+        or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+        or execution_kwargs.keys() - {"jit", "jit_backend", "math_backend", "_require_native"}
         or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
         or not isinstance(ddof, (int, float, np.integer, np.floating))
         or not math.isfinite(ddof)
-        or not 0 <= ddof < math.prod(expr.shape) <= 2**53
+        or ddof < 0
         or not _native_first_syntax(expr.expression)
-        or not all(_native_first_operand(value) for value in expr.operands.values())
+        or not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
         or not any(type(value) in (np.ndarray, blosc2.NDArray) for value in expr.operands.values())
     ):
         return None
@@ -1480,7 +1545,7 @@ def compute_native_statistics_if_eligible(
         {a % expr.ndim for a in axes}
     ) != len(axes):
         return None
-    if math.prod(expr.shape[a] for a in axes) <= ddof:
+    if not ddof < math.prod(expr.shape[a] for a in axes) <= 2**53:
         return None
     from .resident_execution import typed_storage_inputs_eligible
 
@@ -1516,8 +1581,13 @@ def compute_native_statistics_if_eligible(
     )
     adapter.nodes[root]["ddof"] = float(ddof)
     try:
-        plan = compile_plan(
-            json.dumps(_graph_document(adapter, root), sort_keys=True, separators=(",", ":")), jit
+        plan = _compile_reduction_plan(
+            adapter,
+            root,
+            jit,
+            backend,
+            accuracy,
+            execution_kwargs.get("math_backend", policy["math_backend"]),
         )
         if plan.info()["executor"] != "c-blosc2":
             return None
@@ -1559,16 +1629,19 @@ def compute_native_scan_if_eligible(
     """Submit the mapped domain and its prefix state as one native request."""
     import blosc2
 
-    from .lazyexpr import _jit_from_env
+    from .lazyexpr import _jit_from_env, check_reopened_output
     from .resident_execution import typed_storage_inputs_eligible
     from .typed_exec import TYPED_RESIDENT_DTYPES
 
     policy = blosc2.jit_config.execution_options()
     options = dict(execution_kwargs)
     dtype, output = options.pop("dtype", None), options.pop("out", None)
+    check_reopened_output(expr.operands, output)
+    math_backend = options.pop("math_backend", policy["math_backend"])
     jit, backend = _jit_from_env(
         options.pop("jit", policy["jit"]), options.pop("jit_backend", policy["jit_backend"])
     )
+    accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
     if (
         _NUMPY_VALUE_PROMOTION
         or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
@@ -1581,9 +1654,9 @@ def compute_native_scan_if_eligible(
         )
         or options.pop("_require_native", None) is False
         or options
-        or backend is not None
-        or fp_accuracy is not None
-        or policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT
+        or backend not in {None, "cc", "tcc"}
+        or not isinstance(accuracy, blosc2.FPAccuracy)
+        or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
         or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
         or not _native_first_syntax(expr.expression)
@@ -1627,9 +1700,7 @@ def compute_native_scan_if_eligible(
             dtype="auto" if dtype is None else np.dtype(dtype).name,
             include_initial=bool(include_initial),
         )
-        plan = compile_plan(
-            json.dumps(_graph_document(adapter, root), sort_keys=True, separators=(",", ":")), jit
-        )
+        plan = _compile_reduction_plan(adapter, root, jit, backend, accuracy, math_backend)
         if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
             return None
         schedule = plan.specialize(
@@ -2208,7 +2279,8 @@ def _native_text_expression(expression):
 def _graph_configuration(jit):
     import blosc2
 
-    policy = (("math_backend", blosc2.jit_config.execution_options()["math_backend"]),) + tuple(
+    options = blosc2.jit_config.execution_options()
+    policy = tuple((name, options[name]) for name in ("math_backend", "fp_accuracy", "jit_backend")) + tuple(
         (key, os.environ.get(key)) for key in ("ME_SIMD_MATH_BACKEND", "ME_DSL_FP_MODE")
     )
     if jit is False:
