@@ -1128,8 +1128,10 @@ def test_opposite_endian_integer_record_order():
     dtype = np.dtype([("x", np.dtype("i8").newbyteorder("S")), ("y", np.dtype("u4").newbyteorder("S"))])
     values = np.array([(256, 1), (-1, 0), (-256, 3), (0, 0), (-1, 2**32 - 1), (-1, 256)], dtype=dtype)
     source = blosc2.asarray(values, chunks=(3,), blocks=(2,))
-    result = blosc2.blosc2_ext._native_order_indices(source, "x", True)
-    np.testing.assert_array_equal(result, np.argsort(values, order="x", kind="stable"))
+    expected = np.argsort(values, order="x", kind="stable")
+    np.testing.assert_array_equal(blosc2.argsort(source, order="x")[:], expected)
+    if not blosc2.IS_WASM:
+        np.testing.assert_array_equal(blosc2.blosc2_ext._native_order_indices(source, "x", True), expected)
 
 
 def test_multidimensional_compressed_selection():
