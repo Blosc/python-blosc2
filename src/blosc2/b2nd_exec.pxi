@@ -96,6 +96,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
     int b2_select_available()
+    int b2_select_nd_available()
     int b2_select_fields_available()
     int b2_select_fields(void *, b2nd_array_t **, size_t *, b2_sort_dtype *, size_t, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
     int b2_select(void *, b2nd_array_t *, size_t, int, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
@@ -560,6 +561,10 @@ cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count
             strcpy(error.message, "Structured field read failed")
         return -5
     return 0
+
+
+def _select_nd_available():
+    return bool(b2_select_nd_available())
 
 
 def _select_fields_available():

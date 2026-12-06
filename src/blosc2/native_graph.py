@@ -1641,7 +1641,7 @@ def _is_selection_predicate(tree, kind):
 
 
 def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noqa: C901
-    """Compact a one-dimensional comparison into compressed values or logical positions."""
+    """Compact a comparison into compressed values or logical positions."""
     import blosc2
 
     from . import indexing
@@ -1674,7 +1674,8 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     target = expr._where_args["_where_x"]
     if (
         type(target) is not blosc2.NDArray
-        or target.ndim != 1
+        or not 1 <= target.ndim <= 16
+        or (target.ndim > 1 and not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)())
         or not target.size
         or backend not in {None, "cc", "tcc"}
     ):
@@ -1716,6 +1717,15 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         ):
             return None
     indices = getattr(expr, "_indices", False)
+    if target.ndim > 1 and (
+        indices
+        or order
+        or any(
+            any(c < n for c, n in zip(a.chunks[1:], a.shape[1:], strict=True)) for a in (*sources, target)
+        )
+    ):
+        # Full trailing dimensions preserve the established traversal order across chunk grids.
+        return None
     getitem = options.get("_getitem", False)
     # Indexed argsort consults its coordinate cache before planning, including after a reopen.
     if options.get("_use_index", True) and (
@@ -1724,7 +1734,8 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     ):
         return None
     cacheable = (
-        len(sources) == 1
+        target.ndim == 1
+        and len(sources) == 1
         and fields[0] is None
         and sources[0] is target
         and not indices
@@ -1743,11 +1754,11 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
                 values = indexing.evaluate_full_query(expr._where_args, plan)
                 expr._native_execution_report = {"route": "cached-selection", "selected_items": len(cached)}
                 return values if getitem else blosc2.asarray(values, **storage)
-    positions = indices or bool(order) or getitem
+    positions = indices or bool(order) or (getitem and target.ndim == 1)
     dt = np.dtype("int64") if positions else target.dtype
-    grid = target.chunks if positions else options.get("chunks") or target.chunks
+    grid = (math.prod(target.chunks),) if positions else options.get("chunks") or (math.prod(target.chunks),)
     blocks = None if positions else options.get("blocks")
-    grid, blocks = blosc2.compute_chunks_blocks(target.shape, grid, blocks, dt)
+    grid, blocks = blosc2.compute_chunks_blocks((target.size,), grid, blocks, dt)
     remaining = 64 * 1024**2 - sum(a.schunk.chunksize for a in sources) - grid[0] * dt.itemsize
     if not positions:
         remaining -= target.schunk.chunksize
@@ -1786,6 +1797,8 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
             indexing.store_cached_coords(target, expr.expression, cache_tokens, None, dest[:])
     expr._native_execution_report = {"route": "compressed-selection", "selected_items": dest.size}
     if not positions:
+        if getitem:
+            return dest[:]
         if storage.keys() & {"urlpath", "contiguous", "mode"}:
             return dest.copy(**storage)
         return dest

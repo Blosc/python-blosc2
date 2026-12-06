@@ -1112,6 +1112,19 @@ def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
     not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
     reason="requires current C scheduler",
 )
+def test_multidimensional_compressed_selection():
+    if blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)():
+        pytest.skip("Requires the multidimensional selection reader")
+    values = np.arange(35).reshape(5, 7)
+    x = blosc2.asarray(values, chunks=(2, 7), blocks=(1, 3))
+    y = blosc2.asarray(values % 3, chunks=(3, 7), blocks=(2, 3))
+    expr = x[(x > 5) & (y < 2)]
+    expected = values[(values > 5) & (values % 3 < 2)]
+    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
+    np.testing.assert_array_equal(expr[:], expected)
+    assert expr._native_execution_report["route"] == "compressed-selection"
+
+
 def test_compressed_selection_and_subset_ordering(tmp_path):
     keys = np.arange(211) % 19
     records = np.rec.fromarrays([keys, keys % 3], names=["i", "j"])

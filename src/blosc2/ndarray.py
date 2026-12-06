@@ -6863,6 +6863,21 @@ def _prepare_ramp(start, step, dtype, shape, *, execution, endpoint_stop=None, i
         )
 
 
+def _menudet_ramp(
+    start, step, dtype, shape, *, execution, partitions=None, endpoint_stop=None, integer_inputs=False
+):
+    kernel = _prepare_ramp(
+        start,
+        step,
+        dtype,
+        shape,
+        execution=execution,
+        endpoint_stop=endpoint_stop,
+        integer_inputs=integer_inputs,
+    )
+    return kernel.lazy({}, shape=shape, partitions=partitions)
+
+
 def _menudet_ramp_supported(dtype, execution, *, eager=False):
     """Return whether Menudet ramp semantics/options match this constructor call."""
     if eager and dtype.kind in "biuf" and not dtype.isnative:
@@ -7141,7 +7156,7 @@ def arange(  # noqa: C901
             raise NotImplementedError(
                 "lazy=True requires an int64, float32, or float64 Menudet ramp, or complex64/128"
             )
-        return _prepare_ramp(start, step, dtype, tuple(shape), execution=execution).lazy({}, shape=shape)
+        return _menudet_ramp(start, step, dtype, tuple(shape), execution=execution)
 
     _ramp_storage_defaults(kwargs)
     storage_kwargs = kwargs.copy()
@@ -7323,9 +7338,9 @@ def linspace(  # noqa: C901
             raise NotImplementedError(
                 "lazy=True requires a float32/64 or complex64/128 Menudet ramp for linspace"
             )
-        return _prepare_ramp(
+        return _menudet_ramp(
             start, step, dtype, tuple(shape), execution=execution, endpoint_stop=endpoint_stop
-        ).lazy({}, shape=shape)
+        )
 
     _ramp_storage_defaults(kwargs)
     storage_kwargs = kwargs.copy()

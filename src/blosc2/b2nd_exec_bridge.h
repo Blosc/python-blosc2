@@ -228,6 +228,11 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_sort_runs_available() 0
 #define b2_sort_subset(a,o,t,k,s,n,p,c,b) (-1)
 #endif
+#if B2ND_SELECT_API >= 3
+#define b2_select_nd_available() b2nd_exec_available()
+#else
+#define b2_select_nd_available() 0
+#endif
 #if B2ND_SELECT_API >= 2
 #define b2_select_fields_available() b2nd_exec_available()
 #define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) b2nd_select_fields(p,s,o,t,k,v,i,a,m,n,b,NULL,NULL)
