@@ -1559,8 +1559,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     if expr._is_full_slice(item):
         return None
     if (
-        _NUMPY_VALUE_PROMOTION
-        or where is not None
+        where is not None
         or out is not None
         or not expr.operands
         or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
@@ -1574,10 +1573,17 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         for owner in expr.operands.values()
     ) or not typed_storage_inputs_eligible(expr.operands):
         return None
+    # NumPy 1 uses value-dependent promotion for literals and zero-dimensional operands.
+    nodes = expression_syntax(expr.expression)[1]
+    if _NUMPY_VALUE_PROMOTION and (
+        any(owner.ndim == 0 for owner in expr.operands.values())
+        or any(isinstance(node, (ast.Constant, ast.Call)) for node in nodes)
+    ):
+        return None
     if any(
         isinstance(node, ast.Call)
         and (not isinstance(node.func, ast.Name) or node.func.id not in NATIVE_ELEMENTWISE_CALLS)
-        for node in expression_syntax(expr.expression)[1]
+        for node in nodes
     ):
         return None
     domain = np.broadcast_shapes(*(owner.shape for owner in expr.operands.values()))
