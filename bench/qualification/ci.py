@@ -135,6 +135,15 @@ def summary(artifacts):
         if summaries
         else "Qualification incomplete: no measurement summary. Inspect build logs.\n"
     )
+    guards = artifacts / "compute-guards.json"
+    if guards.is_file():
+        text += "\n### Warm compute comparison\n\n| Workload | Median change | Upper 95% | Within 5% |\n"
+        text += "| --- | ---: | ---: | --- |\n"
+        for name, result in json.loads(guards.read_text())["cases"].items():
+            text += (
+                f"| {name} | {result['median_ratio'] - 1:+.1%} | {result['upper_95'] - 1:+.1%} | "
+                f"{'yes' if result['within_5_percent'] else 'no'} |\n"
+            )
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if destination:
         with Path(destination).open("a") as stream:

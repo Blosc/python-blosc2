@@ -57,9 +57,12 @@ def sample():
 def compare(environments, output):
     rng = random.Random(582)
     blocks = []
-    for _ in range(11):
+    first_arms = ["baseline", "candidate"] * 16
+    rng.shuffle(first_arms)
+    for first in first_arms:
         block = {}
-        for arm in rng.sample(list(environments), len(environments)):
+        second = "candidate" if first == "baseline" else "baseline"
+        for arm in (first, second):
             block[arm] = json.loads(subprocess.check_output([environments[arm], __file__, "--sample"]))
         blocks.append(block)
     results = {}
