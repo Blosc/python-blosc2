@@ -295,6 +295,12 @@ static int b2_exec_complex_reductions_available(void) {
 #endif
 }
 
+#if B2ND_EXEC_SIGNED_DDOF_API >= 2 && defined(ME_MOMENTS_SIGNED_DENOMINATOR_API)
+#define b2_degenerate_ddof_available() b2nd_exec_available()
+#else
+#define b2_degenerate_ddof_available() 0
+#endif
+
 static int b2_exec_scan_available(void) {
 #ifdef B2ND_EXEC_SCAN_API
     return b2_exec_available();

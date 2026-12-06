@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`ac24a173ebbee6dc848a48081f2028c4c273cfdd`, paired with miniexpr
-`a09f8daeaf0cbfbbeb9ab6c8fe9dcc934d114ea7`. Python pins both revisions.
+`a8c8276ea04c89f63ea43c474bf77d489e04bf2b`, paired with miniexpr
+`be96e2e608f80e6d493983187d1d2a8b79229300`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -172,8 +172,9 @@ Native eye schedules diagonal chunks and skips zero-only blocks within them.
 Explicit compiler policies retain their existing constructor routes.
 
 Finite negative ddof is eligible for native moments over nonempty reduction
-domains. Zero denominators and empty reductions retain the Python warning
-and exception behavior. General floating-to-integer means still need native conversion and warning contracts. Local comparisons confirm
+domains. Unmasked moments on native platforms also support zero and negative denominators.
+Scalar and grouped results preserve the public division and square-root diagnostics.
+Empty reductions and masked nonpositive degrees of freedom retain compatibility scheduling. General floating-to-integer means still need native conversion and warning contracts. Local comparisons confirm
 that nonfinite float conversion depends on the platform and accumulator width.
 The calibrated performance gate remains open for these families.
 

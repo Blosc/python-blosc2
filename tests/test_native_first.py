@@ -1281,6 +1281,27 @@ def test_complex_mean_masked_groups(automatic_native_runtime):
     np.testing.assert_array_equal(out[:, 0], [1 + 2j, 1.5 + 2.5j])
 
 
+def test_degenerate_group_moments_preserve_diagnostics(automatic_native_runtime):
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_degenerate_ddof_available", lambda: False)():
+        pytest.skip("Requires signed moment denominators")
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray([[1.0, 1.0], [1.0, 2.0]])})
+    with pytest.warns(RuntimeWarning) as warnings_seen:
+        result = expr.var(axis=1, ddof=2)
+    assert [str(w.message) for w in warnings_seen] == [
+        "divide by zero encountered in divide",
+        "invalid value encountered in divide",
+    ]
+    np.testing.assert_array_equal(result, [np.nan, np.inf])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    out = np.full(2, 9.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="sqrt"):
+        expr.std(axis=1, ddof=3, out=out)
+    np.testing.assert_array_equal(out, 9.0)
+    result = expr.var(axis=1, ddof=3)
+    np.testing.assert_array_equal(result, [-0.0, -0.5])
+    assert np.signbit(result[0])
+
+
 def test_complex_mean_checked_precision(automatic_native_runtime, monkeypatch):
     from blosc2 import native_graph
 

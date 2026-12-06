@@ -2040,7 +2040,16 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         {a % expr.ndim for a in axes}
     ) != len(axes):
         return None
-    if not max(0, ddof) < math.prod(expr.shape[a] for a in axes) <= 2**53:
+    count = math.prod(expr.shape[a] for a in axes)
+    degenerate = ddof >= count and operation in {"std", "var"} and where is None
+    if not 0 < count <= 2**53 or (
+        ddof >= count
+        and not (
+            degenerate
+            and not blosc2.IS_WASM
+            and getattr(blosc2.blosc2_ext, "_b2nd_exec_degenerate_ddof_available", lambda: False)()
+        )
+    ):
         return None
     from .resident_execution import typed_storage_inputs_eligible
 
@@ -2119,6 +2128,29 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         )
     ):
         return None
+    if degenerate:
+        with _checked_output_scratch(out) as scratch:
+            result = compute_native_graph(
+                expr,
+                prepared=(plan, adapter.arrays, True),
+                parallel_reductions=True,
+                _getitem=True,
+                out=scratch,
+            )
+            label = (
+                ("divide" if result.ndim else "scalar divide")
+                if ddof == count
+                else "sqrt"
+                if operation == "std"
+                else operation
+            )
+            report = expr._native_execution_report
+            _translate_statistical_fp_flags(report["fp_flags"] & 12, "mean")
+            _translate_statistical_fp_flags(report["mean_divide_flags"], label)
+            if out is not None:
+                out[...] = result
+                return out
+            return result
     if (integer_mean and where is not None) or complex_mean:
         return _mean_with_deferred_output(expr, (plan, adapter.arrays, True), out)
     # Execution failures propagate: never replay after the native request starts.
