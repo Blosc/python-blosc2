@@ -1281,7 +1281,10 @@ def test_complex_mean_masked_groups(automatic_native_runtime):
     np.testing.assert_array_equal(out[:, 0], [1 + 2j, 1.5 + 2.5j])
 
 
-def test_complex_mean_checked_precision(automatic_native_runtime):
+def test_complex_mean_checked_precision(automatic_native_runtime, monkeypatch):
+    from blosc2 import native_graph
+
+    monkeypatch.setattr(native_graph, "_CHECKED_OUTPUT_STAGING_BYTES", 1)
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)():
         pytest.skip("Requires precision-changing complex means")
     x = blosc2.asarray(np.array([1e100, 1j], dtype="complex128"))
@@ -1292,7 +1295,9 @@ def test_complex_mean_checked_precision(automatic_native_runtime):
         "overflow encountered in reduce",
         "invalid value encountered in divide",
     ]
-    assert e.mean(dtype="complex64", where=np.array([False, True])) == 1j
+    dest = np.zeros((), dtype=np.complex64)
+    assert e.mean(dtype="complex64", where=np.array([False, True]), out=dest) is dest
+    assert dest == 1j
     assert e._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
@@ -1301,7 +1306,7 @@ def test_checked_scan_spilled_output(automatic_native_runtime, monkeypatch):
 
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)():
         pytest.skip("Requires precision-changing complex scans")
-    monkeypatch.setattr(native_graph, "_SCAN_STAGING_BYTES", 1)
+    monkeypatch.setattr(native_graph, "_CHECKED_OUTPUT_STAGING_BYTES", 1)
     values = np.array([3j, 2, 1e100], dtype=np.complex128)
     source = blosc2.asarray(values)
     expr = blosc2.lazyexpr("x", {"x": source})

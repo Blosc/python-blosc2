@@ -36,6 +36,48 @@ def complex_cases():
                         )
 
 
+def migration_cases():
+    import numpy as np
+
+    import blosc2
+
+    values = np.resize(np.array([1j, -1j, 1, -1], dtype="complex128"), 65536)
+    x = blosc2.asarray(values, chunks=(4096,), blocks=(1024,))
+    expr = blosc2.lazyexpr("x", {"x": x})
+    mask = np.arange(values.size) % 3 != 0
+    yield (
+        "narrowed_sum",
+        partial(expr.cumulative_sum, dtype="complex64"),
+        np.cumsum(values, dtype="complex64"),
+    )
+    yield (
+        "narrowed_product",
+        partial(expr.cumulative_prod, dtype="complex64"),
+        np.cumprod(values, dtype="complex64"),
+    )
+    yield (
+        "narrowed_masked_mean",
+        partial(expr.mean, where=mask, dtype="complex64"),
+        np.mean(values, where=mask, dtype="complex64"),
+    )
+    numbers = np.arange(32768, dtype="int32")
+    data = blosc2.asarray(numbers)
+    other = blosc2.asarray(numbers % 3)
+    query = data[(data > 200) & (other < 2)]
+    yield (
+        "two_input_selection",
+        partial(query.compute, _use_index=False),
+        numbers[(numbers > 200) & (numbers % 3 < 2)],
+    )
+    keys = np.resize(np.array(["beta", "alpha", "", "alpha", "gamma"], dtype="U5"), 16384)
+    records = np.empty(len(keys), dtype=[("key", "U5")])
+    records["key"] = keys
+    stored = blosc2.asarray(records)
+    yield "text_argsort", partial(blosc2.argsort, stored, order="key"), np.argsort(keys, kind="stable")
+    ramp = blosc2.arange(32768, lazy=True, jit=False)
+    yield "lazy_ramp", partial(ramp.compute, chunks=(4096,), blocks=(512,)), numbers
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -119,6 +161,12 @@ def compare(environments, output, options):
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--sample"]:
-        print(json.dumps(sample("--complex" in sys.argv[2:])))
+        print(
+            json.dumps(
+                measure(migration_cases())
+                if "--migration" in sys.argv[2:]
+                else sample("--complex" in sys.argv[2:])
+            )
+        )
     else:
         compare(json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]), sys.argv[3:])

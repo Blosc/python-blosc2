@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`297b2ff9f4d903cfb0d08d1a5ee0300d6fbe22cb`, paired with miniexpr
-`441e70c4687686851ccb5ac918e58cd7460c8932`. Python pins both revisions.
+`ac24a173ebbee6dc848a48081f2028c4c273cfdd`, paired with miniexpr
+`a09f8daeaf0cbfbbeb9ab6c8fe9dcc934d114ea7`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -211,9 +211,8 @@ and warning behavior for NaNs, infinities and out-of-range values.
 On native platforms, direct complex64 and complex128 scans carry both
 components across tiles and chunks in logical NumPy accumulation order.
 Direct complex scans can request either precision. Miniexpr converts before
-accumulation and keeps cast diagnostics separate. Warning-sensitive explicit outputs
-are staged within the resident result budget before publication. Larger checked outputs
-retain compatibility dispatch.
+accumulation and keeps cast diagnostics separate. Warning-sensitive scans and means stage admitted explicit outputs before publication,
+using a temporary file mapping above 64 MiB.
 The binding selects product rounding for the accumulator dtype.
 The binding detects fused multiplication for the installed NumPy loop.
 Rechunking either operand or destination preserves the result. This intentionally

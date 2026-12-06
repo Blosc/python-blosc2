@@ -18,7 +18,7 @@ import tempfile
 import threading
 import warnings
 from collections import OrderedDict
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from functools import lru_cache
 
 import numpy as np
@@ -40,7 +40,7 @@ MINIMUM_COMPRESSED_MAP_ITEMS = 2_000_000
 # this size the legacy chunked route is at least as fast and keeps its own JIT
 # tracing, so the adapter must not claim these requests.
 MINIMUM_PREFILTER_ITEMS = 4_096
-_SCAN_STAGING_BYTES = 64 * 1024**2
+_CHECKED_OUTPUT_STAGING_BYTES = 64 * 1024**2
 _NATIVE_PLAN_CACHE_SIZE = 128
 _MINIMUM_PARALLEL_ITEMS = 2 * 128 * 1024
 _native_plan_cache = OrderedDict()
@@ -2129,29 +2129,39 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     return result
 
 
+@contextmanager
+def _checked_output_scratch(out):
+    if out is None or out.nbytes <= _CHECKED_OUTPUT_STAGING_BYTES:
+        yield None
+        return
+    with tempfile.TemporaryFile() as staging:
+        yield np.memmap(staging, mode="w+", shape=out.shape, dtype=out.dtype).view(np.ndarray)
+
+
 def _mean_with_deferred_output(expr, prepared, out):
     import blosc2
 
     # Empty groups can raise during division. Publish out after the warning handler succeeds.
-    if out is not None and out.nbytes > 64 * 1024**2:
-        return None
-    try:
-        result = compute_native_graph(expr, prepared=prepared, parallel_reductions=True, _getitem=True)
-    except blosc2.MenudetError as exc:
-        if str(exc) == "evaluation_error: mean of an empty array is not defined":
-            raise ValueError("mean of an empty array is not defined") from None
-        raise
-    report = expr._native_execution_report
-    divide = report.get("mean_divide_flags", -1)
-    if divide >= 0 and result.dtype.kind == "c":
-        _translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
-        _translate_statistical_fp_flags(divide, "divide")
-    else:
-        _translate_statistical_fp_flags(report["fp_flags"], "divide")
-    if out is not None:
-        out[...] = result
-        return out
-    return result
+    with _checked_output_scratch(out) as scratch:
+        try:
+            result = compute_native_graph(
+                expr, prepared=prepared, parallel_reductions=True, _getitem=True, out=scratch
+            )
+        except blosc2.MenudetError as exc:
+            if str(exc) == "evaluation_error: mean of an empty array is not defined":
+                raise ValueError("mean of an empty array is not defined") from None
+            raise
+        report = expr._native_execution_report
+        divide = report.get("mean_divide_flags", -1)
+        if divide >= 0 and result.dtype.kind == "c":
+            _translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
+            _translate_statistical_fp_flags(divide, "divide")
+        else:
+            _translate_statistical_fp_flags(report["fp_flags"], "divide")
+        if out is not None:
+            out[...] = result
+            return out
+        return result
 
 
 def _scan_cast_can_signal(dtype):
@@ -2275,10 +2285,8 @@ def compute_native_scan_if_eligible(
     nbytes = math.prod(shape) * dtype.itemsize
     if output is None and nbytes > 4 * blosc2.MAX_FAST_PATH_SIZE:
         return None
-    spill = checked_out is not None and nbytes > _SCAN_STAGING_BYTES
     expr.__dict__.pop("_native_execution_report", None)
-    with tempfile.TemporaryFile() if spill else nullcontext() as staging:
-        scratch = np.memmap(staging, mode="w+", shape=shape, dtype=dtype).view(np.ndarray) if spill else None
+    with _checked_output_scratch(checked_out) as scratch:
         return compute_native_graph(
             expr,
             prepared=(plan, adapter.arrays, True),
