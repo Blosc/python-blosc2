@@ -133,7 +133,7 @@ def measure(cases):
     return timings
 
 
-def compare(environments, output, options):
+def compare(environments, output, options=()):
     rng = random.Random(582)
     blocks = []
     first_arms = ["baseline", "candidate"] * 16

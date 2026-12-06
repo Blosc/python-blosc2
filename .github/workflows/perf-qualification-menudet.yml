@@ -10,7 +10,7 @@ on:
       mode:
         description: Bounded observation or calibration
         type: choice
-        options: [observation, smoke, calibration, larger, reductions]
+        options: [observation, smoke, calibration, larger, reductions, migration]
         default: observation
   schedule:
     - cron: '23 4 * * *'

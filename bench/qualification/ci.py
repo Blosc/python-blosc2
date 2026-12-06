@@ -42,7 +42,7 @@ def resolve(output):
     subprocess.run(["git", "cat-file", "-e", f"{baseline}^{{commit}}"], check=True)
     if platform.machine() != os.environ["EXPECTED_ARCH"]:
         raise ValueError("Allocated runner architecture differs from the required profile")
-    if mode not in ("smoke", "observation", "calibration", "larger", "reductions"):
+    if mode not in ("smoke", "observation", "calibration", "larger", "reductions", "migration"):
         raise ValueError("Unknown measurement mode")
     data = {
         "baseline": baseline,
@@ -80,7 +80,12 @@ def environments(output):
 
 
 def measure(identity, envs):
+    from qualification.compute_guards import compare
+
     mode, profile = identity["mode"], identity["profile"]
+    if mode == "migration":
+        compare(envs, Path("artifacts/compute-guards.json"), ("--migration",))
+        return
     common = [
         "--baseline-python",
         envs["baseline"],
@@ -123,8 +128,6 @@ def measure(identity, envs):
         ]
     subprocess.run([sys.executable, str(Path(__file__).parent / script), *common, *options], check=True)
     if mode in {"observation", "calibration"}:
-        from qualification.compute_guards import compare
-
         compare(envs, Path("artifacts/compute-guards.json"))
 
 
@@ -133,6 +136,8 @@ def summary(artifacts):
     text = (
         "\n".join(p.read_text() for p in summaries)
         if summaries
+        else ""
+        if (artifacts / "compute-guards.json").is_file()
         else "Qualification incomplete: no measurement summary. Inspect build logs.\n"
     )
     guards = artifacts / "compute-guards.json"
