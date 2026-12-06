@@ -73,6 +73,17 @@ def test_count_nonzero_array_result():
     assert result[()] == 2
 
 
+@pytest.mark.parametrize("axis", [None, 0, (0, 1)])
+def test_count_nonzero_structured_field(axis):
+    records = np.ones((5, 7), dtype=[("other", "i2"), ("value", "i4")])
+    records["value"] = np.arange(35).reshape(5, 7) % 3 - 1
+    arr = blosc2.asarray(records, chunks=(3, 4), blocks=(2, 2))
+    field = arr.fields["value"]
+    result = blosc2.count_nonzero(field, axis=axis)
+    assert isinstance(result, np.ndarray)
+    np.testing.assert_array_equal(result, np.count_nonzero(records["value"], axis=axis))
+
+
 @pytest.mark.parametrize(
     ("op", "axis"),
     [(op, ()) for op in NUMERIC_REDUCERS] + [("sum", (0, 1)), ("std", (0, 1))],

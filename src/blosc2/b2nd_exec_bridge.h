@@ -166,7 +166,7 @@ static int b2_exec_available(void) {
 
 static int b2_exec_mean_available(void) {
 #ifdef B2ND_EXEC_MEAN_API
-    return b2_exec_available();
+    return b2_exec_available() ? B2ND_EXEC_MEAN_API : 0;
 #else
     return 0;
 #endif

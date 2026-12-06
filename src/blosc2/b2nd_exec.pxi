@@ -159,6 +159,10 @@ def _b2nd_exec_mean_available():
     return bool(b2_exec_mean_available())
 
 
+def _b2nd_exec_integer_mean_available():
+    return b2_exec_mean_available() >= 2
+
+
 def _b2nd_exec_scan_available():
     return bool(b2_exec_scan_available())
 

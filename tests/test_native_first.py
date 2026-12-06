@@ -646,6 +646,43 @@ def test_native_masked_statistics(operation, stored, native_first_runtime, monke
     assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
 
 
+def test_count_nonzero_submits_one_native_reduction(native_first_runtime, monkeypatch):
+    from blosc2 import native_graph
+
+    calls = []
+    execute = native_graph.compute_native_graph
+
+    def checked(*args, **kwargs):
+        result = execute(*args, **kwargs)
+        calls.append(
+            (kwargs["prepared"][0].reduction_info()["op"], args[0]._native_execution_report["route"])
+        )
+        return result
+
+    monkeypatch.setattr(native_graph, "compute_native_graph", checked)
+    values = np.arange(35).reshape(5, 7) % 3 - 1
+    arr = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 2))
+    np.testing.assert_equal(blosc2.count_nonzero(arr, axis=1), np.count_nonzero(values, axis=1))
+    assert calls == [("sum", "c-blosc2-typed-storage")]
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_integer_mean_wraps_before_division(stored, native_first_runtime, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)():
+        pytest.skip("Integer-accumulator mean requires C-Blosc2 mean API v2")
+    values = np.array([[126, 1], [-4, -2]], dtype=np.int16)
+    expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(values) if stored else values})
+    out = np.empty((2, 1), dtype=np.float64)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Integer mean decomposed into a separate sum")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
+    assert expr.mean(axis=1, dtype="i1", keepdims=True, out=out) is out
+    np.testing.assert_equal(out, [[-63.5], [-2.0]])
+    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+
+
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
 def test_native_masked_statistics_empty_groups(operation, native_first_runtime):
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)():

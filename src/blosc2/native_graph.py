@@ -1490,6 +1490,16 @@ def compute_native_statistics_if_eligible(
         execution_kwargs.get("jit_backend", policy["jit_backend"]),
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
+    requested = np.dtype(dtype) if dtype is not None else None
+    integer_mean = (
+        operation == "mean"
+        and requested is not None
+        and requested.kind in "iu"
+        and requested.isnative
+        and where is None
+        and expr.dtype.kind in "biu"
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
+    )
     if (
         _NUMPY_VALUE_PROMOTION
         or type(expr) is not blosc2.LazyExpr
@@ -1523,7 +1533,11 @@ def compute_native_statistics_if_eligible(
                 or not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)()
             )
         )
-        or (dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")))
+        or (
+            requested is not None
+            and not integer_mean
+            and requested not in (np.dtype("float32"), np.dtype("float64"))
+        )
         or expr.dtype.kind not in "biuf"
         or execution_kwargs.get("_require_native") is False
         or backend not in {None, "cc", "tcc"}

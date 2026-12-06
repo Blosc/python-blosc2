@@ -8,9 +8,9 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | --- | --- | --- |
 | `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Eligible real resident and compressed reductions submit one C request, including serial products, grouped outputs and explicit NumPy or compressed destinations; compatibility partitioning and legacy `reduce_slices` remain | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
 | `var`, `std`; NDArray/LazyExpr methods and expression calls | Real resident and compressed expressions use C VAR/STD, including Boolean array/expression masks, axes, floating output dtype and keepdims; other options retain compatibility routes | Existing VAR/STD nodes; remaining degenerate domains, unsupported dtypes and compiler policies, and full performance qualification remain open |
-| `mean`; methods and expression calls | Real expressions use appended C MEAN nodes and native sum/count finalization, including Boolean array/expression masks; complex and integer dtype overrides retain decomposition | `B2ND_OP_MEAN` / `B2ND_REDUCTION_MEAN`, with capability discovery; qualify remaining options and delete decomposition |
+| `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v2, Boolean and integer maps with no mask also accept signed or unsigned integer accumulators, and return float64 after modular summation. | Improve masked integer-mean throughput before enabling its C path. Qualify float-to-integer accumulator conversion, complex means, and remaining destination/options cases before removing decomposition. |
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; partial reads, unsupported dtypes and some policy overrides retain compatibility |
-| `count_nonzero` | Python captures a nonzero comparison followed by `sum` | Qualify the composed graph through the public entry point, including current array and field inputs |
+| `count_nonzero` | The public numeric NDArray call captures a nonzero comparison and submits one C sum. Structured NDField inputs use compatibility evaluation. | Public tests cover the NDArray route and field values for scalar and grouped results. A bounded native field reader is still needed before retiring field compatibility. |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs/resident kernels where admitted; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and selection pushdown |
 | `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; qualify remaining dtypes and policies and the compressed writer before deleting `reduce_slices` scan loops |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering or NumPy stable argsort in `ndarray.py` | Native sort/index-producing API preserving structured field order and stable ties |
@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`a743adedd88c64f3e40e7c4b740197cb464c4b45`, paired with miniexpr
-`4a272d254f970d49a62db6857630e1e57437bedb`. Python pins both revisions.
+`4dbdd69df774849fc12564624efc5cc39af8ae2e`, paired with miniexpr
+`230f9c4fd197850ca84baebaa6e35e06e0f41a07`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
