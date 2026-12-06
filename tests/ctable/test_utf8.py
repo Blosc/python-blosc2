@@ -2352,6 +2352,17 @@ def test_constructors_string_dtype_vs_numpy():
     assert list(blosc2.full(3, "x", dtype=d)[:]) == list(np.full(3, "x", dtype=d))
 
 
+def test_utf8_fill_crosses_chunk_mid_character(monkeypatch):
+    from blosc2 import _utf8_array
+
+    monkeypatch.setattr(_utf8_array, "_DATA_CHUNKS", (7,))
+    result = blosc2.full(19, "猫é", dtype=STRING_DTYPE)
+    assert list(result[:]) == ["猫é"] * 19
+    result.append("end")
+    result.flush()
+    assert result[-1] == "end"
+
+
 def test_constructors_string_dtype_reject_nd():
     with pytest.raises(ValueError, match="1-D only"):
         blosc2.zeros((2, 3), dtype=STRING_DTYPE)

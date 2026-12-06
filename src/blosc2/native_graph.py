@@ -1494,8 +1494,6 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
 ):
     import blosc2
 
-    from .resident_execution import typed_storage_inputs_eligible
-
     if expr._is_full_slice(item):
         return None
     if (
@@ -1511,7 +1509,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     if any(
         type(owner) is not blosc2.NDArray or not _native_first_operand(owner, allow_empty=True)
         for owner in expr.operands.values()
-    ) or not typed_storage_inputs_eligible(expr.operands):
+    ):
         return None
     # NumPy 1 uses value-dependent promotion for literals and zero-dimensional operands.
     nodes = expression_syntax(expr.expression)[1]
@@ -1608,22 +1606,36 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     return values
 
 
-def _is_selection_predicate(tree):
-    if isinstance(tree, ast.BinOp) and isinstance(tree.op, (ast.BitAnd, ast.BitOr)):
-        return _is_selection_predicate(tree.left) and _is_selection_predicate(tree.right)
+def _is_selection_predicate(tree, kind):
+    if isinstance(tree, ast.Name):
+        return kind == "b"
+    if isinstance(tree, ast.BinOp) and isinstance(tree.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return _is_selection_predicate(tree.left, kind) and _is_selection_predicate(tree.right, kind)
     if isinstance(tree, ast.UnaryOp) and isinstance(tree.op, ast.Invert):
-        return _is_selection_predicate(tree.operand)
+        return _is_selection_predicate(tree.operand, kind)
     if not (
         isinstance(tree, ast.Compare)
         and len(tree.ops) == 1
-        and isinstance(tree.left, ast.Name)
         and isinstance(tree.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
     ):
         return False
-    literal = tree.comparators[0]
-    if isinstance(literal, ast.UnaryOp) and isinstance(literal.op, (ast.UAdd, ast.USub)):
-        literal = literal.operand
-    return isinstance(literal, ast.Constant) and type(literal.value) in (bool, float, int)
+
+    def comparable(node):
+        if isinstance(node, ast.Name):
+            return True
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            node = node.operand
+        if isinstance(node, ast.Constant):
+            return type(node.value) in (bool, float, int)
+        return (
+            kind in "biu"
+            and isinstance(node, ast.BinOp)
+            and isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor))
+            and comparable(node.left)
+            and comparable(node.right)
+        )
+
+    return comparable(tree.left) and comparable(tree.comparators[0])
 
 
 def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noqa: C901
@@ -1634,7 +1646,11 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
 
     if (
         len(expr._where_args) != 1
-        or len(expr.operands) != 1
+        or not 1 <= len(expr.operands) <= 128
+        or (
+            len(expr.operands) > 1
+            and not getattr(blosc2.blosc2_ext, "_select_fields_available", lambda: False)()
+        )
         or not expr._is_full_slice(item)
         or options.keys()
         - {
@@ -1654,25 +1670,31 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     ):
         return None
     target = expr._where_args["_where_x"]
-    name, operand = next(iter(expr.operands.items()))
-    if type(operand) is blosc2.NDField:
-        source, field = operand.ndarr, operand.field
-    else:
-        source, field = operand, None
     if (
         type(target) is not blosc2.NDArray
-        or type(source) is not blosc2.NDArray
         or target.ndim != 1
-        or source.shape != target.shape
         or not target.size
-        or not operand.dtype.isnative
-        or operand.dtype.kind not in "biuf"
-        or operand.dtype == np.dtype("float16")
         or backend not in {None, "cc", "tcc"}
     ):
         return None
+    sources, fields = [], []
+    for operand in expr.operands.values():
+        source, field = (
+            (operand.ndarr, operand.field) if type(operand) is blosc2.NDField else (operand, None)
+        )
+        if (
+            type(source) is not blosc2.NDArray
+            or source.shape != target.shape
+            or not operand.dtype.isnative
+            or operand.dtype.kind not in "biuf"
+            or operand.dtype == np.dtype("float16")
+        ):
+            return None
+        sources.append(source)
+        fields.append(field)
+    kinds = {operand.dtype.kind for operand in expr.operands.values()}
     tree = expression_syntax(expr.expression)[0].body
-    if not _is_selection_predicate(tree):
+    if not _is_selection_predicate(tree, next(iter(kinds)) if len(kinds) == 1 else "mixed"):
         return None
     policy = blosc2.jit_config.execution_options()
     if any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")):
@@ -1691,11 +1713,17 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     getitem = options.get("_getitem", False)
     # Indexed argsort consults its coordinate cache before planning, including after a reopen.
     if options.get("_use_index", True) and (
-        (indices and order is None and source.indexes) or indexing.will_use_index(expr)
+        (indices and order is None and any(source.indexes for source in sources))
+        or indexing.will_use_index(expr)
     ):
         return None
     cacheable = (
-        field is None and source is target and not indices and not order and options.get("_use_index", True)
+        len(sources) == 1
+        and fields[0] is None
+        and sources[0] is target
+        and not indices
+        and not order
+        and options.get("_use_index", True)
     )
     cache_tokens = [indexing.SELF_TARGET_NAME]
     storage = {k: v for k, v in options.items() if not k.startswith("_")}
@@ -1714,12 +1742,12 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     grid = target.chunks if positions else options.get("chunks") or target.chunks
     blocks = None if positions else options.get("blocks")
     grid, blocks = blosc2.compute_chunks_blocks(target.shape, grid, blocks, dt)
-    remaining = 64 * 1024**2 - source.schunk.chunksize - grid[0] * dt.itemsize
+    remaining = 64 * 1024**2 - sum(a.schunk.chunksize for a in sources) - grid[0] * dt.itemsize
     if not positions:
         remaining -= target.schunk.chunksize
     if remaining < 0:
         return None
-    adapter = GraphAdapter({}, input_dtypes={name: operand.dtype})
+    adapter = GraphAdapter({}, input_dtypes={name: value.dtype for name, value in expr.operands.items()})
     try:
         root = adapter.visit(tree)
         plan = _compile_reduction_plan(
@@ -1727,7 +1755,9 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         )
         if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
             return None
-        schedule = plan.specialize({name: (operand.dtype, operand.shape)}, tile_items=0)
+        schedule = plan.specialize(
+            {name: (value.dtype, value.shape) for name, value in expr.operands.items()}, tile_items=0
+        )
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
@@ -1741,8 +1771,8 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     if cacheable and not positions:
         # Keep at most one eighth of the reader budget for opportunistic cache coordinates.
         matched = np.empty(min(target.size, remaining // 64), dtype=np.int64)
-    with blosc2.blosc2_ext.HandleLocks([source, target, dest]):
-        if not schedule._native.select(source, field, target, dest, positions, matched):
+    with blosc2.blosc2_ext.HandleLocks([*sources, target, dest]):
+        if not schedule._native.select(sources, fields, target, dest, positions, matched):
             return None
         if matched is not None and dest.size <= matched.size:
             indexing.store_cached_coords(target, expr.expression, cache_tokens, None, matched[: dest.size])
@@ -1860,6 +1890,22 @@ def _range_mask_fits_integer(expr, where, dtype):
     return lower and upper
 
 
+def _complex_precision_change(source, dtype, *, scan=False):
+    import blosc2
+
+    if dtype is None or source.kind != "c":
+        return False
+    target = np.dtype(dtype)
+    if {source, target} != {np.dtype("complex64"), np.dtype("complex128")}:
+        return False
+    capability = (
+        "_b2nd_exec_widened_complex_scan_available"
+        if scan and source.itemsize == 8
+        else "_b2nd_exec_narrowed_complex_scan_available"
+    )
+    return getattr(blosc2.blosc2_ext, capability, lambda: False)()
+
+
 def _direct_complex_reduction(expr, dtype):
     import blosc2
 
@@ -1894,9 +1940,10 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
     requested = np.dtype(dtype) if dtype is not None else None
+    change_precision = operation == "mean" and _complex_precision_change(expr.dtype, requested)
     complex_mean = (
         operation == "mean"
-        and _direct_complex_reduction(expr, dtype)
+        and _direct_complex_reduction(expr, None if change_precision else dtype)
         and type(where) in (type(None), np.ndarray, blosc2.NDArray)
     )
     integer_mean = (
@@ -2010,7 +2057,12 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     root = adapter.reduction(
         operation,
         root,
-        {"axis": axis, "dtype": None if complex_mean else dtype, "keepdims": keepdims, "where": mask},
+        {
+            "axis": axis,
+            "dtype": None if complex_mean and not change_precision else dtype,
+            "keepdims": keepdims,
+            "where": mask,
+        },
     )
     adapter.nodes[root]["ddof"] = float(ddof)
     try:
@@ -2070,11 +2122,24 @@ def _mean_with_deferred_output(expr, prepared, out):
         if str(exc) == "evaluation_error: mean of an empty array is not defined":
             raise ValueError("mean of an empty array is not defined") from None
         raise
-    _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], "divide")
+    report = expr._native_execution_report
+    divide = report.get("mean_divide_flags", -1)
+    if divide >= 0 and result.dtype.kind == "c":
+        _translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
+        _translate_statistical_fp_flags(divide, "divide")
+    else:
+        _translate_statistical_fp_flags(report["fp_flags"], "divide")
     if out is not None:
         out[...] = result
         return out
     return result
+
+
+def _scan_cast_can_signal(dtype):
+    # Widening can only signal invalid. Finish the checked cast before publishing out.
+    errors = np.geterr()
+    categories = ("invalid",) if dtype.itemsize == 8 else ("invalid", "over", "under")
+    return any(errors[k] != "ignore" for k in categories)
 
 
 def compute_native_scan_if_eligible(
@@ -2096,15 +2161,8 @@ def compute_native_scan_if_eligible(
         options.pop("jit", policy["jit"]), options.pop("jit_backend", policy["jit_backend"])
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
-    widen_complex = (
-        dtype is not None
-        and expr.dtype == np.dtype("complex64")
-        and np.dtype(dtype) == np.dtype("complex128")
-        # NumPy finishes the checked cast before it can modify a caller's output.
-        and (output is None or np.geterr()["invalid"] == "ignore")
-        and getattr(blosc2.blosc2_ext, "_b2nd_exec_widened_complex_scan_available", lambda: False)()
-    )
-    complex_scan = _direct_complex_reduction(expr, None if widen_complex else dtype)
+    change_precision = _complex_precision_change(expr.dtype, dtype, scan=True)
+    complex_scan = _direct_complex_reduction(expr, None if change_precision else dtype)
     if (
         _NUMPY_VALUE_PROMOTION
         or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
@@ -2165,7 +2223,9 @@ def compute_native_scan_if_eligible(
             keepdims=False,
             initial=None,
             where=None,
-            dtype="auto" if dtype is None or (complex_scan and not widen_complex) else np.dtype(dtype).name,
+            dtype="auto"
+            if dtype is None or (complex_scan and not change_precision)
+            else np.dtype(dtype).name,
             include_initial=bool(include_initial),
         )
         plan = _compile_reduction_plan(adapter, root, jit, backend, accuracy, math_backend)
@@ -2184,18 +2244,27 @@ def compute_native_scan_if_eligible(
         type(output) not in (np.ndarray, blosc2.NDArray)
         or output.shape != schedule.info()["shape"]
         or output.dtype != schedule.info()["dtype"]
+        or (type(output) is np.ndarray and not output.flags.writeable)
         or (type(output) is blosc2.NDArray and not schedule.admit_array_output(adapter.arrays, output))
     ):
         return None
+    checked_out = (
+        output if change_precision and output is not None and _scan_cast_can_signal(expr.dtype) else None
+    )
     if (
-        output is None
+        (output is None or checked_out is not None)
         and math.prod(schedule.info()["shape"]) * schedule.info()["dtype"].itemsize
         > 4 * blosc2.MAX_FAST_PATH_SIZE
     ):
         return None
     expr.__dict__.pop("_native_execution_report", None)
     return compute_native_graph(
-        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=output
+        expr,
+        prepared=(plan, adapter.arrays, True),
+        parallel_reductions=True,
+        _getitem=True,
+        out=output if checked_out is None else None,
+        checked_scan_out=checked_out,
     )
 
 
@@ -3378,7 +3447,15 @@ def lower_native_graph(  # noqa: C901 -- declarative capture and metadata-only f
 
 
 def compute_native_graph(  # noqa: C901 -- metadata-only selection and options preflight
-    expr, item=(), *, tile_items=1024, jit=False, prepared=None, parallel_reductions=False, **kwargs
+    expr,
+    item=(),
+    *,
+    tile_items=1024,
+    jit=False,
+    prepared=None,
+    parallel_reductions=False,
+    checked_scan_out=None,
+    **kwargs,
 ):
     import blosc2
 
@@ -3626,10 +3703,13 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     if scan:
         operation = "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
         flags = report["fp_flags"]
-        if report.get("cast_invalid"):
-            _translate_statistical_fp_flags(1, "cast")
-            if not report["scan_arithmetic_invalid"]:
-                flags &= ~1
+        if report.get("cast_flags"):
+            _translate_statistical_fp_flags(report["cast_flags"], "cast")
+            flags = report["scan_arithmetic_flags"]
+        if checked_scan_out is not None:
+            checked_scan_out[...] = result
+            expr._native_execution_report["output_copy_bytes"] = result.nbytes
+            result = checked_scan_out
         _translate_statistical_fp_flags(flags, operation)
         if scan_selection:
             result = result[scan_selection]

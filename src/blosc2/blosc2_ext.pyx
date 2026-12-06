@@ -9463,6 +9463,18 @@ def empty(shape, chunks, blocks, dtype, **kwargs):
     return ndarray
 
 
+def _repeat_bytes_available():
+    return bool(b2_repeat_available())
+
+
+def _repeat_bytes(shape, chunks, blocks, bytes pattern):
+    cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, np.dtype("uint8"), {})
+    cdef b2nd_array_t *array
+    _check_rc(b2_repeat_bytes(ctx.ptr, &array, pattern, len(pattern)), "Could not repeat byte pattern")
+    return blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
+                          _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
+
+
 def _affine_available():
     return bool(b2_affine_available())
 

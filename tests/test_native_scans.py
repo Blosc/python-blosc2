@@ -307,7 +307,11 @@ def test_multidimensional_scan_streams_above_default_staging_budget(monkeypatch,
 
 
 @pytest.mark.parametrize(("method", "alias"), [("cumulative_sum", "cumsum"), ("cumulative_prod", "cumprod")])
-def test_precision_changing_complex_scan_fallbacks(method, alias):
+def test_narrowed_complex_scan(method, alias):
+    native = (
+        not blosc2.IS_WASM
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)()
+    )
     values = np.array([[1j, 2], [3j, -1]], dtype=np.complex128)
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values)})
     with pytest.raises(ValueError, match=f"axis must be specified for {method}"):
@@ -316,11 +320,15 @@ def test_precision_changing_complex_scan_fallbacks(method, alias):
     identity = np.full((2, 1), 0 if alias == "cumsum" else 1, dtype="complex64")
     result = getattr(expr, method)(axis=1, include_initial=True, dtype="complex64")
     np.testing.assert_array_equal(result, np.concatenate((identity, prefix), axis=1))
-    assert expr._native_execution_report["route"] == "compatibility-python-scan"
+    assert expr._native_execution_report["route"] == (
+        "c-blosc2-typed-storage" if native else "compatibility-python-scan"
+    )
     out = np.empty(values.size, dtype="complex64")
     assert getattr(expr, alias)(dtype=out.dtype, out=out) is out
     np.testing.assert_array_equal(out, getattr(np, alias)(values, dtype=out.dtype))
-    assert expr._native_execution_report["route"] == "compatibility-numpy-scan"
+    assert expr._native_execution_report["route"] == (
+        "c-blosc2-typed-storage" if native else "compatibility-numpy-scan"
+    )
 
 
 @pytest.mark.skipif(

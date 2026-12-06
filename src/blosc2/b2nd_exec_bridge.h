@@ -78,7 +78,8 @@ typedef struct {
     size_t tasks, worker_bytes, gather_bytes, gathered_bytes;
     size_t staging_bytes;
     size_t interpreter_calls, jit_calls;
-    int cast_invalid, scan_arithmetic_invalid;
+    unsigned cast_flags, scan_arithmetic_flags;
+    int mean_divide_flags;
 } b2_exec_report;
 
 typedef struct {
@@ -127,6 +128,14 @@ typedef struct {
 static int b2_integer_affine(b2nd_context_t *ctx, b2nd_array_t **a, int64_t start, int64_t step) { return -1; }
 static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1; }
 #endif
+#ifdef B2ND_REPEAT_BYTES_API
+#define b2_repeat_available() 1
+#define b2_repeat_bytes b2nd_repeat_bytes
+#else
+#define b2_repeat_available() 0
+#define b2_repeat_bytes(ctx, a, p, n) (-1)
+#endif
+
 #ifdef B2ND_AFFINE_API
 #define b2_affine_available() 1
 #define b2_affine b2nd_affine
@@ -219,6 +228,13 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_sort_runs_available() 0
 #define b2_sort_subset(a,o,t,k,s,n,p,c,b) (-1)
 #endif
+#if B2ND_SELECT_API >= 2
+#define b2_select_fields_available() b2nd_exec_available()
+#define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) b2nd_select_fields(p,s,o,t,k,v,i,a,m,n,b,NULL,NULL)
+#else
+#define b2_select_fields_available() 0
+#define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) (-1)
+#endif
 #ifdef B2ND_SELECT_API
 #define b2_select_available() b2nd_exec_available()
 static int b2_select(void *plan, b2nd_array_t *source, size_t offset, int dtype,
@@ -262,7 +278,9 @@ static int b2_exec_mean_available(void) {
 #endif
 static int b2_exec_complex_reductions_available(void) {
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
-#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3 && ME_SCAN_SPAN_API >= 4
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4 && ME_SCAN_SPAN_API >= 5
+    return b2_exec_available() ? 4 : 0;
+#elif B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3 && ME_SCAN_SPAN_API >= 4
     return b2_exec_available() ? 3 : 0;
 #else
     return b2_exec_available() ? 2 : 0;
@@ -611,11 +629,17 @@ static void b2_exec_fill_report(b2_exec_report *report, const b2nd_exec_report_t
     report->direct_tiles = native->direct_tiles;
     report->mapped_bytes = native->mapped_bytes;
     report->fp.flags = native->fp.flags;
-#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3
-    report->cast_invalid = native->cast_invalid;
-    report->scan_arithmetic_invalid = native->scan_arithmetic_invalid;
+    report->mean_divide_flags = -1;
+#if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4
+    report->mean_divide_flags = native->mean_divide_flags;
+    report->cast_flags = native->cast_flags;
+    report->scan_arithmetic_flags = native->scan_arithmetic_flags;
+#elif defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3
+    report->cast_flags = native->cast_invalid ? 1u : 0u;
+    report->scan_arithmetic_flags = native->fp.flags & ~(native->cast_invalid && !native->scan_arithmetic_invalid ? 1u : 0u);
 #else
-    report->cast_invalid = report->scan_arithmetic_invalid = 0;
+    report->cast_flags = 0;
+    report->scan_arithmetic_flags = native->fp.flags;
 #endif
     report->fp.supported = native->fp.supported;
     report->tasks = native->tasks;

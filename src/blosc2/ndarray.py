@@ -6460,7 +6460,7 @@ def _utf8_filled(shape, fill: str, **kwargs):
     :func:`blosc2._utf8_array.asarray_utf8` for why -- so these return the
     variable-length container instead.
     """
-    from blosc2._utf8_array import to_utf8
+    from blosc2._utf8_array import repeated_utf8
 
     if kwargs:
         raise TypeError(
@@ -6473,9 +6473,7 @@ def _utf8_filled(shape, fill: str, **kwargs):
             f"Variable-length text is 1-D only, got shape {shape}. Use a fixed-width "
             "'<U' dtype for an N-D NDArray."
         )
-    # repeat() rather than a list: the fill is one interned string, so a list
-    # would be shape[0] pointers to it before the packer sees any of them.
-    return to_utf8(itertools.repeat(fill, shape[0]))
+    return repeated_utf8(index(shape[0]), fill)
 
 
 def empty(

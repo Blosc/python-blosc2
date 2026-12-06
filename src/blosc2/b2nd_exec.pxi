@@ -56,7 +56,8 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t tasks, worker_bytes, gather_bytes, gathered_bytes
         size_t staging_bytes
         size_t interpreter_calls, jit_calls
-        int cast_invalid, scan_arithmetic_invalid
+        unsigned cast_flags, scan_arithmetic_flags
+        int mean_divide_flags
     ctypedef struct b2_exec_storage_report:
         b2_exec_report execution
         size_t decode_bytes, storage_metadata_bytes, decodes, decoded_bytes, cache_hits, read_spans
@@ -86,11 +87,15 @@ cdef extern from "b2nd_exec_bridge.h":
         int64_t strides[16]
     int b2_integer_affine_available()
     int b2_integer_affine(b2nd_context_t *, b2nd_array_t **, int64_t, int64_t)
+    int b2_repeat_available()
+    int b2_repeat_bytes(b2nd_context_t *, b2nd_array_t **, const uint8_t *, size_t)
     int b2_eye(b2nd_context_t *, b2nd_array_t **, int64_t)
     int b2_affine_available()
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
     int b2_select_available()
+    int b2_select_fields_available()
+    int b2_select_fields(void *, b2nd_array_t **, size_t *, b2_sort_dtype *, size_t, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
     int b2_select(void *, b2nd_array_t *, size_t, int, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
     int b2_sort_runs_available()
     int b2_sort_subset(b2nd_array_t *, const size_t *, const b2_sort_dtype *, size_t,
@@ -203,6 +208,10 @@ def _b2nd_exec_complex_reductions_available():
 
 def _b2nd_exec_widened_complex_scan_available():
     return b2_exec_complex_reductions_available() >= 3
+
+
+def _b2nd_exec_narrowed_complex_scan_available():
+    return b2_exec_complex_reductions_available() >= 4
 
 
 def _b2nd_exec_scan_available():
@@ -463,16 +472,28 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             fields = [(dtype, 0)]
         else:
             return None
-        nkeys = len(fields)
-        if not 1 <= nkeys <= 128:
-            return None
-        for i, (field_dtype, offset) in enumerate(fields):
+        nkeys = 0
+        for field_dtype, offset in fields:
+            # Stable lexicographic refinement uses one unsigned key per code unit.
+            if field_dtype.kind in "SU" and field_dtype.isnative:
+                unit = np.dtype("u1" if field_dtype.kind == "S" else "u4")
+                if field_dtype.itemsize // unit.itemsize > 128 - nkeys:
+                    return None
+                for byte in range(0, field_dtype.itemsize, unit.itemsize):
+                    types[nkeys] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(unit)
+                    offsets[nkeys] = offset + byte
+                    nkeys += 1
+                width = max(width, <size_t>unit.itemsize)
+                continue
             if (not field_dtype.isnative or field_dtype.kind not in "biuf" or field_dtype.itemsize not in (1, 2, 4, 8)
-                    or (field_dtype.kind == "f" and field_dtype.itemsize < 4)):
+                    or (field_dtype.kind == "f" and field_dtype.itemsize < 4) or nkeys == 128):
                 return None
-            types[i] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(field_dtype)
-            offsets[i] = offset
+            types[nkeys] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(field_dtype)
+            offsets[nkeys] = offset
+            nkeys += 1
             width = max(width, <size_t>field_dtype.itemsize)
+        if not nkeys:
+            return None
         count = array.size
         if subset is not None:
             if not b2_sort_runs_available():
@@ -537,6 +558,10 @@ cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count
             strcpy(error.message, "Structured field read failed")
         return -5
     return 0
+
+
+def _select_fields_available():
+    return bool(b2_select_fields_available())
 
 
 def _select_available():
@@ -1071,9 +1096,14 @@ cdef class _TypedExecSchedule:
     def __dealloc__(self):
         b2_exec_schedule_free(self._schedule)
 
-    def select(self, NDArray source, field, NDArray values, NDArray dest, bint positions, np.ndarray matched=None):
-        cdef int dtype, rc
-        cdef size_t offset
+    def select(self, sources, fields, NDArray values, NDArray dest, bint positions, np.ndarray matched=None):
+        cdef int rc
+        cdef NDArray source
+        cdef b2nd_array_t *arrays[128]
+        cdef size_t offsets[128], ninputs = len(sources)
+        cdef b2_sort_dtype types[128]
+        if not 1 <= ninputs <= 128 or len(fields) != ninputs or ninputs != self._info.ninputs:
+            return False
         cdef int64_t *coords = NULL
         cdef size_t capacity = 0, budget = 64 * 1024**2
         if matched is not None:
@@ -1083,16 +1113,24 @@ cdef class _TypedExecSchedule:
             coords = <int64_t *>matched.data
             capacity = matched.size
             budget -= matched.nbytes
-        with HandleLocks([source, values, dest]):
-            dt, offset = (source.dtype, 0) if field is None else source.dtype.fields[field][:2]
-            dtype = _me_dtype_from_numpy_dtype(dt)
-            if (not _can_release_gil(source.array.sc) or not _can_release_gil(values.array.sc)
+        with HandleLocks([*sources, values, dest]):
+            for i, (source, field) in enumerate(zip(sources, fields, strict=True)):
+                dt, offsets[i] = (source.dtype, 0) if field is None else source.dtype.fields[field][:2]
+                types[i] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(dt)
+                arrays[i] = source.array
+                if not _can_release_gil(source.array.sc):
+                    return False
+            if ((ninputs != 1 and not b2_select_fields_available()) or not _can_release_gil(values.array.sc)
                     or not _can_release_gil(dest.array.sc) or not _cctx_can_release_gil(dest.array.sc.cctx)
                     or not _nogil_enter(True)):
                 return False
             with nogil:
-                rc = b2_select(self._schedule, source.array, offset, dtype, values.array,
-                               positions, dest.array, coords, capacity, budget)
+                if ninputs == 1:
+                    rc = b2_select(self._schedule, arrays[0], offsets[0], types[0], values.array,
+                                   positions, dest.array, coords, capacity, budget)
+                else:
+                    rc = b2_select_fields(self._schedule, arrays, offsets, types, ninputs, values.array,
+                                          positions, dest.array, coords, capacity, budget)
             _nogil_exit()
             _check_rc(rc, "Native compressed selection failed")
             return True
@@ -1227,8 +1265,9 @@ cdef class _TypedExecSchedule:
             "worker_scratch_bytes": report.execution.worker_bytes,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
-            "cast_invalid": bool(report.execution.cast_invalid),
-            "scan_arithmetic_invalid": bool(report.execution.scan_arithmetic_invalid),
+            "mean_divide_flags": report.execution.mean_divide_flags,
+            "cast_flags": report.execution.cast_flags,
+            "scan_arithmetic_flags": report.execution.scan_arithmetic_flags,
             "fp_flags": report.execution.fp.flags, "fp_supported": bool(report.execution.fp.supported)}
 
     def execute_sources(self, inputs, unsigned raise_mask=0, *, out=None, sink=None,
@@ -1370,8 +1409,9 @@ cdef class _TypedExecSchedule:
             "input_materialization_bytes": 0, "tasks": report.execution.tasks or 1,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
-            "cast_invalid": bool(report.execution.cast_invalid),
-            "scan_arithmetic_invalid": bool(report.execution.scan_arithmetic_invalid),
+            "mean_divide_flags": report.execution.mean_divide_flags,
+            "cast_flags": report.execution.cast_flags,
+            "scan_arithmetic_flags": report.execution.scan_arithmetic_flags,
             "fp_flags": report.execution.fp.flags, "fp_supported": bool(report.execution.fp.supported)}
 
     cdef object _run_into(self, object inputs, object out, bint use_alias,
@@ -1447,8 +1487,9 @@ cdef class _TypedExecSchedule:
                         "gather_bytes": report.gather_bytes, "gathered_bytes": report.gathered_bytes,
                         "staging_bytes": report.staging_bytes,
                         "tasks": report.tasks or 1, "worker_scratch_bytes": report.worker_bytes,
-                        "cast_invalid": bool(report.cast_invalid),
-                        "scan_arithmetic_invalid": bool(report.scan_arithmetic_invalid),
+                        "mean_divide_flags": report.mean_divide_flags,
+                        "cast_flags": report.cast_flags,
+                        "scan_arithmetic_flags": report.scan_arithmetic_flags,
                         "fp_flags": report.fp.flags, "fp_supported": bool(report.fp.supported)}
 
     def execute(self, inputs, unsigned raise_mask=0, *, out=None, size_t workers=1,

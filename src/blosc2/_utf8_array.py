@@ -1204,6 +1204,31 @@ class UTF8Array:
         return out
 
 
+def repeated_utf8(count: int, fill: str) -> UTF8Array:
+    """Construct the offsets and byte storage of a repeated UTF-8 scalar."""
+    import blosc2
+
+    if not getattr(blosc2.blosc2_ext, "_repeat_bytes_available", lambda: False)():
+        return to_utf8(itertools.repeat(fill, count))
+    if count <= 0:
+        return UTF8Array(blosc2.utf8())
+    pattern = fill.encode("utf-8")
+    nbytes = count * len(pattern)
+    if max(count + 1, nbytes) > np.iinfo(np.int64).max:
+        raise OverflowError("UTF-8 fill exceeds int64 storage limits")
+    if pattern:
+        off_shape = (count + 1,)
+        dtype = np.dtype("int64")
+        chunks, blocks = blosc2.compute_chunks_blocks(off_shape, _OFFSETS_CHUNKS, None, dtype)
+        offsets = blosc2.blosc2_ext._affine(off_shape, chunks, blocks, dtype, 0, len(pattern))
+        chunks, blocks = blosc2.compute_chunks_blocks((nbytes,), _DATA_CHUNKS, None, np.dtype("uint8"))
+        data = blosc2.blosc2_ext._repeat_bytes((nbytes,), chunks, blocks, pattern)
+    else:
+        offsets = blosc2.zeros((count + 1,), dtype=np.int64, chunks=_OFFSETS_CHUNKS)
+        data = blosc2.zeros((1,), dtype=np.uint8, chunks=_DATA_CHUNKS)
+    return UTF8Array(blosc2.utf8(), offsets, data)
+
+
 def utf8_array(seq, spec=None, **kwargs) -> UTF8Array:
     """Build a :class:`UTF8Array` from an iterable of strings.
 

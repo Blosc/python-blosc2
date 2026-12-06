@@ -1131,10 +1131,25 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
     np.testing.assert_array_equal(query.compute()[:], keys[positions])
     np.testing.assert_array_equal(query.compute()[:], keys[positions])
     assert query._native_execution_report["route"] == "cached-selection"
+    bit_query = blosc2.lazyexpr("((x & 3) == 1) ^ (7 < x)", {"x": numeric}).where(numeric)
+    np.testing.assert_array_equal(
+        bit_query.compute(_use_index=False)[:], keys[((keys & 3) == 1) ^ (keys > 7)]
+    )
+    assert bit_query._native_execution_report["route"] == "compressed-selection"
+    if getattr(blosc2.blosc2_ext, "_select_fields_available", lambda: False)():
+        other = blosc2.asarray(keys[::-1], chunks=(11,), blocks=(3,))
+        query = blosc2.lazyexpr("x < y", {"x": numeric, "y": other}).where(numeric)
+        np.testing.assert_array_equal(query.compute(_use_index=False)[:], keys[keys < keys[::-1]])
+        assert query._native_execution_report["route"] == "compressed-selection"
     numeric[:] = 0
     assert query.compute().shape == (0,)
     actual = blosc2.blosc2_ext._native_order_indices(array, ["j", "i"], False, budget=1500)
     np.testing.assert_array_equal(actual, np.lexsort((keys, records.j)))
+    text = np.resize(np.array(["a", "a\0b", "𐐷", "Ā", "a"], dtype="U4"), 211)
+    records = np.rec.fromarrays([text, keys], names=["s", "i"])
+    array = blosc2.asarray(records, chunks=(17,), blocks=(5,))
+    actual = blosc2.blosc2_ext._native_order_indices(array, "s", True, budget=1500)
+    np.testing.assert_array_equal(actual, np.argsort(records, order="s", kind="stable"))
 
 
 @pytest.mark.skipif(
@@ -1251,6 +1266,21 @@ def test_complex_mean_masked_groups(automatic_native_runtime):
     with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="divide"):
         expr.mean(axis=1, keepdims=True, where=mask, out=out)
     np.testing.assert_array_equal(out[:, 0], [1 + 2j, 1.5 + 2.5j])
+
+
+def test_complex_mean_checked_precision(automatic_native_runtime):
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)():
+        pytest.skip("Requires precision-changing complex means")
+    x = blosc2.asarray(np.array([1e100, 1j], dtype="complex128"))
+    e = blosc2.lazyexpr("x", {"x": x})
+    with pytest.warns(RuntimeWarning) as seen:
+        e.mean(dtype="complex64")
+    assert [str(w.message) for w in seen] == [
+        "overflow encountered in reduce",
+        "invalid value encountered in divide",
+    ]
+    assert e.mean(dtype="complex64", where=np.array([False, True])) == 1j
+    assert e._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
 def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
