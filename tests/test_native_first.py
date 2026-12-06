@@ -1092,3 +1092,30 @@ def test_native_expression_mask_statistics(operation, stored, native_first_runti
         rtol=1e-14,
     )
     assert len(calls) == 2
+
+
+def test_masked_integer_mean_preserves_out_on_error(native_first_runtime):
+    if not blosc2.blosc2_ext._b2nd_exec_masked_integer_mean_available():
+        pytest.skip("Requires masked integer mean")
+    x = blosc2.asarray(np.array([[126, 2, 1], [1, 3, 5]], dtype=np.int16))
+    expr = blosc2.lazyexpr("x", {"x": x})
+    mask = np.array([[True, True, False], [False, False, False]])
+    out = np.full(2, 7.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="divide"):
+        expr.mean(axis=1, dtype="i1", where=mask, out=out)
+    np.testing.assert_array_equal(out, [7, 7])
+    mask[1, 1] = True
+    assert expr.mean(axis=1, dtype="i1", where=mask, out=out) is out
+    np.testing.assert_array_equal(out, [-64, 3])
+
+
+@pytest.mark.parametrize("op", ["var", "std"])
+def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
+    if not blosc2.blosc2_ext._b2nd_exec_signed_ddof_available():
+        pytest.skip("Requires finite signed ddof")
+    x = np.arange(60, dtype=np.float64).reshape(6, 10)
+    expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(x, chunks=(3, 4), blocks=(2, 3))})
+    selection = (slice(None, None, -2), slice(1, None, 3))
+    result = getattr(expr, op)(item=selection, axis=1, ddof=-0.5)
+    np.testing.assert_allclose(result, getattr(np, op)((x + 1)[selection], axis=1, ddof=-0.5))
+    assert expr._native_execution_report["fp_flags"] == 0

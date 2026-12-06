@@ -115,6 +115,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t write_calls, write_items, max_write_items, written_bytes
         size_t index_buffer_bytes, output_buffer_bytes
     int b2_exec_available()
+    int b2_signed_ddof_available()
     int b2_exec_mean_available()
     int b2_exec_scan_available()
     int b2_exec_streamed_reductions_available()
@@ -173,6 +174,10 @@ def _b2nd_exec_mean_available():
 
 def _b2nd_exec_integer_mean_available():
     return b2_exec_mean_available() >= 2
+
+
+def _b2nd_exec_signed_ddof_available():
+    return bool(b2_signed_ddof_available())
 
 
 def _b2nd_exec_masked_integer_mean_available():

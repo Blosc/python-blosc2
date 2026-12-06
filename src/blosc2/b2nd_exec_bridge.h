@@ -176,9 +176,14 @@ typedef struct {
 #ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"
 #endif
+#ifdef B2ND_EXEC_SIGNED_DDOF_API
+#define b2_signed_ddof_available() b2nd_exec_available()
+#else
+#define b2_signed_ddof_available() 0
+#endif
 #ifdef B2ND_ARGSORT_API
 typedef b2nd_exec_dtype_t b2_sort_dtype;
-#define b2_sort_available() 1
+#define b2_sort_available() b2nd_exec_available()
 #define b2_sort_indices b2nd_argsort
 #else
 typedef int b2_sort_dtype;

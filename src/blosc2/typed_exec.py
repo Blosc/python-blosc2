@@ -135,7 +135,7 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
             raise TypedGraphNotAdmitted
         axes = tuple(node["axes"])
     ddof = float(node.get("ddof", 0.0))
-    if not math.isfinite(ddof) or ddof < 0.0:
+    if not math.isfinite(ddof) or (ddof < 0 and not blosc2_ext._b2nd_exec_signed_ddof_available()):
         raise TypedGraphNotAdmitted
     if op not in {"var", "std"} and ddof != 0.0:
         raise TypedGraphNotAdmitted

@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`f6183452e77743f6ed0190ff2d2ec5578ac9ee97`, paired with miniexpr
-`097742d4aea0edd69d7b4da009e4b502acc83e32`. Python pins both revisions.
+`444bb9b80bf3a97b330fd76043446a3419f49d64`, paired with miniexpr
+`c72ecf0f9653855649a873dc585c40d7064be9d3`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -157,3 +157,26 @@ directly for native statistics. Reductions and scans can prepare C plans for
 the supported compiler and math policies, with the effective policy in the cache
 key. Custom compiler options and unsupported dtype/policy combinations retain
 compatibility routes.
+
+## Selection, ordering and statistics checkpoint
+
+A fixed-width field reader caches one decoded chunk. A single-source numeric
+map or statistic can use it for basic slices, including reversed axes and
+padded chunks. Scans apply indexing to the accumulated result. Two-arm
+elementwise selection can enter typed evaluation. Variable-length predicates,
+multiple sliced sources and unsupported expression signatures retain the
+existing evaluation routes.
+
+Ordering refines numeric keys stably in miniexpr. C-Blosc2 reads the fields
+and enforces the scratch budget. The bindings preserve index precedence,
+the implicit record tie breakers of argsort, and the named-key stability of
+sort. Floating arange and linspace can use C affine construction with the
+default interpreter policy. Integer ramps, eye and explicit compiler policies
+continue through their existing constructors.
+
+Finite negative ddof is eligible for native moments over nonempty reduction
+domains. Zero denominators and empty reductions retain the Python warning
+and exception behavior. Complex means/scans and floating-to-integer means
+still need native conversion and warning contracts. Local comparisons confirm
+that nonfinite float conversion depends on the platform and accumulator width.
+The calibrated performance gate remains open for these families.

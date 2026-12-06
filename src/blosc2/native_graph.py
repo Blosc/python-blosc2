@@ -1589,7 +1589,9 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
             return None
         if (
             not isinstance(ddof, (int, float, np.integer, np.floating))
-            or not 0 <= ddof < math.prod(shape[a] for a in axes) <= 2**53
+            or not math.isfinite(ddof)
+            or (ddof < 0 and not blosc2.blosc2_ext._b2nd_exec_signed_ddof_available())
+            or not max(0, ddof) < math.prod(shape[a] for a in axes) <= 2**53
         ):
             return None
         if dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")):
@@ -1623,7 +1625,9 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
             fp_accuracy or policy["fp_accuracy"],
             options.get("math_backend", policy["math_backend"]),
         )
-        schedule = plan.specialize({name: (owner.dtype, tuple(shape))}, tile_items=0)
+        if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
+            return None
+        schedule = plan.specialize({name: (owner.dtype, shape)}, tile_items=0)
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
@@ -1632,7 +1636,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         return None
     if not operation and schedule.info()["dtype"] != expr.dtype:
         return None
-    result = blosc2.blosc2_ext._execute_field_schedule(schedule, owner, None, name, (geometry, tuple(shape)))
+    result = blosc2.blosc2_ext._execute_field_schedule(schedule, owner, None, name, (geometry, shape))
     if result is None:
         return None
     values, expr._native_execution_report = result
@@ -1646,8 +1650,11 @@ def count_nonzero_field_if_eligible(field, axis):
 
     from .resident_execution import typed_storage_inputs_eligible
 
+    policy = blosc2.jit_config.execution_options()
     if (
-        field.dtype.kind not in "biuf"
+        policy["jit_backend"] not in {None, "cc", "tcc"}
+        or any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+        or field.dtype.kind not in "biuf"
         or field.dtype.itemsize not in (1, 2, 4, 8)
         or (field.dtype.kind == "f" and field.dtype.itemsize < 4)
         or not field.dtype.isnative
@@ -1665,7 +1672,6 @@ def count_nonzero_field_if_eligible(field, axis):
     adapter = GraphAdapter({}, input_dtypes={"x": field.dtype})
     mapped = adapter.visit(ast.parse("x != 0", mode="eval").body)
     root = adapter.reduction("sum", mapped, {"axis": axis, "dtype": np.intp})
-    policy = blosc2.jit_config.execution_options()
     try:
         plan = _compile_reduction_plan(
             adapter,
@@ -1676,6 +1682,10 @@ def count_nonzero_field_if_eligible(field, axis):
             policy["math_backend"],
         )
         schedule = plan.specialize({"x": (field.dtype, field.shape)}, tile_items=0)
+    except blosc2.MenudetError as error:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
+            raise
+        return None
     except NotImplementedError:
         return None
     result = blosc2.blosc2_ext._execute_field_schedule(schedule, field.ndarr, field.field)
@@ -1761,7 +1771,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         or getattr(expr, "_eval_kwargs", None) is not None
         or not isinstance(ddof, (int, float, np.integer, np.floating))
         or not math.isfinite(ddof)
-        or ddof < 0
+        or (ddof < 0 and not blosc2.blosc2_ext._b2nd_exec_signed_ddof_available())
         or not _native_first_syntax(expr.expression)
         or not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
         or not any(type(value) in (np.ndarray, blosc2.NDArray) for value in expr.operands.values())
@@ -1772,7 +1782,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         {a % expr.ndim for a in axes}
     ) != len(axes):
         return None
-    if not ddof < math.prod(expr.shape[a] for a in axes) <= 2**53:
+    if not max(0, ddof) < math.prod(expr.shape[a] for a in axes) <= 2**53:
         return None
     from .resident_execution import typed_storage_inputs_eligible
 
