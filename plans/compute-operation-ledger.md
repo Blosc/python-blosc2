@@ -44,8 +44,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`d61b65aa6dbd48e01b5d2b4935406a49e3dec52c`, paired with miniexpr
-`33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
+`b82ae290ecdaf20e6ed1dfd717274c2d95b43694`, paired with miniexpr
+`7b5e5c36143e792a9ed59aede8e18646685202c3`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -112,3 +112,11 @@ Typed compressed bindings hold the existing ordered handle locks across native
 admission and execution, including the destination. This prevents concurrent
 slice reads from exposing transient decoder postfilters to the executor.
 Numerical callbacks and their compatibility contracts remain unchanged.
+
+The miniexpr vector arithmetic bridge now admits value-preserving integer
+widening of direct input lanes. Mixed signed/unsigned maps can use bounded vector
+casts and arithmetic; computed conversions and wrapped inner expressions retain
+their original evaluation widths. Native tests compare JIT and interpreter
+results, masks, boundary values and strip tails. The private JIT bridge ABI/cache
+identity is incremented with the added conversion entry. Calibrated performance
+acceptance and the remaining operation-family migrations are still open.
