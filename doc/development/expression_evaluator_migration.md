@@ -74,6 +74,9 @@ including compressed inputs, explicit axes, initial identities and strided NumPy
 outputs. NumPy `cumsum`/`cumprod` aliases preserve flattening when axis is omitted.
 Expression construction uses metadata without running the scan. Native execution
 preserves ordered prefix arithmetic; independent axis groups may use multiple
-workers. Complex inputs, configured execution policies and large compressed
-output staging retain compatibility paths while qualification continues. Explicit
-scan dtype is now honored by those compatibility paths as well.
+workers. Large one-dimensional compressed destinations stream through bounded
+native chunk buffers. They use a private serial compressor and can retain
+completed chunks after a later failure; execution is never replayed. Complex
+inputs, configured policies, destination postfilters and larger higher-dimensional
+outputs retain observable compatibility paths while qualification continues.
+Explicit scan dtype is now honored by compatibility paths as well.

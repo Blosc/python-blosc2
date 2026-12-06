@@ -92,7 +92,7 @@ def test_scan_empty_domain(stored, include_initial, monkeypatch):
 def test_scan_failure_is_not_replayed(monkeypatch):
     values = np.arange(17, dtype=np.int32)
     expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(values)})
-    output = np.empty(17, dtype=np.int64)
+    output = np.empty(17, dtype=np.cumsum(values + 1).dtype)
     calls = []
 
     def failure(schedule, inputs, **kwargs):
@@ -191,3 +191,78 @@ def test_scan_expression_indexes_result_after_one_native_request(monkeypatch):
     assert expr[3] == np.cumsum(values)[3]
     with pytest.raises(IndexError):
         expr[:, :]
+
+
+@pytest.mark.skipif(
+    not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
+    reason="requires bounded compressed reduction output",
+)
+@pytest.mark.parametrize("stored", [False, True])
+def test_scan_streams_compressed_destination_within_budget(monkeypatch, stored):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    values = np.arange(8193, dtype=np.int16) % 3
+    source = blosc2.asarray(values, chunks=(511,), blocks=(73,)) if stored else values
+    expr = blosc2.lazyexpr("x + 1", {"x": source})
+    prefix = np.cumsum(values + 1)
+    output = blosc2.empty((8194,), dtype=prefix.dtype, chunks=(257,), blocks=(17,))
+    calls = []
+    execute = TypedGraphSchedule.execute_arrays
+
+    def bounded(schedule, inputs, **kwargs):
+        calls.append(True)
+        kwargs["max_gather_bytes"] = 32768
+        return execute(schedule, inputs, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Compressed scan output entered a Python numerical evaluator")
+
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", bounded)
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    assert expr.cumulative_sum(include_initial=True, out=output) is output
+    np.testing.assert_array_equal(output[:], np.concatenate((np.zeros(1, dtype=prefix.dtype), prefix)))
+    assert calls == [True]
+    assert expr._native_execution_report["tasks"] == 1
+    assert expr._native_execution_report["output_buffer_bytes"] <= 32768 < output.nbytes
+
+
+@pytest.mark.skipif(
+    not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
+    reason="requires destination callback admission checks",
+)
+def test_scan_destination_postfilter_retains_callback_contract():
+    values = np.arange(17, dtype=np.int64)
+    output = blosc2.empty_like(blosc2.asarray(values), dparams={"nthreads": 1})
+
+    @output.schunk.postfilter(np.int64, np.int64)
+    def add_one(inputs, result, offset):
+        result[:] = inputs + 1
+
+    expr = blosc2.lazyexpr("x", {"x": values})
+    assert expr.cumulative_sum(out=output) is output
+    np.testing.assert_array_equal(output[:], np.cumsum(values) + 1)
+    assert expr._native_execution_report["route"] == "compatibility-python-scan"
+
+
+@pytest.mark.heavy
+@pytest.mark.skipif(
+    blosc2.IS_WASM
+    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
+    reason="large compressed-output budget qualification requires a native host",
+)
+def test_scan_destination_exceeds_default_staging_budget(monkeypatch):
+    dtype = np.cumsum(np.zeros(0, dtype=np.int16)).dtype
+    count = 64 * 1024**2 // dtype.itemsize + 1
+    source = blosc2.zeros((count,), dtype=np.int16, chunks=(65536,), blocks=(8192,))
+    output = blosc2.empty((count,), dtype=dtype, chunks=(65536,), blocks=(8192,))
+    expr = blosc2.lazyexpr("x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Large compressed scan entered a Python numerical evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    assert expr.cumulative_sum(out=output) is output
+    assert output[0] == output[count // 2] == output[-1] == 0
+    report = expr._native_execution_report
+    assert report["tasks"] == 1
+    assert report["output_buffer_bytes"] <= 64 * 1024**2 < output.nbytes

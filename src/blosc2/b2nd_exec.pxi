@@ -105,6 +105,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_available()
     int b2_exec_mean_available()
     int b2_exec_scan_available()
+    int b2_exec_streamed_reductions_available()
     int b2_exec_masked_statistics_available()
     int b2_exec_automatic_schedule_available()
     int b2_exec_strided_storage_output_available()
@@ -159,6 +160,10 @@ def _b2nd_exec_mean_available():
 
 def _b2nd_exec_scan_available():
     return bool(b2_exec_scan_available())
+
+
+def _b2nd_exec_streamed_reductions_available():
+    return bool(b2_exec_streamed_reductions_available())
 
 
 def _b2nd_exec_masked_statistics_available():

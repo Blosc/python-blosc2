@@ -5166,7 +5166,9 @@ class LazyExpr(LazyArray):
         }
         if self.ndim != 1 and axis is None:
             raise ValueError("axis must be specified for cumulative_sum of non-1D array.")
-        return self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
+        result = self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
+        self._native_execution_report = {"route": "compatibility-python-scan", "tasks": 1}
+        return result
 
     def cumulative_prod(
         self,
@@ -5195,7 +5197,9 @@ class LazyExpr(LazyArray):
         }
         if self.ndim != 1 and axis is None:
             raise ValueError("axis must be specified for cumulative_prod of non-1D array.")
-        return self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
+        result = self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
+        self._native_execution_report = {"route": "compatibility-python-scan", "tasks": 1}
+        return result
 
     @expression_method
     def cumsum(self, axis=None, dtype=None, out=None):

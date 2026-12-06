@@ -44,7 +44,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`b82ae290ecdaf20e6ed1dfd717274c2d95b43694`, paired with miniexpr
+`8e9e418566ca01aa7737ac9c334f9c826291814c`, paired with miniexpr
 `7b5e5c36143e792a9ed59aede8e18646685202c3`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -83,10 +83,12 @@ checks retain operand rank without reading compressed values.
 
 Compressed statistical destinations are admitted from source/destination metadata
 before execution. C stages the reduced result within the configured output budget
-and writes the compressed destination after a successful reduction. The binding
-reports those output bytes; larger results retain compatibility dispatch before
-any numerical work begins. Streaming arbitrarily large grouped destinations
-without staging the entire reduced result remains open.
+and writes the compressed destination after a successful reduction. Larger
+one-dimensional outputs now use a bounded ordered native writer when its physical
+and encoded chunk buffers fit the output budget. C retains prefix state and owns
+a private serial compressor; destination contexts stay unchanged. Higher-dimensional
+large outputs and callback sources retain compatibility dispatch before execution.
+Streaming those remaining destinations without full-result staging remains open.
 
 Centered moments use the native double-precision state before casting to the
 requested floating output dtype. This improves cancellation behavior and can
@@ -120,3 +122,11 @@ their original evaluation widths. Native tests compare JIT and interpreter
 results, masks, boundary values and strip tails. The private JIT bridge ABI/cache
 identity is incremented with the added conversion entry. Calibrated performance
 acceptance and the remaining operation-family migrations are still open.
+
+The bounded writer is exercised with resident/compressed sources, persistent
+outputs, padded chunks, budget rejection, alias rejection and late decode errors
+after partial writes. Normal and ASan/UBSan installed public clients pass. The
+binding test also crosses the real default 64 MiB staging threshold without
+entering Python evaluation. Destination postfilters retain their Python callback
+contract through observable compatibility dispatch. Cumulative compatibility
+routes now publish `compatibility-python-scan` rather than concealing fallback.

@@ -180,6 +180,14 @@ static int b2_exec_scan_available(void) {
 #endif
 }
 
+static int b2_exec_streamed_reductions_available(void) {
+#ifdef B2ND_EXEC_STREAMED_REDUCTIONS_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
 static int b2_exec_masked_statistics_available(void) {
 #ifdef B2ND_EXEC_MASKED_STATISTICS_API
     return b2_exec_available();
@@ -1042,6 +1050,7 @@ static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
 static int b2_exec_available(void) { return 0; }
 static int b2_exec_mean_available(void) { return 0; }
 static int b2_exec_scan_available(void) { return 0; }
+static int b2_exec_streamed_reductions_available(void) { return 0; }
 static int b2_exec_masked_statistics_available(void) { return 0; }
 static int b2_exec_automatic_schedule_available(void) { return 0; }
 static int b2_exec_strided_storage_output_available(void) { return 0; }
