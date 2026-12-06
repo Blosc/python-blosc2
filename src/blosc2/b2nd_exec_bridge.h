@@ -49,6 +49,7 @@ typedef struct {
     double ddof;
     char function[32];
     int has_where, where;
+    int include_initial;
 } b2_exec_node;
 
 typedef struct {
@@ -165,6 +166,14 @@ static int b2_exec_available(void) {
 
 static int b2_exec_mean_available(void) {
 #ifdef B2ND_EXEC_MEAN_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
+static int b2_exec_scan_available(void) {
+#ifdef B2ND_EXEC_SCAN_API
     return b2_exec_available();
 #else
     return 0;
@@ -314,6 +323,14 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
             memcpy(native[i].axes, nodes[i].axes, nodes[i].naxes * sizeof(int));
         }
         native[i].keepdims = nodes[i].keepdims != 0;
+#ifdef B2ND_EXEC_SCAN_API
+        native[i].include_initial = nodes[i].include_initial != 0;
+#else
+        if (nodes[i].include_initial || nodes[i].op == 40 || nodes[i].op == 41) {
+            free(native);
+            return ME_ERR_UNSUPPORTED;
+        }
+#endif
         native[i].has_initial = nodes[i].has_initial != 0;
         native[i].initial_dtype = (b2nd_exec_dtype_t)nodes[i].initial_dtype;
         native[i].initial_category = nodes[i].initial_weak
@@ -1024,6 +1041,7 @@ static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
 }
 static int b2_exec_available(void) { return 0; }
 static int b2_exec_mean_available(void) { return 0; }
+static int b2_exec_scan_available(void) { return 0; }
 static int b2_exec_masked_statistics_available(void) { return 0; }
 static int b2_exec_automatic_schedule_available(void) { return 0; }
 static int b2_exec_strided_storage_output_available(void) { return 0; }

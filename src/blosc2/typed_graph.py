@@ -197,7 +197,21 @@ _JSON_BINARY_OPS = {
     "or": "or",
 }
 _JSON_UNARY_OPS = {"neg": "-", "pos": "+", "invert": "~", "not": "not "}
-_REDUCER_OPS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
+_REDUCER_OPS = {
+    "min",
+    "sum",
+    "prod",
+    "max",
+    "any",
+    "all",
+    "argmin",
+    "argmax",
+    "var",
+    "std",
+    "mean",
+    "cumulative_sum",
+    "cumulative_prod",
+}
 
 
 def _clean_graph_nodes(nodes):
@@ -419,7 +433,7 @@ def _analyze_graph_stages(nodes, root, allow_where):
         if len(node) > 13:
             uses[node[13]] += 1
     staged = any(
-        i != root and (6 <= node[0] <= 15 or node[0] == 39 or (node[3] and uses[i] > 1))
+        i != root and (6 <= node[0] <= 15 or 39 <= node[0] <= 41 or (node[3] and uses[i] > 1))
         for i, node in enumerate(nodes)
     )
     if not allow_where and not staged and any(len(node) > 13 for node in nodes):

@@ -68,3 +68,12 @@ they are not interchangeable with typed-route storage-contract tests.
 The implementation inventory, retirement stages, and acceptance criteria are in
 `plans/migrate-typed-expression-evaluator.md` in the repository. Historical
 implementation evidence remains in `plans/retire-uniform-expression-evaluator.md`.
+
+Eligible real cumulative sums and products now submit one native C-Blosc2 request,
+including compressed inputs, explicit axes, initial identities and strided NumPy
+outputs. NumPy `cumsum`/`cumprod` aliases preserve flattening when axis is omitted.
+Expression construction uses metadata without running the scan. Native execution
+preserves ordered prefix arithmetic; independent axis groups may use multiple
+workers. Complex inputs, configured execution policies and large compressed
+output staging retain compatibility paths while qualification continues. Explicit
+scan dtype is now honored by those compatibility paths as well.

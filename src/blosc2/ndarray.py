@@ -4063,6 +4063,14 @@ class NDOuterIterator:
 class NDArray(blosc2_ext.NDArray, Operand):
     """Compressed, chunked N-dimensional array with NumPy-like indexing."""
 
+    def cumsum(self, axis=None, dtype=None, out=None):
+        """Return a NumPy-compatible prefix sum, flattening when axis is None."""
+        return blosc2.LazyExpr((self, None, None)).cumsum(axis=axis, dtype=dtype, out=out)
+
+    def cumprod(self, axis=None, dtype=None, out=None):
+        """Return a NumPy-compatible prefix product, flattening when axis is None."""
+        return blosc2.LazyExpr((self, None, None)).cumprod(axis=axis, dtype=dtype, out=out)
+
     def __init__(self, **kwargs):
         schunk_kwargs = {"_schunk": kwargs["_schunk"], "_is_view": True}
         mode = kwargs.pop("mode", None)

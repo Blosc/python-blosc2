@@ -11,7 +11,7 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `mean`; methods and expression calls | Real expressions use appended C MEAN nodes and native sum/count finalization, including Boolean array masks; expression masks, complex and integer dtype overrides retain decomposition | `B2ND_OP_MEAN` / `B2ND_REDUCTION_MEAN`, with capability discovery; qualify remaining options and delete decomposition |
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit NumPy destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; partial reads, unsupported dtypes and policy overrides retain compatibility |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs/resident kernels where admitted; `chunked_eval`, `fast_eval`, NumPy and NumExpr compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and selection pushdown |
-| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | `ndarray.py` and NDArray methods delegate to LazyExpr cumulative methods; `reduce_slices` runs Python chunk loops and NumPy scans, including `include_initial` | Native scan nodes and prefix state, axes and storage traversal still required |
+| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs; complex and configured policies retain compatibility | Appended native scan nodes; qualify remaining dtypes/policies, streaming large compressed destinations and performance before deleting `reduce_slices` scan loops |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering or NumPy stable argsort in `ndarray.py` | Native sort/index-producing API preserving structured field order and stable ties |
 | `empty`, `zeros`, `ones`, `full`, `arange`, `linspace`, like variants | Mixed constructor bindings and Python setup in `ndarray.py` | Audit Cython and bundled helpers; close each constructor separately |
 | `matmul`, `tensordot`, `vecdot` and related linalg operations | Python chunk loops and NumPy kernels remain in `linalg.py` | C-owned planning, bounded storage, kernel dispatch and merging |
@@ -43,8 +43,8 @@ floating environment, preventing speculative operations from producing spurious
 exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
-The first native checkpoint is C-Blosc2
-`1c6411fe9a6bd7e33dde168ba8030990027dc824`, paired with miniexpr
+The current native checkpoint is C-Blosc2
+`d61b65aa6dbd48e01b5d2b4935406a49e3dec52c`, paired with miniexpr
 `33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c`. Python pins that C revision.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -99,3 +99,16 @@ The existing prototype patch, base SHA and digest were archived outside the
 repository before edits. Raw timing samples and test logs also remain outside
 the repository. Local interleaved timing is observational, not the plan's
 independent-wheel, direct-C, calibrated performance qualification.
+
+Ordered prefix sums and products now use appended public scan nodes. C traverses
+resident or compressed inputs in bounded tiles, preserves the first value's bits,
+and schedules independent axis groups. No-axis native scans flatten C order;
+the wrapper retains Array API axis requirements and NumPy alias flattening.
+Expression metadata capture does not execute scans. Exact resident in-place
+bindings need no result staging; other aliases retain bounded staging. Explicit
+scan dtype now survives the compatibility evaluator's output normalization.
+
+Typed compressed bindings hold the existing ordered handle locks across native
+admission and execution, including the destination. This prevents concurrent
+slice reads from exposing transient decoder postfilters to the executor.
+Numerical callbacks and their compatibility contracts remain unchanged.

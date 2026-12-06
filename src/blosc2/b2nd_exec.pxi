@@ -26,6 +26,7 @@ cdef extern from "b2nd_exec_bridge.h":
         double ddof
         char function[32]
         int has_where, where
+        int include_initial
     ctypedef struct b2_exec_meta:
         int dtype, ndim
         size_t itemsize
@@ -103,6 +104,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t index_buffer_bytes, output_buffer_bytes
     int b2_exec_available()
     int b2_exec_mean_available()
+    int b2_exec_scan_available()
     int b2_exec_masked_statistics_available()
     int b2_exec_automatic_schedule_available()
     int b2_exec_strided_storage_output_available()
@@ -153,6 +155,10 @@ def _b2nd_exec_available():
 
 def _b2nd_exec_mean_available():
     return bool(b2_exec_mean_available())
+
+
+def _b2nd_exec_scan_available():
+    return bool(b2_exec_scan_available())
 
 
 def _b2nd_exec_masked_statistics_available():
@@ -513,7 +519,7 @@ cdef class _TypedExecPlan:
         memset(native, 0, sizeof(native))
         memset(&error, 0, sizeof(error))
         for i, node in enumerate(nodes):
-            if node.keys() - {
+            if (node.keys() - {
                 "op",
                 "dtype",
                 "slot",
@@ -528,7 +534,8 @@ cdef class _TypedExecPlan:
                 "ddof",
                 "function",
                 "where",
-            }:
+                "include_initial",
+            } or type(node.get("include_initial", False)) is not bool):
                 raise ValueError("Unsupported typed node field")
             native[i].op = node["op"]
             if node.get("where") is not None:
@@ -562,6 +569,7 @@ cdef class _TypedExecPlan:
                 for j, axis in enumerate(axes):
                     native[i].axes[j] = axis
             native[i].keepdims = bool(node.get("keepdims", False))
+            native[i].include_initial = bool(node.get("include_initial", False))
             if "initial_dtype" in node and node["initial_dtype"] is not None:
                 init_dtype = np.dtype(node["initial_dtype"])
                 if not init_dtype.isnative:
@@ -769,7 +777,8 @@ cdef class _TypedExecPlan:
                 "initial": bool(self._info.has_initial),
                 "where": bool(self._info.has_where),
                 "reducer": {0: None, 1: "sum", 2: "prod", 3: "min", 4: "max", 5: "any",
-                            6: "all"}.get(self._info.reducer, "unknown")}
+                            6: "all", 7: "argmin", 8: "argmax", 9: "var", 10: "std", 11: "mean",
+                            12: "cumulative_sum", 13: "cumulative_prod"}.get(self._info.reducer, "unknown")}
 
     def specialize(self, inputs, size_t tile_items=1024, size_t max_mapped_bytes=65536,
                    bint pairwise_sum=False, size_t intermediate_budget=67108864):
@@ -884,12 +893,14 @@ cdef class _TypedExecSchedule:
         cdef int rc, admitted = 0
         cdef size_t count = len(inputs)
         check_access_mode(out.schunk.urlpath, out.schunk.mode)
-        bindings = self._bind_array_inputs(inputs, arrays, views)
-        cdef bint has_views = bindings[2]
-        memset(&error, 0, sizeof(error))
-        with nogil:
-            rc = b2_exec_admit_array_output(self._schedule, arrays, views if has_views else NULL,
-                                              count, <void *>out.array, &admitted, &error)
+        cdef bint has_views
+        with HandleLocks((*inputs, out)):
+            bindings = self._bind_array_inputs(inputs, arrays, views)
+            has_views = bindings[2]
+            memset(&error, 0, sizeof(error))
+            with nogil:
+                rc = b2_exec_admit_array_output(self._schedule, arrays, views if has_views else NULL,
+                                                  count, <void *>out.array, &admitted, &error)
         if rc:
             raise_exec_error(rc, &error)
         return bool(admitted)
@@ -919,37 +930,38 @@ cdef class _TypedExecSchedule:
                 raise ValueError("max_worker_scratch must be a non-negative integer")
             has_budget = 1
             budget = <size_t>max_worker_scratch
-        bindings = self._bind_array_inputs(inputs, arrays, views)
-        has_views = bindings[2]
-        shape = tuple(self._info.output_shape[i] for i in range(self._info.output_ndim))
-        dtype = _numpy_dtype_from_me_dtype(<me_dtype>self._info.dtype)
-        memset(&report, 0, sizeof(report))
-        memset(&error, 0, sizeof(error))
-        if isinstance(out, NDArray):
-            check_access_mode(out.schunk.urlpath, out.schunk.mode)
-            sink_owner = out
-            route = "c-blosc2-typed-storage-sink"
-            with nogil:
-                rc = b2_exec_execute_to_array(
-                    self._schedule, arrays, views if has_views else NULL, count,
-                    <void *>(<NDArray>out).array, raise_mask, max_decode_bytes, max_gather_bytes,
-                    workers, has_budget, budget, &report, &error)
-            result = out
-        else:
-            route = "c-blosc2-typed-storage"
-            if out is None:
-                output = np.empty(shape, dtype=dtype)
+        with HandleLocks((*inputs, out)):
+            bindings = self._bind_array_inputs(inputs, arrays, views)
+            has_views = bindings[2]
+            shape = tuple(self._info.output_shape[i] for i in range(self._info.output_ndim))
+            dtype = _numpy_dtype_from_me_dtype(<me_dtype>self._info.dtype)
+            memset(&report, 0, sizeof(report))
+            memset(&error, 0, sizeof(error))
+            if isinstance(out, NDArray):
+                check_access_mode(out.schunk.urlpath, out.schunk.mode)
+                sink_owner = out
+                route = "c-blosc2-typed-storage-sink"
+                with nogil:
+                    rc = b2_exec_execute_to_array(
+                        self._schedule, arrays, views if has_views else NULL, count,
+                        <void *>(<NDArray>out).array, raise_mask, max_decode_bytes, max_gather_bytes,
+                        workers, has_budget, budget, &report, &error)
+                result = out
             else:
-                if type(out) is not np.ndarray or out.shape != shape or out.dtype != dtype:
-                    raise ValueError("Typed storage output dtype/shape mismatch")
-                output = out
-            owner = typed_output_view_binding(output, &output_view)
-            with nogil:
-                rc = b2_exec_execute_arrays(
-                    self._schedule, arrays, views if has_views else NULL, count,
-                    &output_view, raise_mask,
-                    max_decode_bytes, max_gather_bytes, workers, has_budget, budget, &report, &error)
-            result = output
+                route = "c-blosc2-typed-storage"
+                if out is None:
+                    output = np.empty(shape, dtype=dtype)
+                else:
+                    if type(out) is not np.ndarray or out.shape != shape or out.dtype != dtype:
+                        raise ValueError("Typed storage output dtype/shape mismatch")
+                    output = out
+                owner = typed_output_view_binding(output, &output_view)
+                with nogil:
+                    rc = b2_exec_execute_arrays(
+                        self._schedule, arrays, views if has_views else NULL, count,
+                        &output_view, raise_mask,
+                        max_decode_bytes, max_gather_bytes, workers, has_budget, budget, &report, &error)
+                result = output
         if rc:
             raise _typed_exec_error(
                 rc, (<bytes>error.message).decode("utf-8", "replace"),

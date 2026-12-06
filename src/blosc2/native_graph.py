@@ -10,6 +10,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import operator
 import os
 import struct
 import sys
@@ -22,7 +23,11 @@ import numpy as np
 
 from .expression_graph import _NUMPY_VALUE_PROMOTION, expression_syntax, parse_expression, validate_operands
 
-REDUCERS = {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax"}
+SCAN_ALIASES = {"cumsum": "cumulative_sum", "cumprod": "cumulative_prod"}
+SCAN_OPERATIONS = {"cumulative_sum", "cumulative_prod"}
+REDUCERS = (
+    {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax"} | SCAN_OPERATIONS | SCAN_ALIASES.keys()
+)
 PARALLEL_GRAPH_REDUCERS = {"sum", "min", "max", "any", "all"}
 TRUTH_GRAPH_REDUCERS = {"any", "all"}
 # Non-sum operators that reduce straight from decoded block buffers.
@@ -122,7 +127,7 @@ NATIVE_ELEMENTWISE_CALLS = {
 }
 
 
-def _native_first_operand(value):
+def _native_first_operand(value, *, allow_empty=False):
     import blosc2
 
     if type(value) in (np.ndarray, blosc2.NDArray) or isinstance(value, np.generic):
@@ -134,7 +139,7 @@ def _native_first_operand(value):
         ):
             return False
         if type(value) in (np.ndarray, blosc2.NDArray):
-            return bool(value.size)
+            return bool(value.size) or allow_empty
     elif type(value) not in (bool, int, float):
         return False
     if type(value) is int and not -(1 << 63) <= value < (1 << 63):
@@ -189,8 +194,14 @@ def _native_first_syntax(expression, *, reduction_only=False):  # noqa: C901 -- 
         reducers = PARALLEL_GRAPH_REDUCERS if reduction_only else REDUCERS
         if isinstance(call.func, ast.Name) and call.func.id in reducers and len(call.args) == 1:
             value = call.args[0]
-        elif isinstance(call.func, ast.Attribute) and call.func.attr in reducers and not call.args:
-            value = call.func.value
+        elif isinstance(call.func, ast.Attribute) and call.func.attr in reducers:
+            qualified = isinstance(call.func.value, ast.Name) and call.func.value.id in {"np", "numpy"}
+            if qualified and len(call.args) == 1:
+                value = call.args[0]
+            elif not qualified and not call.args:
+                value = call.func.value
+            else:
+                return False
         elif (
             isinstance(call.func, ast.Name)
             and call.func.id in NATIVE_ELEMENTWISE_CALLS
@@ -201,7 +212,10 @@ def _native_first_syntax(expression, *, reduction_only=False):  # noqa: C901 -- 
             return False
         seen = set()
         for keyword in call.keywords:
-            if keyword.arg not in {"axis", "keepdims", "dtype", "initial"} or keyword.arg in seen:
+            if (
+                keyword.arg not in {"axis", "keepdims", "dtype", "initial", "include_initial"}
+                or keyword.arg in seen
+            ):
                 return False
             seen.add(keyword.arg)
             try:
@@ -751,6 +765,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         and node.id not in expr.operands
         and node.id not in REDUCERS
         and node.id not in NATIVE_ELEMENTWISE_CALLS
+        and node.id not in {"np", "numpy"}
         for node in ast.walk(ast.parse(expr.expression, mode="eval"))
     ):
         return None
@@ -764,7 +779,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         )
         if not native_weak_scalars_eligible(prepared[0], expr.expression, expr.operands):
             return None
-        if prepared[2] and selection:
+        if prepared[2] and selection and prepared[0].reduction_info()["op"] not in SCAN_OPERATIONS:
             return None
         if output is not None and prepared[2] and compressed and not native_schedule:
             return None
@@ -777,6 +792,13 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         schedule = prepared[0].specialize(
             {name: (value.dtype, value.shape) for name, value in prepared[1].items()}
         )
+        if (
+            prepared[2]
+            and prepared[0].reduction_info()["op"] in SCAN_OPERATIONS
+            and blosc2.IS_WASM
+            and schedule.info()["dtype"].kind == "f"
+        ):
+            return None  # Preserve NumPy warning policy without native floating exception support.
         if output is not None and (
             output.shape != schedule.info()["shape"]
             or output.dtype != schedule.info()["dtype"]
@@ -1481,6 +1503,113 @@ def compute_native_statistics_if_eligible(
     return result
 
 
+def compute_native_scan_if_eligible(
+    expr, *, operation, axis, include_initial, fp_accuracy, execution_kwargs, flatten=False
+):
+    """Submit the mapped domain and its prefix state as one native request."""
+    import blosc2
+
+    from .lazyexpr import _jit_from_env
+    from .resident_execution import typed_storage_inputs_eligible
+    from .typed_exec import TYPED_RESIDENT_DTYPES
+
+    policy = blosc2.jit_config.execution_options()
+    options = dict(execution_kwargs)
+    dtype, output = options.pop("dtype", None), options.pop("out", None)
+    jit, backend = _jit_from_env(
+        options.pop("jit", policy["jit"]), options.pop("jit_backend", policy["jit_backend"])
+    )
+    if (
+        _NUMPY_VALUE_PROMOTION
+        or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
+        or type(expr) is not blosc2.LazyExpr
+        or expr.dtype.kind not in "biuf"
+        or not (0 if flatten else 1) <= expr.ndim <= 16
+        or (
+            blosc2.IS_WASM
+            and (expr.dtype.kind == "f" or (dtype is not None and np.dtype(dtype).kind == "f"))
+        )
+        or options.pop("_require_native", None) is False
+        or options
+        or backend is not None
+        or fp_accuracy is not None
+        or policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT
+        or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
+        or getattr(expr, "_eval_kwargs", None) is not None
+        or not _native_first_syntax(expr.expression)
+        or not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
+    ):
+        return None
+    if axis is None and expr.ndim != 1 and not flatten:
+        return None
+    try:
+        axis = None if axis is None and flatten else 0 if axis is None else operator.index(axis)
+    except TypeError:
+        return None
+    if axis is not None and not -expr.ndim <= axis < expr.ndim:
+        raise np.exceptions.AxisError(axis, expr.ndim)
+    if dtype is not None and (
+        np.dtype(dtype).name not in TYPED_RESIDENT_DTYPES or not np.dtype(dtype).isnative
+    ):
+        return None
+    if (
+        dtype is None
+        and np.dtype(np.intp).itemsize == 4
+        and expr.dtype.kind in "biu"
+        and expr.dtype.itemsize < 8
+    ):
+        dtype = "uint32" if expr.dtype.kind == "u" else "int32"
+    if not typed_storage_inputs_eligible(
+        {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
+    ):
+        return None
+    adapter = GraphAdapter(expr.operands)
+    tree = ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval")
+    try:
+        root = adapter.visit(tree.body)
+        root = adapter.add(
+            operation,
+            args=[root],
+            axes=None if axis is None else [axis],
+            keepdims=False,
+            initial=None,
+            where=None,
+            dtype="auto" if dtype is None else np.dtype(dtype).name,
+            include_initial=bool(include_initial),
+        )
+        plan = compile_plan(
+            json.dumps(_graph_document(adapter, root), sort_keys=True, separators=(",", ":")), jit
+        )
+        if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
+            return None
+        schedule = plan.specialize(
+            {name: (value.dtype, value.shape) for name, value in adapter.arrays.items()}, 0
+        )
+    except NotImplementedError:
+        return None
+    except blosc2.MenudetError as error:
+        if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
+            raise
+        return None
+    if output is not None and (
+        type(output) not in (np.ndarray, blosc2.NDArray)
+        or output.shape != schedule.info()["shape"]
+        or output.dtype != schedule.info()["dtype"]
+        or (type(output) is blosc2.NDArray and not schedule.admit_array_output(adapter.arrays, output))
+    ):
+        return None
+    if (
+        output is None
+        and math.prod(schedule.info()["shape"]) * schedule.info()["dtype"].itemsize
+        > 4 * blosc2.MAX_FAST_PATH_SIZE
+    ):
+        return None
+    expr.__dict__.pop("_native_execution_report", None)
+    return compute_native_graph(
+        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=output
+    )
+
+
 def _translate_statistical_fp_flags(flags, operation):
     numpy_flags = ((flags & 1) << 3) | ((flags & 14) >> 1)
     for bit, category, message in (
@@ -2002,7 +2131,11 @@ def _native_text_expression(expression):
         if (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and (node.func.id == "copy" or node.func.id in MINIEXPR_FUNCTION_ALIASES)
+            and (
+                node.func.id == "copy"
+                or node.func.id in MINIEXPR_FUNCTION_ALIASES
+                or node.func.id in SCAN_OPERATIONS | SCAN_ALIASES.keys()
+            )
         ):
             # The declarative adapter elides copy and normalizes NumPy spellings.
             return None
@@ -2394,20 +2527,27 @@ class GraphAdapter:
         return index
 
     def reduction(self, name, value, options):
-        unknown = options.keys() - {"axis", "keepdims", "dtype", "initial", "where"}
+        scan = name in SCAN_OPERATIONS | SCAN_ALIASES.keys()
+        allowed = (
+            {"axis", "dtype", "include_initial"}
+            if scan
+            else {"axis", "keepdims", "dtype", "initial", "where"}
+        )
+        unknown = options.keys() - allowed
         if unknown:
             raise ValueError(f"Unsupported native reduction keywords: {unknown}")
         axis = options.get("axis")
         axes = None if axis is None else list(axis) if isinstance(axis, (list, tuple)) else [axis]
         initial = options.get("initial")
         return self.add(
-            name,
+            SCAN_ALIASES.get(name, name),
             args=[value],
             axes=axes,
             keepdims=options.get("keepdims", False),
             dtype="auto" if options.get("dtype") is None else np.dtype(options["dtype"]).name,
             initial=None if initial is None else scalar_descriptor(initial),
             where=options.get("where"),
+            **({"include_initial": options.get("include_initial", False)} if scan else {}),
         )
 
     def visit(self, node):  # noqa: C901 -- syntax dispatch, not semantic planning
@@ -2576,7 +2716,7 @@ def normalize_native_arithmetic(expression, operands):
     )
 
 
-def lower_native_graph(
+def lower_native_graph(  # noqa: C901 -- declarative capture and metadata-only frontend selection
     expr, *, jit=False, reduction_options=None, root_options=None, allow_output=False, fp_accuracy=None
 ):
     import blosc2
@@ -2597,6 +2737,8 @@ def lower_native_graph(
     validate_operands(operands)
     if graph.names - operands.keys():
         raise ValueError("Native graph contains unbound names")
+    if graph.root[0] in {"call", "method"} and graph.root[1].split(".")[-1] in SCAN_OPERATIONS:
+        graph.infer_shape(operands)
     configuration = _graph_configuration(jit)
     if fp_accuracy is None:
         fp_accuracy = blosc2.jit_config.execution_options()["fp_accuracy"]
@@ -2630,7 +2772,7 @@ def lower_native_graph(
         root = adapter.reduction(options.pop("reduction"), root, options)
     elif (
         platform_reducer
-        and adapter.nodes[root]["op"] in {"sum", "prod"}
+        and adapter.nodes[root]["op"] in {"sum", "prod"} | SCAN_OPERATIONS
         and adapter.nodes[root]["dtype"] == "auto"
     ):
         adapter.nodes[root]["dtype"] = np.dtype(expr.dtype).name
@@ -2720,6 +2862,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     )
     shape = schedule.info()["map_shape"]
     selection = item if isinstance(item, tuple) else (item,)
+    scan = reduction and plan.reduction_info()["op"] in SCAN_OPERATIONS
+    if scan and all(isinstance(s, slice) and s == slice(None) for s in selection):
+        selection = ()
     if selection:
         if plan.info()["stages"] > 1:
             raise ValueError("Staged native graphs do not accept partial logical-domain reads")
@@ -2898,6 +3043,8 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
             if isinstance(v, np.ndarray) and not isinstance(inputs[k], np.ndarray)
         ),
     }
+    if scan:
+        _translate_statistical_fp_flags(report["fp_flags"], plan.reduction_info()["op"])
     if getitem or reduction:
         return result
     return blosc2.asarray(result, **kwargs)

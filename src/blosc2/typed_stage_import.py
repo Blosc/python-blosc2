@@ -65,7 +65,7 @@ def _needs_stages(nodes, root):
             uses[node["where"]] += 1
     return any(
         index != root
-        and (6 <= node["op"] <= 15 or node["op"] == 39 or (node.get("args") and uses[index] > 1))
+        and (6 <= node["op"] <= 15 or 39 <= node["op"] <= 41 or (node.get("args") and uses[index] > 1))
         for index, node in enumerate(nodes)
     )
 
@@ -94,7 +94,12 @@ def _graph(document, policy, overrides=None):
     ):
         _fail("Invalid graph bounds")
     for index, node in enumerate(records):
-        if type(node) is not dict or type(node.get("id")) is not int or node["id"] != index:
+        if (
+            type(node) is not dict
+            or type(node.get("id")) is not int
+            or node["id"] != index
+            or type(node.get("include_initial", False)) is not bool
+        ):
             _fail("Invalid graph node ID")
         op = node.get("op")
         common = {"id", "op", "args"}
@@ -107,8 +112,23 @@ def _graph(document, policy, overrides=None):
             if op == "function"
             else {"dtype"}
             if op == "cast"
-            else {"dtype", "axes", "keepdims", "initial", "where", "ddof"}
-            if op in {"sum", "prod", "min", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
+            else {"dtype", "axes", "keepdims", "initial", "where", "ddof", "include_initial"}
+            if op
+            in {
+                "sum",
+                "prod",
+                "min",
+                "max",
+                "any",
+                "all",
+                "argmin",
+                "argmax",
+                "var",
+                "std",
+                "mean",
+                "cumulative_sum",
+                "cumulative_prod",
+            }
             else set()
         )
         if set(node) - common - extra:
@@ -173,6 +193,8 @@ def _graph(document, policy, overrides=None):
         "var",
         "std",
         "mean",
+        "cumulative_sum",
+        "cumulative_prod",
     }:
         reduction = {
             "op": root_record["op"],
@@ -181,6 +203,8 @@ def _graph(document, policy, overrides=None):
             "initial": root_record.get("initial") is not None,
             "where": root_record.get("where") is not None,
         }
+        if root_record["op"] in {"cumulative_sum", "cumulative_prod"}:
+            reduction["include_initial"] = bool(root_record.get("include_initial", False))
     return plan, names, dtypes, reduction, original_inferred
 
 

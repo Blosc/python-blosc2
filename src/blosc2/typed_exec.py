@@ -49,6 +49,8 @@ _OPS = {
 }
 _REDUCERS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
 _RESIDENT_OPS = frozenset(_OPS)
+_OPS.update({"cumulative_sum": 40, "cumulative_prod": 41})
+_REDUCERS.update({"cumulative_sum", "cumulative_prod"})
 _OPS.update(
     {
         "div": 16,
@@ -109,7 +111,18 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
         or (
             node["dtype"] != "auto"
             and (
-                op not in {"sum", "prod", "min", "max", "mean", "var", "std"}
+                op
+                not in {
+                    "sum",
+                    "prod",
+                    "min",
+                    "max",
+                    "mean",
+                    "var",
+                    "std",
+                    "cumulative_sum",
+                    "cumulative_prod",
+                }
                 or node["dtype"] not in TYPED_RESIDENT_DTYPES
             )
         )
@@ -338,7 +351,7 @@ def _typed_input_record(node, overrides, dtypes):
     return name, dtype
 
 
-def _typed_node_record(index, original, overrides, dtypes, names):
+def _typed_node_record(index, original, overrides, dtypes, names):  # noqa: C901 -- typed node dispatch
     node = dict(original)
     op = node["op"]
     if op not in _OPS:
@@ -373,6 +386,8 @@ def _typed_node_record(index, original, overrides, dtypes, names):
         if axes is not None:
             result["axes"] = axes
         result["keepdims"] = keepdims
+        if op in {"cumulative_sum", "cumulative_prod"}:
+            result["include_initial"] = node.get("include_initial", False)
         if dtype is not None:
             result.update(initial_dtype=dtype, initial_scalar=scalar, initial_weak=weak)
         if node["where"] is not None:

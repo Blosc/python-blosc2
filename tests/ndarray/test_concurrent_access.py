@@ -177,6 +177,39 @@ def test_lazy_expression_while_reading_operands(tmp_path):
     assert run_for(SECONDS, compute, compute, lambda: check_region(a), lambda: check_region(b)) == []
 
 
+@pytest.mark.parametrize("admission", [False, True])
+@pytest.mark.parametrize("destination", [False, True])
+def test_typed_storage_binding_holds_handle_locks(admission, destination):
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError
+
+    from blosc2.native_graph import lower_native_graph
+
+    source = blosc2.asarray(np.arange(16, dtype=np.int64))
+    output = blosc2.empty_like(source)
+    plan, inputs, _ = lower_native_graph(blosc2.lazyexpr("x + x", {"x": source}))
+    schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in inputs.items()}, 0)
+    attempted = threading.Event()
+
+    def bind():
+        attempted.set()
+        if admission:
+            return schedule.admit_array_output(inputs, output)
+        return schedule.execute_arrays(inputs, out=output)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with (output if destination else source)._handle_lock:
+            pending = pool.submit(bind)
+            assert attempted.wait(10)
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.1)
+        result = pending.result(timeout=10)
+    if admission:
+        assert result
+    else:
+        assert result[0] is output
+        np.testing.assert_array_equal(output[:], 2 * np.arange(16))
+
+
 def test_concat_both_orders_does_not_deadlock():
     a = blosc2.asarray(np.zeros((16, 64), dtype=np.int32), chunks=(8, 64))
     b = blosc2.asarray(np.ones((16, 64), dtype=np.int32), chunks=(8, 64))

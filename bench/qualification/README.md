@@ -40,6 +40,10 @@ in separate conda environments, and freeze matching runtime dependencies and
 build configuration. CI automates this in `.github/workflows/perf-qualification-menudet.yml`.
 Use absolute interpreter paths and keep this harness outside both installations:
 
+For an archived prototype comparator, pass `build.py --patch /absolute/prototype.patch`
+alongside its exact base revision. The builder checks and applies the patch only
+inside the exported source tree and records its SHA-256 in the manifest.
+
 ```sh
 conda run -n blosc2 python bench/qualification/menudet.py \
   --baseline-python /absolute/baseline-env/bin/python \

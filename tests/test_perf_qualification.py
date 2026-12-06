@@ -452,6 +452,26 @@ def test_installed_wheel_hash_validation(qualification, tmp_path):
         qualification.verify_installed_wheel({}, file)
 
 
+def test_build_comparator_patch(qualification, tmp_path):
+    import hashlib
+    import subprocess
+
+    from qualification.build import apply_source_patch
+
+    source = tmp_path / "source"
+    source.mkdir()
+    target = source / "module.py"
+    target.write_text("before\n")
+    patch = tmp_path / "comparator.patch"
+    patch.write_text("--- a/module.py\n+++ b/module.py\n@@ -1 +1 @@\n-before\n+after\n")
+    digest = apply_source_patch(source, patch)
+    assert digest == hashlib.sha256(patch.read_bytes()).hexdigest()
+    assert target.read_text() == "after\n"
+    with pytest.raises(subprocess.CalledProcessError):
+        apply_source_patch(source, patch)
+    assert target.read_text() == "after\n"
+
+
 def test_build_native_pins_and_archive_wheel_hashes(qualification, tmp_path):
     import zipfile
 

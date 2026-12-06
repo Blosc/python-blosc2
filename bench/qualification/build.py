@@ -51,6 +51,13 @@ def wheel_files(path):
         return {name: sha256(archive.read(name)) for name in names}
 
 
+def apply_source_patch(source, patch):
+    data = patch.read_bytes()
+    subprocess.run(["git", "apply", "--check", "-"], cwd=source, input=data, check=True)
+    subprocess.run(["git", "apply", "-"], cwd=source, input=data, check=True)
+    return sha256(data)
+
+
 def build(args):
     started = time.monotonic()
     exact_sha(args.revision)
@@ -63,6 +70,7 @@ def build(args):
     archive = subprocess.check_output(["git", "-C", str(args.repository), "archive", args.revision])
     with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
         tar.extractall(source, filter="data")
+    patch_digest = apply_source_patch(source, args.patch) if args.patch is not None else None
     pins = native_pins((source / "CMakeLists.txt").read_text())
     compiler = os.environ.get("CC", "cc")
     compiler_version = subprocess.check_output([compiler, "--version"], text=True).splitlines()[0]
@@ -113,6 +121,7 @@ def build(args):
         "build_configuration": configuration,
         "build_wall_seconds": time.monotonic() - started,
         "source_archive_sha256": sha256(archive),
+        "source_patch_sha256": patch_digest,
         "native_build_options": [
             line
             for line in (build_dir / "CMakeCache.txt").read_text().splitlines()
@@ -131,6 +140,7 @@ def main():
     parser.add_argument("--lock", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--patch", type=Path, help="Apply an archived comparator patch and record its digest")
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")

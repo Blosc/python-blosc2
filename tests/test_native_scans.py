@@ -1,0 +1,178 @@
+"""Prefix operations bind one domain to C; numerical matrices belong in C-Blosc2."""
+
+import numpy as np
+import pytest
+
+import blosc2
+from conftest import admitted_tasks
+
+pytestmark = pytest.mark.skipif(
+    not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)(),
+    reason="requires native scan execution",
+)
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("operation", ["cumulative_sum", "cumulative_prod"])
+def test_scan_one_request_and_strided_destination(monkeypatch, stored, operation):
+    import blosc2.native_graph as native
+
+    values = (np.arange(14, dtype=np.int16).reshape(2, 7) % 3)[:, ::-1]
+    source = blosc2.asarray(values, chunks=(1, 4), blocks=(1, 3)) if stored else values
+    expr = blosc2.lazyexpr("x + 1", {"x": source})
+    storage = np.full((2, 16), -999, dtype=np.cumsum(values + 1).dtype)
+    output = storage[:, ::-2]
+    calls = []
+    execute = native.compute_native_graph
+
+    def checked(*args, **kwargs):
+        calls.append(kwargs["out"])
+        return execute(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Scan entered a Python numerical evaluator")
+
+    monkeypatch.setattr(native, "compute_native_graph", checked)
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    result = getattr(expr, operation)(axis=1, include_initial=True, out=output)
+    reference = np.cumsum if operation == "cumulative_sum" else np.cumprod
+    prefix = reference(values + 1, axis=1)
+    initial = np.full((2, 1), 0 if operation == "cumulative_sum" else 1, dtype=prefix.dtype)
+    assert result is output
+    assert calls == [output]
+    np.testing.assert_array_equal(result, np.concatenate((initial, prefix), axis=1))
+    np.testing.assert_array_equal(storage[:, ::2], -999)
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+    assert expr._native_execution_report["tasks"] == 1
+
+
+@pytest.mark.skipif(blosc2.IS_WASM, reason="parallel scan groups require host threads")
+def test_scan_independent_groups_use_c_workers():
+    values = np.arange(2 * 131_072, dtype=np.int32).reshape(2, -1) % 5
+    expr = blosc2.lazyexpr("x + x", {"x": values})
+    previous = blosc2.set_nthreads(2)
+    try:
+        result = expr.cumulative_sum(axis=1)
+    finally:
+        blosc2.set_nthreads(previous)
+    np.testing.assert_array_equal(result, np.cumsum(values + values, axis=1))
+    assert expr._native_execution_report["tasks"] == admitted_tasks(2)
+
+
+def test_scan_explicit_dtype_and_rebinding():
+    values = np.arange(6, dtype=np.int16).reshape(2, 3)
+    expr = blosc2.lazyexpr("x + x", {"x": blosc2.asarray(values)})
+    result = expr.cumulative_sum(axis=1, dtype="float32")
+    assert result.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(result, np.cumsum(values + values, axis=1, dtype="float32"))
+    expr.operands["o0"][:] = values + 3
+    changed = expr.cumulative_sum(axis=1, dtype="float32")
+    np.testing.assert_array_equal(changed, np.cumsum(2 * (values + 3), axis=1, dtype="float32"))
+
+
+@pytest.mark.parametrize("stored", [False, True])
+@pytest.mark.parametrize("include_initial", [False, True])
+def test_scan_empty_domain(stored, include_initial, monkeypatch):
+    values = np.empty(0, dtype=np.int32)
+    source = blosc2.asarray(values) if stored else values
+    expr = blosc2.lazyexpr("x", {"x": source})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Empty scan entered a Python numerical evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    result = expr.cumulative_sum(include_initial=include_initial)
+    expected_dtype = np.cumsum(values).dtype
+    np.testing.assert_array_equal(result, np.zeros(int(include_initial), dtype=expected_dtype))
+    assert result.dtype == expected_dtype
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+
+
+def test_scan_failure_is_not_replayed(monkeypatch):
+    values = np.arange(17, dtype=np.int32)
+    expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(values)})
+    output = np.empty(17, dtype=np.int64)
+    calls = []
+
+    def failure(schedule, inputs, **kwargs):
+        calls.append(True)
+        kwargs["out"][:] = -77
+        raise RuntimeError("Injected native scan failure")
+
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", failure)
+    with pytest.raises(RuntimeError, match="Injected native scan"):
+        expr.cumulative_sum(out=output)
+    assert calls == [True]
+    np.testing.assert_array_equal(output, -77)
+
+
+@pytest.mark.skipif(blosc2.IS_WASM, reason="requires native floating exception reporting")
+def test_scan_floating_error_policy():
+    expr = blosc2.lazyexpr("x", {"x": np.array([1e308, 1e308])})
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="overflow"):
+        expr.cumulative_sum()
+
+
+def test_scan_inplace_uses_bounded_tiles():
+    values = np.arange(30, dtype=np.int64).reshape(3, 10)[:, ::-1]
+    expected = np.cumsum(values + values, axis=1)
+    expr = blosc2.lazyexpr("x + x", {"x": values})
+    assert expr.cumulative_sum(axis=1, out=values) is values
+    np.testing.assert_array_equal(values, expected)
+    assert expr._native_execution_report["staging_bytes"] == 0
+
+
+@pytest.mark.parametrize("name", ["cumsum", "cumprod"])
+def test_numpy_scan_dispatch_flattens_without_materializing(monkeypatch, name):
+    import blosc2.native_graph as native
+
+    values = np.arange(6, dtype=np.int16).reshape(2, 3) % 2 + 1
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    calls = []
+    execute = native.compute_native_graph
+
+    def checked(*args, **kwargs):
+        calls.append(True)
+        return execute(*args, **kwargs)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("NumPy scan materialized its compressed input")
+
+    monkeypatch.setattr(native, "compute_native_graph", checked)
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", forbidden)
+    result = getattr(np, name)(source)
+    np.testing.assert_array_equal(result, getattr(np, name)(values))
+    assert calls == [True]
+
+
+@pytest.mark.parametrize(
+    "text", ["cumsum(x)", "x.cumsum()", "np.cumprod(x, axis=1)", "cumulative_sum(x, axis=1)"]
+)
+def test_scan_expression_aliases_submit_one_request(monkeypatch, text):
+    import blosc2.native_graph as native
+
+    values = np.arange(6, dtype=np.int16).reshape(2, 3) % 2 + 1
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    calls = []
+    execute = native.compute_native_graph
+
+    def checked(*args, **kwargs):
+        calls.append(True)
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(native, "compute_native_graph", checked)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Scan expression entered a Python numerical evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    expr = blosc2.lazyexpr(text, {"x": source})
+    assert calls == []
+    result = expr[:]
+    reference = (
+        np.cumprod(values, axis=1)
+        if "cumprod" in text
+        else np.cumsum(values, axis=1 if "axis" in text else None)
+    )
+    np.testing.assert_array_equal(result, reference)
+    assert calls == [True]

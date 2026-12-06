@@ -555,6 +555,8 @@ def _reduction_backend(name, receiver, *, method, prefer_blosc):
 
     if name not in _NUMPY_REDUCTION_POSITIONAL:
         return None
+    if name in {"cumsum", "cumprod"}:
+        return "numpy"
     if not method:
         if not prefer_blosc or name in {"cumsum", "cumprod"}:
             return "numpy"
@@ -1015,11 +1017,6 @@ def _root_reduction_dtype(name, receiver, arguments, backend):
         # whose default integer accumulator width is platform-sized.
         # Index reductions instead retain Blosc2's DEFAULT_INDEX contract.
         return np.dtype(np.uintp if input_dtype.kind == "u" else np.intp)
-    if name in _CUMULATIVE_OPERATIONS and backend != "numpy" and requested is not None:
-        # The current Blosc2 cumulative implementation does not consistently
-        # apply dtype overrides. Preserve its inference rather than claiming
-        # the requested accumulator dtype is the output dtype.
-        return None
     if output is not None:
         dtype = np.dtype(output.dtype)
     elif not numpy_receiver and input_dtype == np.dtype("float16") and requested is None:
