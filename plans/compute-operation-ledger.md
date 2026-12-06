@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`444bb9b80bf3a97b330fd76043446a3419f49d64`, paired with miniexpr
+`120f471864574c8e9e5a42f02815f2bc76833e52`, paired with miniexpr
 `c72ecf0f9653855649a873dc585c40d7064be9d3`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
