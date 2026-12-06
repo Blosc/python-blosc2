@@ -1112,6 +1112,16 @@ def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
     not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
     reason="requires current C scheduler",
 )
+def test_wide_text_order_with_partial_record_ties():
+    dtype = np.dtype([("name", "U135"), ("seq", "u1")])
+    values = np.empty(257, dtype=dtype)
+    values["name"] = np.resize(["x" * 130 + "ÿ", "x" * 130 + "Ā", "a", "a"], values.size)
+    values["seq"] = np.arange(values.size) % 17
+    source = blosc2.asarray(values, chunks=(61,), blocks=(13,))
+    result = blosc2.argsort(source, order="name")
+    np.testing.assert_array_equal(result[:], np.argsort(values, order="name", kind="stable"))
+
+
 def test_multidimensional_compressed_selection():
     if blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)():
         pytest.skip("Requires the multidimensional selection reader")

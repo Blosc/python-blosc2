@@ -95,6 +95,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_affine_available()
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
+    int b2_sort_text_available()
     int b2_select_available()
     int b2_select_nd_available()
     int b2_select_fields_available()
@@ -458,8 +459,14 @@ cdef object typed_output_view_binding(np.ndarray array, b2_exec_output_view *out
 
 
 def _native_order_indices(NDArray array, order, include_remaining, subset=None, size_t budget=64 * 1024**2):
-    cdef size_t offsets[128], nkeys, capacity, width = 0, count, rowbytes
-    cdef b2_sort_dtype types[128]
+    cdef size_t local_offsets[128], nkeys, capacity, width = 0, count, rowbytes
+    cdef size_t *offsets = local_offsets
+    cdef b2_sort_dtype local_types[128]
+    cdef b2_sort_dtype *types = local_types
+    cdef size_t byte, unit_width, base_offset, field_bytes
+    cdef bint reverse_bytes
+    cdef b2_sort_dtype encoded
+    cdef np.ndarray extra_types, extra_offsets
     cdef np.ndarray positions, indices
     cdef const int64_t *selected = NULL
     cdef int rc
@@ -480,21 +487,39 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             fields = [(dtype, 0)]
         else:
             return None
+        key_count = sum(dt.itemsize // (4 if dt.kind == "U" and dt.isnative else 1)
+                        if dt.kind in "SU" else 1 for dt, _ in fields)
+        if key_count > 128:
+            if not b2_sort_text_available():
+                return None
+            metadata_bytes = key_count * (sizeof(size_t) + sizeof(b2_sort_dtype))
+            if metadata_bytes > budget:
+                return None
+            budget -= metadata_bytes
+            extra_offsets = np.empty(key_count, dtype=np.uintp)
+            extra_types = np.empty(key_count * sizeof(b2_sort_dtype), dtype=np.uint8)
+            offsets = <size_t *>extra_offsets.data
+            types = <b2_sort_dtype *>extra_types.data
         nkeys = 0
         for field_dtype, offset in fields:
             # Stable lexicographic refinement uses one unsigned key per code unit.
-            if field_dtype.kind in "SU" and field_dtype.isnative:
-                unit = np.dtype("u1" if field_dtype.kind == "S" else "u4")
-                if field_dtype.itemsize // unit.itemsize > 128 - nkeys:
-                    return None
-                for byte in range(0, field_dtype.itemsize, unit.itemsize):
-                    types[nkeys] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(unit)
-                    offsets[nkeys] = offset + byte
+            if field_dtype.kind in "SU":
+                unit = np.dtype("u4" if field_dtype.kind == "U" and field_dtype.isnative else "u1")
+                field_bytes = field_dtype.itemsize
+                unit_width = unit.itemsize
+                base_offset = offset
+                reverse_bytes = field_dtype.kind == "U" and not field_dtype.isnative and field_dtype.byteorder == "<"
+                encoded = <b2_sort_dtype>_me_dtype_from_numpy_dtype(unit)
+                byte = 0
+                while byte < field_bytes:
+                    types[nkeys] = encoded
+                    offsets[nkeys] = base_offset + ((byte ^ 3) if reverse_bytes else byte)
                     nkeys += 1
-                width = max(width, <size_t>unit.itemsize)
+                    byte += unit_width
+                width = max(width, unit_width)
                 continue
             if (not field_dtype.isnative or field_dtype.kind not in "biuf" or field_dtype.itemsize not in (1, 2, 4, 8)
-                    or (field_dtype.kind == "f" and field_dtype.itemsize < 4) or nkeys == 128):
+                    or (field_dtype.kind == "f" and field_dtype.itemsize < 4)):
                 return None
             types[nkeys] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(field_dtype)
             offsets[nkeys] = offset

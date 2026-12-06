@@ -221,6 +221,11 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
     return -1;
 }
 #endif
+#if B2ND_ARGSORT_API >= 3
+#define b2_sort_text_available() b2nd_exec_available()
+#else
+#define b2_sort_text_available() 0
+#endif
 #if B2ND_ARGSORT_API >= 2
 #define b2_sort_runs_available() b2nd_exec_available()
 #define b2_sort_subset b2nd_argsort_subset
