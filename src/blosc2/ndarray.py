@@ -7091,11 +7091,10 @@ def arange(  # noqa: C901
         not lazy
         and dtype.kind == "u"
         and not integer_inputs
-        and _native_constructor_policy(execution)
-        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
+        and _menudet_ramp_supported(dtype, execution, eager=True)
         and builtins.all(isinstance(v, (int, np.integer)) for v in (start, step))
     ):
-        # The C ramp captures signed 64-bit bit patterns and computes modulo the output width.
+        # Both ramp implementations capture signed 64-bit bit patterns and narrow to the output width.
         start, step = ((int(v) + 2**63) % 2**64 - 2**63 for v in (start, step))
         integer_inputs = True
     _resolve_ramp_jit(execution, NUM, dtype, integer_inputs=integer_inputs)
