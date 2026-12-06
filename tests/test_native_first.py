@@ -917,3 +917,53 @@ def test_native_reduction_platform_accumulator(operation, native_first_runtime, 
     assert result.dtype == np.dtype("int32")
     assert result == getattr(values + 1, operation)(dtype="int32")
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+@pytest.mark.parametrize("stored", [False, True])
+def test_native_expression_mask_statistics(operation, stored, native_first_runtime, monkeypatch):
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_expression_mask_available", lambda: False)():
+        pytest.skip("Expression masks require the paired C API")
+    values = np.arange(24, dtype=np.int32).reshape(4, 6)
+    source = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 2)) if stored else values
+    limits = np.arange(6, dtype=np.int32)
+    expr = blosc2.lazyexpr("x + limits", {"x": source, "limits": 1})
+    mask = blosc2.lazyexpr("(x % 3 != 0) & (x >= limits)", {"x": source, "limits": limits})
+    expr_bindings = {name: id(value) for name, value in expr.operands.items()}
+    mask_bindings = {name: id(value) for name, value in mask.operands.items()}
+    mask_values = (values % 3 != 0) & (values >= limits)
+    options = {"axis": 1, "keepdims": True, **({"ddof": 1} if operation != "mean" else {})}
+    expected = getattr(values + 1, operation)(where=mask_values, **options)
+    output = np.empty_like(expected)
+    calls = []
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Expression mask entered the Python evaluator")
+
+    def counted(execute):
+        def checked(*args, **kwargs):
+            calls.append(1)
+            return execute(*args, **kwargs)
+
+        return checked
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
+    for name in ("execute", "execute_arrays"):
+        monkeypatch.setattr(TypedGraphSchedule, name, counted(getattr(TypedGraphSchedule, name)))
+    assert getattr(expr, operation)(where=mask, out=output, **options) is output
+    np.testing.assert_allclose(output, expected, rtol=1e-14)
+    assert len(calls) == 1
+    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+    assert {name: id(value) for name, value in expr.operands.items()} == expr_bindings
+    assert {name: id(value) for name, value in mask.operands.items()} == mask_bindings
+    limits[:] = 2
+    assert getattr(expr, operation)(where=mask, out=output, **options) is output
+    np.testing.assert_allclose(
+        output,
+        getattr(values + 1, operation)(where=(values % 3 != 0) & (values >= limits), **options),
+        rtol=1e-14,
+    )
+    assert len(calls) == 2

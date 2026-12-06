@@ -80,3 +80,11 @@ completed chunks after a later failure; execution is never replayed. Complex
 inputs, configured policies, destination postfilters and larger higher-dimensional
 outputs retain observable compatibility paths while qualification continues.
 Explicit scan dtype is now honored by compatibility paths as well.
+
+Real `mean`, `var`, and `std` also accept eligible Boolean expression masks in
+one native request. C evaluates the mask and value map over bounded tiles,
+reuses each tile's gathered inputs, and carries selected counts through
+finalization. Mask-only operands can broadcast into the value domain but cannot
+expand it. Input bindings remain live for repeated evaluations; the wrapper does
+not materialize the full mask. Configured policies and unsupported mask syntax
+retain compatibility dispatch before execution.

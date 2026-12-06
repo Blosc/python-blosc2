@@ -663,11 +663,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         if explicit["op_str"] not in REDUCERS:
             return None
         normalized_axis = explicit["axis"]
-        if (
-            isinstance(normalized_axis, (int, np.integer))
-            and normalized_axis in (-1, 0)
-            and expr.ndim == 0
-        ):
+        if isinstance(normalized_axis, (int, np.integer)) and normalized_axis in (-1, 0) and expr.ndim == 0:
             normalized_axis = None
         if normalized_axis is not None:
             axes = normalized_axis if isinstance(normalized_axis, (tuple, list)) else (normalized_axis,)
@@ -802,11 +798,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         schedule = prepared[0].specialize(
             {name: (value.dtype, value.shape) for name, value in prepared[1].items()}
         )
-        if (
-            scan
-            and blosc2.IS_WASM
-            and schedule.info()["dtype"].kind == "f"
-        ):
+        if scan and blosc2.IS_WASM and schedule.info()["dtype"].kind == "f":
             return None  # Preserve NumPy warning policy without native floating exception support.
         if output is not None and (
             output.shape != schedule.info()["shape"]
@@ -1386,6 +1378,43 @@ def _prefilter_graph_reduction(plan, inputs, shape, op, first):
     return result.reshape(result_shape), report
 
 
+def _bind_statistics_mask(adapter, where):
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if type(where) is blosc2.LazyExpr:
+        mask_arrays = {
+            name: value
+            for name, value in where.operands.items()
+            if type(value) in (np.ndarray, blosc2.NDArray)
+        }
+        if not typed_storage_inputs_eligible(mask_arrays):
+            return None
+        names = {}
+        for name, value in where.operands.items():
+            shared = next((key for key, bound in adapter.operands.items() if bound is value), None)
+            if shared is None:
+                shared = "mask_" + name
+                while shared in adapter.operands:
+                    shared += "_"
+                adapter.operands[shared] = value
+            names[name] = shared
+        tree = ast.parse(normalize_native_arithmetic(where.expression, where.operands), mode="eval")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Name) and node.id in names:
+                node.id = names[node.id]
+            elif isinstance(node, ast.Name) and node.id not in NATIVE_ELEMENTWISE_CALLS:
+                return None
+        return adapter.visit(tree.body)
+    else:
+        name = "mask"
+        while name in adapter.operands:
+            name += "_"
+        adapter.arrays[name] = where
+        return adapter.add("input", name=name, dtype="bool")
+
+
 def compute_native_statistics_if_eligible(
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
@@ -1410,8 +1439,22 @@ def compute_native_statistics_if_eligible(
         or (
             where is not None
             and (
-                type(where) not in (np.ndarray, blosc2.NDArray)
+                type(where) not in (np.ndarray, blosc2.NDArray, blosc2.LazyExpr)
                 or where.dtype != np.dtype("bool")
+                or (
+                    type(where) is blosc2.LazyExpr
+                    and (
+                        not getattr(
+                            blosc2.blosc2_ext, "_b2nd_exec_expression_mask_available", lambda: False
+                        )()
+                        or any(
+                            hasattr(where, name) for name in ("_where_args", "_indices", "_order", "_output")
+                        )
+                        or getattr(where, "_eval_kwargs", None) is not None
+                        or not _native_first_syntax(where.expression)
+                        or not all(_native_first_operand(value) for value in where.operands.values())
+                    )
+                )
                 or not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)()
             )
         )
@@ -1447,7 +1490,7 @@ def compute_native_statistics_if_eligible(
         {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
     ):
         return None
-    adapter = GraphAdapter(expr.operands)
+    adapter = GraphAdapter(dict(expr.operands))
     tree = ast.parse(expr.expression, mode="eval")
     if any(
         isinstance(node, ast.Name)
@@ -1465,11 +1508,9 @@ def compute_native_statistics_if_eligible(
             type(where) is blosc2.NDArray and not typed_storage_inputs_eligible({"mask": where})
         ):
             return None
-        name = "mask"
-        while name in adapter.operands:
-            name += "_"
-        adapter.arrays[name] = where
-        mask = adapter.add("input", name=name, dtype="bool")
+        mask = _bind_statistics_mask(adapter, where)
+        if mask is None:
+            return None
     root = adapter.reduction(
         operation, root, {"axis": axis, "dtype": dtype, "keepdims": keepdims, "where": mask}
     )
