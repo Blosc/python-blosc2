@@ -1668,6 +1668,24 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     return values
 
 
+def _is_selection_predicate(tree):
+    if isinstance(tree, ast.BinOp) and isinstance(tree.op, (ast.BitAnd, ast.BitOr)):
+        return _is_selection_predicate(tree.left) and _is_selection_predicate(tree.right)
+    if isinstance(tree, ast.UnaryOp) and isinstance(tree.op, ast.Invert):
+        return _is_selection_predicate(tree.operand)
+    if not (
+        isinstance(tree, ast.Compare)
+        and len(tree.ops) == 1
+        and isinstance(tree.left, ast.Name)
+        and isinstance(tree.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
+    ):
+        return False
+    literal = tree.comparators[0]
+    if isinstance(literal, ast.UnaryOp) and isinstance(literal.op, (ast.UAdd, ast.USub)):
+        literal = literal.operand
+    return isinstance(literal, ast.Constant) and type(literal.value) in (bool, float, int)
+
+
 def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noqa: C901
     """Compact a one-dimensional comparison into compressed values or logical positions."""
     import blosc2
@@ -1714,17 +1732,7 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     ):
         return None
     tree = expression_syntax(expr.expression)[0].body
-    if not (
-        isinstance(tree, ast.Compare)
-        and len(tree.ops) == 1
-        and isinstance(tree.left, ast.Name)
-        and isinstance(tree.ops[0], (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE))
-    ):
-        return None
-    literal = tree.comparators[0]
-    if isinstance(literal, ast.UnaryOp) and isinstance(literal.op, (ast.UAdd, ast.USub)):
-        literal = literal.operand
-    if not isinstance(literal, ast.Constant) or type(literal.value) not in (bool, float, int):
+    if not _is_selection_predicate(tree):
         return None
     policy = blosc2.jit_config.execution_options()
     if any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")):
@@ -1869,6 +1877,46 @@ def count_nonzero_field_if_eligible(field, axis):
     return values
 
 
+def _range_mask_fits_integer(expr, where, dtype):
+    """Prove that a two-sided mask on the mapped input excludes invalid casts."""
+    import blosc2
+
+    if type(where) is not blosc2.LazyExpr or expr.dtype not in (np.dtype("float32"), np.dtype("float64")):
+        return False
+    value = expression_syntax(expr.expression)[0].body
+    mask = expression_syntax(where.expression)[0].body
+    if (
+        not isinstance(value, ast.Name)
+        or not isinstance(mask, ast.BinOp)
+        or not isinstance(mask.op, ast.BitAnd)
+    ):
+        return False
+    limits = np.iinfo(dtype)
+    lower = upper = False
+    for test in (mask.left, mask.right):
+        if not (
+            isinstance(test, ast.Compare)
+            and len(test.ops) == 1
+            and isinstance(test.left, ast.Name)
+            and where.operands.get(test.left.id) is expr.operands[value.id]
+        ):
+            return False
+        try:
+            bound = ast.literal_eval(test.comparators[0])
+        except (ValueError, TypeError):
+            return False
+        # The comparison rounds its scalar to the input dtype. Require an exact finite bound.
+        if (
+            type(bound) not in (int, float)
+            or not limits.min <= bound <= limits.max
+            or float(expr.dtype.type(bound)) != bound
+        ):
+            return False
+        lower |= isinstance(test.ops[0], (ast.Gt, ast.GtE))
+        upper |= isinstance(test.ops[0], (ast.Lt, ast.LtE))
+    return lower and upper
+
+
 def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves public dtype and warning policies
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
@@ -1893,7 +1941,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             where is None
             or getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_integer_mean_available", lambda: False)()
         )
-        and expr.dtype.kind in "biu"
+        and (expr.dtype.kind in "biu" or _range_mask_fits_integer(expr, where, requested))
         and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
     )
     if (
@@ -1977,6 +2025,8 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     root = adapter.visit(
         ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval").body
     )
+    if integer_mean and expr.dtype.kind == "f":
+        root = adapter.add("cast", args=[root], dtype=requested.name)
     mask = None
     if where is not None:
         if np.broadcast_shapes(expr.shape, where.shape) != expr.shape or (

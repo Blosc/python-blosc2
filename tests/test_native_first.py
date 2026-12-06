@@ -1166,3 +1166,71 @@ def test_compressed_slice_skips_chunks_on_both_grids():
     np.testing.assert_array_equal(expr[key], (x + y)[key])
     assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1, 1]
     np.testing.assert_equal(expr.mean(item=key), (x + y)[key].mean())
+
+
+def test_compound_compressed_selection(automatic_native_runtime):
+    keys = np.arange(73) % 13
+    records = np.rec.fromarrays([keys, np.arange(keys.size)], names=["key", "row"])
+    array = blosc2.asarray(records, chunks=(19,), blocks=(7,))
+    key = array.fields["key"]
+    query = array[~((key < 3) | (key >= 8))]
+    expected = records[(keys >= 3) & (keys < 8)]
+    np.testing.assert_array_equal(query.compute()[:], expected)
+    assert query._native_execution_report["route"] == "compressed-selection"
+
+    numeric = blosc2.asarray(keys, chunks=(19,), blocks=(7,))
+    empty = numeric[(numeric > 8) & (numeric < 3)]
+    assert empty.compute().shape == (0,)
+    assert empty._native_execution_report["route"] == "compressed-selection"
+    numeric.create_index(kind=blosc2.IndexKind.FULL)
+    indexed = numeric[(numeric >= 3) & (numeric < 8)]
+    assert indexed.explain()["will_use_index"]
+    np.testing.assert_array_equal(indexed.compute()[:], expected.key)
+    assert getattr(indexed, "_native_execution_report", {}).get("route") != "compressed-selection"
+
+
+@pytest.mark.parametrize("op", ["argmin", "argmax"])
+def test_selected_argextrema_ties(op):
+    values = np.tile([5, 1, 5, 1], (8, 8))
+    array = blosc2.asarray(values, chunks=(4, 8), blocks=(2, 4))
+    expr = blosc2.lazyexpr("a", {"a": array})
+    for key in [(5, slice(1, 8, 2)), (5, slice(7, 0, -2)), (slice(3, 0, -1), slice(7, 3, -1))]:
+        for axis in (None, -1):
+            got = getattr(expr, op)(item=key, axis=axis, keepdims=True)
+            np.testing.assert_array_equal(got, getattr(values[key], op)(axis=axis, keepdims=True))
+            assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1]
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
+    x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])
+    source = blosc2.asarray(x, chunks=(3,), blocks=(2,)) if stored else x
+    expr = blosc2.lazyexpr("x", {"x": source})
+    mask = blosc2.lazyexpr("(v >= -100) & (v <= 125)", {"v": source})
+    expected = x[:4].astype("int8").sum(dtype="int8") / 4
+    with np.errstate(invalid="raise"):
+        np.testing.assert_equal(expr.mean(dtype="int8", where=mask), expected)
+    assert expr._native_execution_report["route"] == typed_graph_route(None, storage=stored)
+
+    # A range over another array proves nothing about the values being converted.
+    from blosc2.native_graph import _range_mask_fits_integer
+
+    other = blosc2.lazyexpr("(v >= -100) & (v <= 125)", {"v": x.copy()})
+    assert not _range_mask_fits_integer(expr, other, np.dtype("int8"))
+
+
+def test_unbounded_float_integer_mean_preserves_conversion_warnings():
+    import warnings
+
+    values = np.array([3.75, -2.5, np.nan, np.inf, -np.inf, 1e30])
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(3,), blocks=(2,))})
+    for dtype in ("int32", "uint64"):
+        with warnings.catch_warnings(record=True) as baseline:
+            warnings.simplefilter("always")
+            expected = expr.sum(dtype=dtype) / values.size
+        with warnings.catch_warnings(record=True) as actual:
+            warnings.simplefilter("always")
+            np.testing.assert_equal(expr.mean(dtype=dtype), expected)
+        assert [(w.category, str(w.message)) for w in actual] == [
+            (w.category, str(w.message)) for w in baseline
+        ]

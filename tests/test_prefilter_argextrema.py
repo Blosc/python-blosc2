@@ -86,10 +86,10 @@ def test_argextrema_integer_binding():
 def test_argextrema_fallback_and_no_replay(monkeypatch):
     values = np.arange(1000, dtype=np.float64)
     array = blosc2.asarray(values, chunks=(100,), blocks=(10,))
-    # Non-full-domain requests remain on the existing fallback.
     expr = blosc2.lazyexpr("a", {"a": array})
     assert expr.argmax(item=slice(0, 30)) == 29
-    assert not hasattr(expr, "_native_execution_report")
+    if getattr(blosc2.blosc2_ext, "_select_available", lambda: False)():
+        assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1]
     original = blosc2.NDArray._execute_menudet_prefilter
 
     def fail(self, *args, **kwargs):

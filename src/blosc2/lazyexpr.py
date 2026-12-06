@@ -5716,12 +5716,20 @@ class LazyExpr(LazyArray):
                 if typed is not None:
                     return typed
 
-            if kwargs == {"_getitem": True} and _native_tile_items == 1024:
+            reduction = kwargs.get("_reduce_args", {})
+            sliced_arg = kwargs.keys() == {"_reduce_args"} and reduction.get("op_str") in {
+                "argmin",
+                "argmax",
+            }
+            if _native_tile_items == 1024 and (kwargs == {"_getitem": True} or sliced_arg):
                 from .native_graph import compute_selected_source
 
                 selected = compute_selected_source(
                     self,
                     item,
+                    operation=reduction.get("op_str"),
+                    axis=reduction.get("axis"),
+                    keepdims=reduction.get("keepdims", False),
                     fp_accuracy=native_accuracy,
                     execution_kwargs={"jit": native_jit, "jit_backend": native_backend},
                 )
