@@ -176,6 +176,7 @@ def main():
                         lock=args.lock,
                         output=Path("artifacts/builds") / arm,
                         jobs=2,
+                        patch=None,
                     )
                 )
         elif args.action == "measure":

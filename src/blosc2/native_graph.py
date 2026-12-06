@@ -663,7 +663,11 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         if explicit["op_str"] not in REDUCERS:
             return None
         normalized_axis = explicit["axis"]
-        if expr.ndim == 0 and isinstance(normalized_axis, (int, np.integer)) and normalized_axis in (-1, 0):
+        if (
+            isinstance(normalized_axis, (int, np.integer))
+            and normalized_axis in (-1, 0)
+            and expr.ndim == 0
+        ):
             normalized_axis = None
         if normalized_axis is not None:
             axes = normalized_axis if isinstance(normalized_axis, (tuple, list)) else (normalized_axis,)
@@ -799,8 +803,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             {name: (value.dtype, value.shape) for name, value in prepared[1].items()}
         )
         if (
-            prepared[2]
-            and prepared[0].reduction_info()["op"] in SCAN_OPERATIONS
+            scan
             and blosc2.IS_WASM
             and schedule.info()["dtype"].kind == "f"
         ):

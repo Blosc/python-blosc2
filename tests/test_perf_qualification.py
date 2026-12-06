@@ -36,6 +36,21 @@ def qualification():
         sys.path[:] = old_path
 
 
+def test_ci_build_uses_clean_exact_revisions(qualification, monkeypatch, tmp_path):
+    from qualification import ci
+
+    revisions = {"baseline": "a" * 40, "candidate": "b" * 40}
+    identity = tmp_path / "identity.json"
+    identity.write_text(json.dumps(revisions))
+    lock = tmp_path / "dependencies.lock"
+    calls = []
+    monkeypatch.setattr(ci, "build", calls.append)
+    monkeypatch.setattr(sys, "argv", ["ci.py", "build", "--identity", str(identity), "--lock", str(lock)])
+    ci.main()
+    assert [args.revision for args in calls] == list(revisions.values())
+    assert all(args.patch is None and args.lock == lock for args in calls)
+
+
 def test_profiles(qualification):
     for name in ("smoke", "observation", "macos-arm", "compute-reductions"):
         profile = qualification.read_profile(BENCH / "profiles" / f"{name}.json")
