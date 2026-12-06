@@ -5703,6 +5703,7 @@ class LazyExpr(LazyArray):
             if prepared is not None:
                 return compute_native_graph(
                     self,
+                    item,
                     tile_items=_native_tile_items,
                     prepared=prepared,
                     parallel_reductions=True,

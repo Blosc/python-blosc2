@@ -7,8 +7,9 @@ import blosc2
 from conftest import admitted_tasks
 
 pytestmark = pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)(),
-    reason="requires native scan execution",
+    np.lib.NumpyVersion(np.__version__) < "2.0.0"
+    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)(),
+    reason="requires automatic native scans with NumPy 2 promotion",
 )
 
 
@@ -176,3 +177,17 @@ def test_scan_expression_aliases_submit_one_request(monkeypatch, text):
     )
     np.testing.assert_array_equal(result, reference)
     assert calls == [True]
+
+
+def test_scan_expression_indexes_result_after_one_native_request(monkeypatch):
+    values = np.arange(12, dtype=np.int16).reshape(3, 4)
+    expr = blosc2.lazyexpr("cumsum(x)", {"x": blosc2.asarray(values)})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Scan result indexing entered a Python numerical evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    np.testing.assert_array_equal(expr[2:9:2], np.cumsum(values)[2:9:2])
+    assert expr[3] == np.cumsum(values)[3]
+    with pytest.raises(IndexError):
+        expr[:, :]

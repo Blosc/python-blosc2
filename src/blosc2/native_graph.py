@@ -729,8 +729,6 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
     # Only whole-domain reads: even a full slice of a staged graph is currently
     # treated as a partial read by the strict adapter.
     selection = item if isinstance(item, tuple) else (item,)
-    if any(not isinstance(s, slice) or s != slice(None) for s in selection):
-        return None
     if not all(_native_first_operand(value) for value in expr.operands.values()):
         return None
     if output is not None and explicit is not None and not native_schedule:
@@ -779,7 +777,15 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         )
         if not native_weak_scalars_eligible(prepared[0], expr.expression, expr.operands):
             return None
-        if prepared[2] and selection and prepared[0].reduction_info()["op"] not in SCAN_OPERATIONS:
+        scan = prepared[2] and prepared[0].reduction_info()["op"] in SCAN_OPERATIONS
+        if not scan and any(not isinstance(s, slice) or s != slice(None) for s in selection):
+            return None
+        if scan and (
+            any(type(s) is not int and not isinstance(s, (slice, type(Ellipsis))) for s in selection)
+            or (output is not None and selection)
+        ):
+            return None
+        if prepared[2] and selection and not scan:
             return None
         if output is not None and prepared[2] and compressed and not native_schedule:
             return None
@@ -821,7 +827,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             )
         ):
             return None
-        if len(selection) > len(schedule.info()["map_shape"]):
+        if not scan and len(selection) > len(schedule.info()["map_shape"]):
             return None
         if (
             compressed
@@ -2863,7 +2869,10 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     shape = schedule.info()["map_shape"]
     selection = item if isinstance(item, tuple) else (item,)
     scan = reduction and plan.reduction_info()["op"] in SCAN_OPERATIONS
-    if scan and all(isinstance(s, slice) and s == slice(None) for s in selection):
+    scan_selection = selection if scan else ()
+    if scan:
+        # A scan consumes its whole domain; indexing its result is retrieval.
+        np.broadcast_to(np.empty((), dtype=bool), schedule.info()["shape"])[selection]
         selection = ()
     if selection:
         if plan.info()["stages"] > 1:
@@ -3045,6 +3054,8 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     }
     if scan:
         _translate_statistical_fp_flags(report["fp_flags"], plan.reduction_info()["op"])
+        if scan_selection:
+            result = result[scan_selection]
     if getitem or reduction:
         return result
     return blosc2.asarray(result, **kwargs)
