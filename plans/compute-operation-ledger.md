@@ -8,11 +8,11 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | --- | --- | --- |
 | `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Eligible real resident and compressed reductions submit one C request, including serial products, grouped outputs and explicit NumPy or compressed destinations; compatibility partitioning and legacy `reduce_slices` remain | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
 | `var`, `std`; NDArray/LazyExpr methods and expression calls | Real resident and compressed expressions use C VAR/STD, including Boolean array/expression masks, axes, floating output dtype and keepdims; other options retain compatibility routes | Existing VAR/STD nodes; remaining degenerate domains, unsupported dtypes and compiler policies, and full performance qualification remain open |
-| `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v3, masked and unmasked Boolean and integer maps also accept signed or unsigned integer accumulators, and return float64 after modular summation. | A two-sided range mask on the floating input can qualify its conversion to an integer accumulator. General floating-to-integer conversion, complex means and additional destination cases remain open. |
+| `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v3, masked and unmasked Boolean and integer maps also accept signed or unsigned integer accumulators, and return float64 after modular summation. | A two-sided range mask on the floating input can qualify its conversion to an integer accumulator. Direct complex inputs support same-precision masked and grouped means. General floating-to-integer conversion, mapped complex means and additional destination cases remain open. |
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; basic sliced compressed inputs use a bounded reader and report indices relative to the selected domain. Unsupported dtypes and some policy overrides retain compatibility |
 | `count_nonzero` | The public numeric NDArray call captures a nonzero comparison and submits one C sum. Numeric NDField inputs use a bounded C field reader. | Public tests cover the NDArray route and field values for scalar and grouped results. Unsupported field types retain compatibility. |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs include eligible two-arm selections and bounded multi-input basic slices on independent compressed grids; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and broader predicate coverage. One-dimensional real comparisons and their Boolean combinations can compact directly into compressed output |
-| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; qualify remaining dtypes and policies and the compressed writer before deleting `reduce_slices` scan loops |
+| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans and same-precision direct complex scans submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; qualify remaining dtypes and policies and the compressed writer before deleting `reduce_slices` scan loops |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real keys, including filtered positions and temporary-file runs above the scratch budget | The measured single-key spill case is accepted. Additional ordering keys and workloads remain open |
 | `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Fixed-width empty, uninit, zeros, ones, full, nans and their public like variants already delegate to C. Lazy construction, variable-length UTF-8 packing and explicit compiler policies retain their existing paths |
 | `blosc2.random.default_rng` and `Generator` methods | Python assigns per-chunk streams, schedules workers and writes compressed output; NumPy draws the values | Native generation and bounded output with a decision on preserving seeded results for a fixed call order, shape and chunk grid |
@@ -173,7 +173,7 @@ Explicit compiler policies retain their existing constructor routes.
 
 Finite negative ddof is eligible for native moments over nonempty reduction
 domains. Zero denominators and empty reductions retain the Python warning
-and exception behavior. Complex means/scans and floating-to-integer means
+and exception behavior. Precision-changing complex reductions and general floating-to-integer means
 still need native conversion and warning contracts. Local comparisons confirm
 that nonfinite float conversion depends on the platform and accumulator width.
 The calibrated performance gate remains open for these families.
@@ -207,3 +207,13 @@ or float64 input proves that the selected values are representable. C applies
 the mask before the checked cast, sums in the accumulator width, and divides
 by the selected count. Arbitrary floating inputs retain the public conversion
 and warning behavior for NaNs, infinities and out-of-range values.
+
+
+On native platforms, direct complex64 and complex128 scans carry both
+components across tiles and chunks in logical NumPy accumulation order.
+Rechunking either operand or destination preserves the result. This intentionally
+changes complex products that previously combined independently scanned chunks.
+Direct complex means maintain separate pairwise sums and a selected count per
+group. Configured JIT, WASM and mapped complex expressions retain their
+compatibility paths. The complex benchmark cases cover 32-item and multi-chunk
+inputs for each operation and dtype.

@@ -1,4 +1,4 @@
-"""Measure the three compute-migration warm latency budgets independently."""
+"""Measure compute-migration warm latency budgets independently."""
 
 import json
 import random
@@ -9,11 +9,32 @@ import time
 from pathlib import Path
 
 
-def sample():
+def complex_cases():
     import numpy as np
 
     import blosc2
 
+    for size in (32, 262144):
+        for dtype in (np.complex64, np.complex128):
+            values = np.resize(np.array([1j, -1j, 1, -1], dtype=dtype), size)
+            source = blosc2.asarray(values, chunks=(min(size, 8192),), blocks=(min(size, 1024),))
+            for layout, data in (("resident", values), ("compressed", source)):
+                expr = blosc2.lazyexpr("x", {"x": data})
+                for method, ref in (
+                    ("mean", np.mean),
+                    ("cumulative_sum", np.cumsum),
+                    ("cumulative_prod", np.cumprod),
+                ):
+                    yield f"{method}_{dtype.__name__}_{layout}_{size}", getattr(expr, method), ref(values)
+
+
+def sample(complex_only=False):
+    import numpy as np
+
+    import blosc2
+
+    if complex_only:
+        return measure(complex_cases())
     rng = np.random.default_rng(42)
     x = np.arange(1024**2, dtype=np.int32).reshape(1024, 1024)
     mask = x % 3 != 0
@@ -37,6 +58,14 @@ def sample():
         ),
         ("short_strided_map", lambda: (selected + 2)[::3], (values + 2)[::3]),
     )
+    return measure(cases)
+
+
+def measure(cases):
+    import numpy as np
+
+    import blosc2
+
     timings = {}
     for name, run, expected in cases:
         result = run()
@@ -54,7 +83,7 @@ def sample():
     return timings
 
 
-def compare(environments, output):
+def compare(environments, output, options):
     rng = random.Random(582)
     blocks = []
     first_arms = ["baseline", "candidate"] * 16
@@ -63,7 +92,9 @@ def compare(environments, output):
         block = {}
         second = "candidate" if first == "baseline" else "baseline"
         for arm in (first, second):
-            block[arm] = json.loads(subprocess.check_output([environments[arm], __file__, "--sample"]))
+            block[arm] = json.loads(
+                subprocess.check_output([environments[arm], __file__, "--sample", *options])
+            )
         blocks.append(block)
     results = {}
     for name in blocks[0]["baseline"]:
@@ -79,7 +110,7 @@ def compare(environments, output):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--sample"]:
-        print(json.dumps(sample()))
+    if sys.argv[1:2] == ["--sample"]:
+        print(json.dumps(sample("--complex" in sys.argv[2:])))
     else:
-        compare(json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]))
+        compare(json.loads(Path(sys.argv[1]).read_text()), Path(sys.argv[2]), sys.argv[3:])

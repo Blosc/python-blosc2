@@ -346,7 +346,7 @@ def _typed_input_record(node, overrides, dtypes):
     dtype = np.dtype(expected if declared == "auto" else declared).newbyteorder("=")
     if expected is not None and dtype != np.dtype(expected):
         raise ValueError("Explicit graph input dtype mismatch")
-    if dtype.name not in TYPED_RESIDENT_DTYPES:
+    if dtype.name not in TYPED_RESIDENT_DTYPES and dtype.name not in {"complex64", "complex128"}:
         raise ValueError("Unsupported typed graph input dtype")
     return name, dtype
 

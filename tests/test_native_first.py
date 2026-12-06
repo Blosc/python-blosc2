@@ -1234,3 +1234,46 @@ def test_unbounded_float_integer_mean_preserves_conversion_warnings():
         assert [(w.category, str(w.message)) for w in actual] == [
             (w.category, str(w.message)) for w in baseline
         ]
+
+
+@pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
+def test_complex_scan_order_across_chunks(dtype, automatic_native_runtime):
+    rng = np.random.default_rng(42)
+    values = (rng.normal(0.98, 0.07, (7, 53)) + 1j * rng.normal(0, 0.12, (7, 53))).astype(dtype)
+    values[0, :2] = [complex(0, -0.0), -1]
+    source = blosc2.asarray(values, chunks=(3, 13), blocks=(2, 4))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    output = blosc2.empty(values.shape, dtype=dtype, chunks=(2, 8), blocks=(1, 3))
+    for op, reference in ((expr.cumulative_sum, np.cumsum), (expr.cumulative_prod, np.cumprod)):
+        for axis in (0, 1):
+            assert op(axis=axis, out=output) is output
+            assert output[:].tobytes() == reference(values, axis=axis).tobytes()
+            assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+
+
+def test_complex_mean_masked_groups(automatic_native_runtime):
+    values = np.array([[1 + 2j, np.nan], [3 - 1j, 6j]], np.complex64)
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    mask = np.array([[True, False], [True, True]])
+    expr = blosc2.lazyexpr("x", {"x": source})
+    out = np.empty((2, 1), dtype=values.dtype)
+    assert expr.mean(axis=1, keepdims=True, where=blosc2.asarray(mask), out=out) is out
+    np.testing.assert_array_equal(out, values.mean(axis=1, keepdims=True, where=mask))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    mask[:] = False
+    with pytest.raises(ValueError, match="mean of an empty array"):
+        expr.mean(where=mask, keepdims=True)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="divide"):
+        expr.mean(axis=1, keepdims=True, where=mask, out=out)
+    np.testing.assert_array_equal(out[:, 0], [1 + 2j, 1.5 + 2.5j])
+
+
+def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
+    values = np.array([complex(1e38, 2e38), 10 + 3j], dtype=np.complex64)
+    with np.errstate(over="ignore", invalid="ignore"):
+        expected = np.cumprod(values)
+        for chunk in (1, 2):
+            source = blosc2.asarray(values, chunks=(chunk,), blocks=(1,))
+            result = source.cumulative_prod()
+            np.testing.assert_array_equal(result.real, expected.real)
+            np.testing.assert_array_equal(result.imag, expected.imag)

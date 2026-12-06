@@ -1920,6 +1920,25 @@ def _range_mask_fits_integer(expr, where, dtype):
     return lower and upper
 
 
+def _direct_complex_reduction(expr, dtype):
+    import blosc2
+
+    if (
+        expr.dtype.kind != "c"
+        or not expr.dtype.isnative
+        or (dtype is not None and np.dtype(dtype) != expr.dtype)
+        or blosc2.IS_WASM
+        or not getattr(blosc2.blosc2_ext, "_b2nd_exec_complex_reductions_available", lambda: False)()
+    ):
+        return False
+    root = expression_syntax(expr.expression)[0].body
+    return (
+        isinstance(root, ast.Name)
+        and len(expr.operands) == 1
+        and type(expr.operands.get(root.id)) in (np.ndarray, blosc2.NDArray)
+    )
+
+
 def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves public dtype and warning policies
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
@@ -1935,6 +1954,11 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
     requested = np.dtype(dtype) if dtype is not None else None
+    complex_mean = (
+        operation == "mean"
+        and _direct_complex_reduction(expr, dtype)
+        and type(where) in (type(None), np.ndarray, blosc2.NDArray)
+    )
     integer_mean = (
         operation == "mean"
         and requested is not None
@@ -1983,9 +2007,10 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         or (
             requested is not None
             and not integer_mean
+            and not complex_mean
             and requested not in (np.dtype("float32"), np.dtype("float64"))
         )
-        or expr.dtype.kind not in "biuf"
+        or (not complex_mean and expr.dtype.kind not in "biuf")
         or execution_kwargs.get("_require_native") is False
         or backend not in {None, "cc", "tcc"}
         or not isinstance(accuracy, blosc2.FPAccuracy)
@@ -1997,7 +2022,10 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         or not math.isfinite(ddof)
         or (ddof < 0 and not blosc2.blosc2_ext._b2nd_exec_signed_ddof_available())
         or not _native_first_syntax(expr.expression)
-        or not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
+        or (
+            not complex_mean
+            and not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
+        )
         or not any(type(value) in (np.ndarray, blosc2.NDArray) for value in expr.operands.values())
     ):
         return None
@@ -2040,7 +2068,9 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         if mask is None:
             return None
     root = adapter.reduction(
-        operation, root, {"axis": axis, "dtype": dtype, "keepdims": keepdims, "where": mask}
+        operation,
+        root,
+        {"axis": axis, "dtype": None if complex_mean else dtype, "keepdims": keepdims, "where": mask},
     )
     adapter.nodes[root]["ddof"] = float(ddof)
     try:
@@ -2078,8 +2108,8 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         )
     ):
         return None
-    if integer_mean and where is not None:
-        return _masked_integer_mean(expr, (plan, adapter.arrays, True), out)
+    if (integer_mean and where is not None) or complex_mean:
+        return _mean_with_deferred_output(expr, (plan, adapter.arrays, True), out)
     # Execution failures propagate: never replay after the native request starts.
     result = compute_native_graph(
         expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=out
@@ -2088,7 +2118,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     return result
 
 
-def _masked_integer_mean(expr, prepared, out):
+def _mean_with_deferred_output(expr, prepared, out):
     import blosc2
 
     # Empty groups can raise during division. Publish out after the warning handler succeeds.
@@ -2126,11 +2156,12 @@ def compute_native_scan_if_eligible(
         options.pop("jit", policy["jit"]), options.pop("jit_backend", policy["jit_backend"])
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
+    complex_scan = _direct_complex_reduction(expr, dtype)
     if (
         _NUMPY_VALUE_PROMOTION
         or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
         or type(expr) is not blosc2.LazyExpr
-        or expr.dtype.kind not in "biuf"
+        or (not complex_scan and expr.dtype.kind not in "biuf")
         or not (0 if flatten else 1) <= expr.ndim <= 16
         or (
             blosc2.IS_WASM
@@ -2144,7 +2175,10 @@ def compute_native_scan_if_eligible(
         or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
         or not _native_first_syntax(expr.expression)
-        or not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
+        or (
+            not complex_scan
+            and not all(_native_first_operand(value, allow_empty=True) for value in expr.operands.values())
+        )
     ):
         return None
     if axis is None and expr.ndim != 1 and not flatten:
@@ -2155,8 +2189,10 @@ def compute_native_scan_if_eligible(
         return None
     if axis is not None and not -expr.ndim <= axis < expr.ndim:
         raise np.exceptions.AxisError(axis, expr.ndim)
-    if dtype is not None and (
-        np.dtype(dtype).name not in TYPED_RESIDENT_DTYPES or not np.dtype(dtype).isnative
+    if (
+        dtype is not None
+        and not complex_scan
+        and (np.dtype(dtype).name not in TYPED_RESIDENT_DTYPES or not np.dtype(dtype).isnative)
     ):
         return None
     if (
@@ -2181,7 +2217,7 @@ def compute_native_scan_if_eligible(
             keepdims=False,
             initial=None,
             where=None,
-            dtype="auto" if dtype is None else np.dtype(dtype).name,
+            dtype="auto" if dtype is None or complex_scan else np.dtype(dtype).name,
             include_initial=bool(include_initial),
         )
         plan = _compile_reduction_plan(adapter, root, jit, backend, accuracy, math_backend)
@@ -3653,7 +3689,8 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         ),
     }
     if scan:
-        _translate_statistical_fp_flags(report["fp_flags"], plan.reduction_info()["op"])
+        operation = "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
+        _translate_statistical_fp_flags(report["fp_flags"], operation)
         if scan_selection:
             result = result[scan_selection]
     if getitem or reduction:

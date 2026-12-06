@@ -256,6 +256,14 @@ static int b2_exec_mean_available(void) {
 #endif
 }
 
+static int b2_exec_complex_reductions_available(void) {
+#ifdef B2ND_EXEC_COMPLEX_REDUCTIONS_API
+    return b2_exec_available();
+#else
+    return 0;
+#endif
+}
+
 static int b2_exec_scan_available(void) {
 #ifdef B2ND_EXEC_SCAN_API
     return b2_exec_available();
