@@ -1749,7 +1749,10 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
             return None
     indices = getattr(expr, "_indices", False)
     getitem = options.get("_getitem", False)
-    if options.get("_use_index", True) and indexing.will_use_index(expr):
+    # Indexed argsort consults its coordinate cache before planning, including after a reopen.
+    if options.get("_use_index", True) and (
+        (indices and order is None and source.indexes) or indexing.will_use_index(expr)
+    ):
         return None
     cacheable = (
         field is None and source is target and not indices and not order and options.get("_use_index", True)
