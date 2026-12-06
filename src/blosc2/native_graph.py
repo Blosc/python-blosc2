@@ -1677,8 +1677,13 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         or backend not in {None, "cc", "tcc"}
     ):
         return None
+    tree = expression_syntax(expr.expression)[0].body
+    names = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    operands = {name: value for name, value in expr.operands.items() if name in names}
+    if not operands:
+        return None
     sources, fields = [], []
-    for operand in expr.operands.values():
+    for operand in operands.values():
         source, field = (
             (operand.ndarr, operand.field) if type(operand) is blosc2.NDField else (operand, None)
         )
@@ -1692,8 +1697,7 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
             return None
         sources.append(source)
         fields.append(field)
-    kinds = {operand.dtype.kind for operand in expr.operands.values()}
-    tree = expression_syntax(expr.expression)[0].body
+    kinds = {operand.dtype.kind for operand in operands.values()}
     if not _is_selection_predicate(tree, next(iter(kinds)) if len(kinds) == 1 else "mixed"):
         return None
     policy = blosc2.jit_config.execution_options()
@@ -1747,16 +1751,16 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         remaining -= target.schunk.chunksize
     if remaining < 0:
         return None
-    adapter = GraphAdapter({}, input_dtypes={name: value.dtype for name, value in expr.operands.items()})
+    adapter = GraphAdapter({}, input_dtypes={name: value.dtype for name, value in operands.items()})
     try:
         root = adapter.visit(tree)
         plan = _compile_reduction_plan(
             adapter, root, jit, backend, accuracy or policy["fp_accuracy"], policy["math_backend"]
         )
-        if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
+        if not native_weak_scalars_eligible(plan, expr.expression, operands):
             return None
         schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in expr.operands.items()}, tile_items=0
+            {name: (value.dtype, value.shape) for name, value in operands.items()}, tile_items=0
         )
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:

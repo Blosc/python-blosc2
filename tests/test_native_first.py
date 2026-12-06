@@ -1138,9 +1138,9 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
     assert bit_query._native_execution_report["route"] == "compressed-selection"
     if getattr(blosc2.blosc2_ext, "_select_fields_available", lambda: False)():
         other = blosc2.asarray(keys[::-1], chunks=(11,), blocks=(3,))
-        query = blosc2.lazyexpr("x < y", {"x": numeric, "y": other}).where(numeric)
-        np.testing.assert_array_equal(query.compute(_use_index=False)[:], keys[keys < keys[::-1]])
-        assert query._native_execution_report["route"] == "compressed-selection"
+        cross_grid = blosc2.lazyexpr("x < y", {"x": numeric, "y": other}).where(numeric)
+        np.testing.assert_array_equal(cross_grid.compute(_use_index=False)[:], keys[keys < keys[::-1]])
+        assert cross_grid._native_execution_report["route"] == "compressed-selection"
     numeric[:] = 0
     assert query.compute().shape == (0,)
     actual = blosc2.blosc2_ext._native_order_indices(array, ["j", "i"], False, budget=1500)
