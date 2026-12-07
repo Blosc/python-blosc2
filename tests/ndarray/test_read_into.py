@@ -180,9 +180,8 @@ def test_other_keys_and_dtypes():
     b.read_into(out, (blosc2.asarray(np.array([1, 3])), slice(None)))  # a blosc2 index array in a tuple
     np.testing.assert_array_equal(out, a[[1, 3]])
     out = np.empty(int((a > 10).sum()), dtype=np.int16)
-    # a mask (lazy expression); its values come in chunk order, as from b[b > 10][:]
     b.read_into(out, b > 10)
-    np.testing.assert_array_equal(out, b[b > 10][:])
+    np.testing.assert_array_equal(out, a[a > 10])
     s = blosc2.asarray(np.array([(1.5, 2), (3.5, 4)], dtype=[("x", "f4"), ("y", "i4")]))
     out = np.empty(2, dtype=np.float32)
     s.read_into(out, "x")  # a field

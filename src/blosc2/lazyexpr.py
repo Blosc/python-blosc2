@@ -2850,6 +2850,17 @@ def slices_eval(  # noqa: C901
             chunks = temp.chunks
             del temp
 
+    if where is not None and len(where) == 1 and len(shape) > 1 and all(shape):
+        # Each selection tile must cover a contiguous interval in logical C order.
+        capacity = max(1, math.prod(chunks))
+        slab = [1] * len(shape)
+        for axis in reversed(range(len(shape))):
+            slab[axis] = min(shape[axis], capacity)
+            capacity //= slab[axis]
+            if slab[axis] < shape[axis]:
+                break
+        chunks = tuple(slab)
+
     # The starting point for the indices of the inputs
     leninputs = compute_start_index(shape, orig_slice) if orig_slice != () else 0
     lenout = 0

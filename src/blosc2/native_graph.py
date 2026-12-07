@@ -1717,14 +1717,7 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         ):
             return None
     indices = getattr(expr, "_indices", False)
-    if target.ndim > 1 and (
-        indices
-        or order
-        or any(
-            any(c < n for c, n in zip(a.chunks[1:], a.shape[1:], strict=True)) for a in (*sources, target)
-        )
-    ):
-        # Full trailing dimensions preserve the established traversal order across chunk grids.
+    if target.ndim > 1 and (indices or order):
         return None
     getitem = options.get("_getitem", False)
     # Indexed argsort consults its coordinate cache before planning, including after a reopen.
@@ -1925,7 +1918,7 @@ def _complex_precision_change(source, dtype, *, scan=False):
     return getattr(blosc2.blosc2_ext, capability, lambda: False)()
 
 
-def _direct_complex_reduction(expr, dtype):
+def _complex_reduction_eligible(expr, dtype):
     import blosc2
 
     if (
@@ -1937,10 +1930,21 @@ def _direct_complex_reduction(expr, dtype):
     ):
         return False
     root = expression_syntax(expr.expression)[0].body
+    if isinstance(root, ast.Name):
+        return len(expr.operands) == 1 and type(expr.operands.get(root.id)) in (np.ndarray, blosc2.NDArray)
     return (
-        isinstance(root, ast.Name)
-        and len(expr.operands) == 1
-        and type(expr.operands.get(root.id)) in (np.ndarray, blosc2.NDArray)
+        getattr(blosc2.blosc2_ext, "_b2nd_exec_mapped_complex_available", lambda: False)()
+        and all(
+            type(value) in (np.ndarray, blosc2.NDArray) and value.dtype == expr.dtype
+            for value in expr.operands.values()
+        )
+        and all(
+            isinstance(
+                node,
+                (ast.Name, ast.Load, ast.UnaryOp, ast.UAdd, ast.USub, ast.BinOp, ast.Add, ast.Sub, ast.Mult),
+            )
+            for node in ast.walk(root)
+        )
     )
 
 
@@ -1962,7 +1966,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     change_precision = operation == "mean" and _complex_precision_change(expr.dtype, requested)
     complex_mean = (
         operation == "mean"
-        and _direct_complex_reduction(expr, None if change_precision else dtype)
+        and _complex_reduction_eligible(expr, None if change_precision else dtype)
         and type(where) in (type(None), np.ndarray, blosc2.NDArray)
     )
     integer_mean = (
@@ -2113,11 +2117,16 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
         return None
+    callback_out = _has_output_callback(out)
     if out is not None and (
         type(out) not in (np.ndarray, blosc2.NDArray)
         or out.shape != schedule.info()["shape"]
         or out.dtype != schedule.info()["dtype"]
-        or (type(out) is blosc2.NDArray and not schedule.admit_array_output(adapter.arrays, out))
+        or (
+            type(out) is blosc2.NDArray
+            and not callback_out
+            and not schedule.admit_array_output(adapter.arrays, out)
+        )
         or (
             type(out) is np.ndarray
             and not out.flags.c_contiguous
@@ -2128,6 +2137,11 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         )
     ):
         return None
+    if callback_out:
+        from .lazyexpr import check_reopened_output
+
+        check_reopened_output(adapter.arrays, out)
+        blosc2.blosc2_ext.check_access_mode(out.schunk.urlpath, out.schunk.mode)
     if degenerate:
         with _checked_output_scratch(out) as scratch:
             result = compute_native_graph(
@@ -2154,11 +2168,19 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     if (integer_mean and where is not None) or complex_mean:
         return _mean_with_deferred_output(expr, (plan, adapter.arrays, True), out)
     # Execution failures propagate: never replay after the native request starts.
-    result = compute_native_graph(
-        expr, prepared=(plan, adapter.arrays, True), parallel_reductions=True, _getitem=True, out=out
-    )
-    _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
-    return result
+    with _checked_output_scratch(out if callback_out else None) as scratch:
+        result = compute_native_graph(
+            expr,
+            prepared=(plan, adapter.arrays, True),
+            parallel_reductions=True,
+            _getitem=True,
+            out=scratch if callback_out else out,
+        )
+        _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+        if callback_out:
+            out[...] = result
+            return out
+        return result
 
 
 @contextmanager
@@ -2184,10 +2206,14 @@ def _mean_with_deferred_output(expr, prepared, out):
                 raise ValueError("mean of an empty array is not defined") from None
             raise
         report = expr._native_execution_report
+        _translate_complex_map_flags(report)
         divide = report.get("mean_divide_flags", -1)
         if divide >= 0 and result.dtype.kind == "c":
             _translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
-            _translate_statistical_fp_flags(divide, "divide")
+            scalar_divide = (
+                report.get("complex_map_ops") and not result.ndim and result.dtype == np.complex128
+            )
+            _translate_statistical_fp_flags(divide, "scalar divide" if scalar_divide else "divide")
         else:
             _translate_statistical_fp_flags(report["fp_flags"], "divide")
         if out is not None:
@@ -2223,7 +2249,7 @@ def compute_native_scan_if_eligible(
     )
     accuracy = policy["fp_accuracy"] if fp_accuracy is None else fp_accuracy
     change_precision = _complex_precision_change(expr.dtype, dtype, scan=True)
-    complex_scan = _direct_complex_reduction(expr, None if change_precision else dtype)
+    complex_scan = _complex_reduction_eligible(expr, None if change_precision else dtype)
     if (
         _NUMPY_VALUE_PROMOTION
         or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)()
@@ -2290,7 +2316,7 @@ def compute_native_scan_if_eligible(
             include_initial=bool(include_initial),
         )
         plan = _compile_reduction_plan(adapter, root, jit, backend, accuracy, math_backend)
-        if not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
+        if not complex_scan and not native_weak_scalars_eligible(plan, expr.expression, expr.operands):
             return None
         schedule = plan.specialize(
             {name: (value.dtype, value.shape) for name, value in adapter.arrays.items()}, 0
@@ -2304,14 +2330,21 @@ def compute_native_scan_if_eligible(
     return _execute_native_scan(expr, plan, adapter.arrays, schedule, output, change_precision)
 
 
+def _has_output_callback(output):
+    import blosc2
+
+    return type(output) is blosc2.NDArray and (output.schunk._has_prefilter or output.schunk._has_postfilter)
+
+
 def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision):
     import blosc2
 
-    callback_output = type(output) is blosc2.NDArray and (
-        output.schunk._has_prefilter or output.schunk._has_postfilter
-    )
+    callback_output = _has_output_callback(output)
     if callback_output:
         blosc2.blosc2_ext.check_access_mode(output.schunk.urlpath, output.schunk.mode)
+    deferred_output = callback_output or (
+        output is not None and expr.dtype.kind == "c" and not plan.info()["identity"]
+    )
     if output is not None and (
         type(output) not in (np.ndarray, blosc2.NDArray)
         or output.shape != schedule.info()["shape"]
@@ -2333,21 +2366,31 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
     if output is None and nbytes > 4 * blosc2.MAX_FAST_PATH_SIZE:
         return None
     expr.__dict__.pop("_native_execution_report", None)
-    with _checked_output_scratch(output if callback_output else checked_out) as scratch:
+    with _checked_output_scratch(output if deferred_output else checked_out) as scratch:
         result = compute_native_graph(
             expr,
             prepared=(plan, inputs, True),
             parallel_reductions=True,
             _getitem=True,
-            out=scratch if callback_output or checked_out is not None else output,
-            checked_scan_out=None if callback_output else checked_out,
+            out=scratch if deferred_output or checked_out is not None else output,
+            checked_scan_out=None if deferred_output else checked_out,
             scan_fp_operation="accumulate" if callback_output else None,
         )
-        if callback_output:
+        if deferred_output:
             output[...] = result
             expr._native_execution_report["output_copy_bytes"] = result.nbytes
             return output
         return result
+
+
+def _translate_complex_map_flags(report):
+    ops = report.get("complex_map_ops", 0)
+    flags = report.get("complex_map_flags", 0)
+    labels = (None, "add", "subtract", "multiply", "negative", "positive")
+    while flags:
+        _translate_statistical_fp_flags(flags & 15, labels[ops & 15])
+        flags >>= 4
+        ops >>= 4
 
 
 def _translate_statistical_fp_flags(flags, operation):
@@ -3787,7 +3830,8 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         operation = scan_fp_operation or (
             "accumulate" if result.dtype.kind == "c" else plan.reduction_info()["op"]
         )
-        flags = report["fp_flags"]
+        _translate_complex_map_flags(report)
+        flags = report["scan_arithmetic_flags"] if report.get("complex_map_ops") else report["fp_flags"]
         if report.get("cast_flags"):
             _translate_statistical_fp_flags(report["cast_flags"], "cast")
             flags = report["scan_arithmetic_flags"]

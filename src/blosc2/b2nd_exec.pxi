@@ -57,6 +57,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t staging_bytes
         size_t interpreter_calls, jit_calls
         unsigned cast_flags, scan_arithmetic_flags
+        uint64_t complex_map_ops, complex_map_flags
         int mean_divide_flags
     ctypedef struct b2_exec_storage_report:
         b2_exec_report execution
@@ -221,6 +222,10 @@ def _b2nd_exec_masked_integer_mean_available():
 
 def _b2nd_exec_complex_reductions_available():
     return bool(b2_exec_complex_reductions_available())
+
+
+def _b2nd_exec_mapped_complex_available():
+    return b2_exec_complex_reductions_available() >= 5
 
 
 def _b2nd_exec_widened_complex_scan_available():
@@ -1143,16 +1148,20 @@ cdef class _TypedExecPlan:
             metadata[i].ndim = len(shape)
             for j, extent in enumerate(shape):
                 metadata[i].shape[j] = extent
-        if (not self._staged and self._info.reducer == 13 and count == 1
-                and np.dtype(inputs[0][0]).kind == "c"):
+        if (not self._staged and self._info.reducer == 13 and count
+                and _numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype).kind == "c"):
             import math
             from .typed_exec import numpy_complex_contraction
-            shape = inputs[0][1]
+            shape = inputs[0][1] if count == 1 else np.broadcast_shapes(*(entry[1] for entry in inputs))
             axis = self._info.axes[0] % len(shape) if self._info.has_axes and shape else None
             length = shape[axis] if axis is not None else math.prod(shape)
             if length > 1:
                 strided = axis is not None and math.prod(shape[axis + 1:]) > 1
                 contraction = numpy_complex_contraction(_numpy_dtype_from_me_dtype(<me_dtype>self._info.dtype), min(64, length), strided)
+        if (not self._staged and not self._info.identity and count and
+                _numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype).kind == "c"):
+            from .typed_exec import numpy_complex_contraction
+            contraction |= numpy_complex_contraction(_numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype), 64, False, map_product=True) << 4
         with nogil:
             if self._staged:
                 rc = b2_st_specialize(self._plan, metadata, count, tile_items, max_mapped_bytes,
@@ -1360,6 +1369,7 @@ cdef class _TypedExecSchedule:
             "worker_scratch_bytes": report.execution.worker_bytes,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
+            "complex_map_ops": report.execution.complex_map_ops, "complex_map_flags": report.execution.complex_map_flags,
             "mean_divide_flags": report.execution.mean_divide_flags,
             "cast_flags": report.execution.cast_flags,
             "scan_arithmetic_flags": report.execution.scan_arithmetic_flags,
@@ -1504,6 +1514,7 @@ cdef class _TypedExecSchedule:
             "input_materialization_bytes": 0, "tasks": report.execution.tasks or 1,
             "jit_calls": report.execution.jit_calls, "interpreter_calls": report.execution.interpreter_calls,
             "has_jit": bool(report.execution.jit_calls),
+            "complex_map_ops": report.execution.complex_map_ops, "complex_map_flags": report.execution.complex_map_flags,
             "mean_divide_flags": report.execution.mean_divide_flags,
             "cast_flags": report.execution.cast_flags,
             "scan_arithmetic_flags": report.execution.scan_arithmetic_flags,
@@ -1582,6 +1593,7 @@ cdef class _TypedExecSchedule:
                         "gather_bytes": report.gather_bytes, "gathered_bytes": report.gathered_bytes,
                         "staging_bytes": report.staging_bytes,
                         "tasks": report.tasks or 1, "worker_scratch_bytes": report.worker_bytes,
+                        "complex_map_ops": report.complex_map_ops, "complex_map_flags": report.complex_map_flags,
                         "mean_divide_flags": report.mean_divide_flags,
                         "cast_flags": report.cast_flags,
                         "scan_arithmetic_flags": report.scan_arithmetic_flags,

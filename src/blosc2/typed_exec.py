@@ -17,8 +17,8 @@ from .expression_graph import _NUMPY_VALUE_PROMOTION, expression_syntax
 
 
 @lru_cache(maxsize=32)
-def numpy_complex_contraction(dtype, length, strided):
-    """Identify fused products in this NumPy build's complex accumulate loop."""
+def numpy_complex_contraction(dtype, length, strided, *, map_product=False):
+    """Identify the fused terms in the installed NumPy multiply or accumulate loop."""
     delta = 2.0 ** (-13 if dtype == np.dtype("complex64") else -27)
     high, low = 1 + delta, 1 - delta
     mode = 0
@@ -29,9 +29,12 @@ def numpy_complex_contraction(dtype, length, strided):
         (8, complex(1, high), complex(low, -1)),
     ):
         # Cancellation leaves delta squared only when the indicated product is fused.
-        probe = np.ones((length, 3) if strided else (length,), dtype=dtype)
-        probe[0], probe[1] = first, second
-        value = np.cumprod(probe, axis=0)[1].flat[0]
+        if map_product:
+            value = np.multiply(np.full(length, first, dtype), np.full(length, second, dtype))[0]
+        else:
+            probe = np.ones((length, 3) if strided else (length,), dtype=dtype)
+            probe[0], probe[1] = first, second
+            value = np.cumprod(probe, axis=0)[1].flat[0]
         if (value.real if bit < 4 else value.imag) != 0:
             mode |= bit
     return mode

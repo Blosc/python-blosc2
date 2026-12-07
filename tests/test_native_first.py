@@ -1122,6 +1122,26 @@ def test_wide_text_order_with_partial_record_ties():
     np.testing.assert_array_equal(result[:], np.argsort(values, order="name", kind="stable"))
 
 
+@pytest.mark.parametrize(
+    ("op", "callback"), [("mean", "prefilter"), ("var", "postfilter"), ("std", "prefilter")]
+)
+def test_statistics_callback_destination(op, callback, native_first_runtime):
+    values = np.arange(24, dtype=np.float64).reshape(4, 6)
+    output = blosc2.zeros((4,), dtype="f8", cparams={"nthreads": 1}, dparams={"nthreads": 1})
+    expr = blosc2.lazyexpr("x", {"x": values})
+
+    @getattr(output.schunk, callback)(np.float64, np.float64)
+    def add_one(inputs, result, offset):
+        result[:] = inputs + 1
+
+    try:
+        assert getattr(expr, op)(axis=1, out=output) is output
+        np.testing.assert_allclose(output[:], getattr(np, op)(values, axis=1) + 1)
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+    finally:
+        getattr(output.schunk, "remove_" + callback)("add_one")
+
+
 def test_opposite_endian_integer_record_order():
     if not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)():
         pytest.skip("Requires the native ordering API")
@@ -1158,17 +1178,20 @@ def test_extended_record_order(dtype):
             )
 
 
-def test_multidimensional_compressed_selection():
+@pytest.mark.parametrize(("xc", "yc"), [((2, 7), (3, 7)), ((2, 4), (3, 3))])
+def test_multidimensional_compressed_selection(xc, yc, monkeypatch):
     if blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)():
         pytest.skip("Requires the multidimensional selection reader")
     values = np.arange(35).reshape(5, 7)
-    x = blosc2.asarray(values, chunks=(2, 7), blocks=(1, 3))
-    y = blosc2.asarray(values % 3, chunks=(3, 7), blocks=(2, 3))
+    x = blosc2.asarray(values, chunks=xc, blocks=(1, 3))
+    y = blosc2.asarray(values % 3, chunks=yc, blocks=(2, 3))
     expr = x[(x > 5) & (y < 2)]
     expected = values[(values > 5) & (values % 3 < 2)]
     np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
     np.testing.assert_array_equal(expr[:], expected)
     assert expr._native_execution_report["route"] == "compressed-selection"
+    monkeypatch.setattr(blosc2.blosc2_ext, "_select_available", lambda: False)
+    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
 
 
 def test_compressed_selection_and_subset_ordering(tmp_path):
@@ -1395,3 +1418,17 @@ def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
             result = source.cumulative_prod()
             np.testing.assert_array_equal(result.real, expected.real)
             np.testing.assert_array_equal(result.imag, expected.imag)
+
+
+def test_mapped_complex_overflow_before_mask_and_output(automatic_native_runtime):
+    if not blosc2.blosc2_ext._b2nd_exec_mapped_complex_available():
+        pytest.skip("Requires native mapped complex arithmetic")
+    values = np.array([1e30j, 2j, 3j], dtype=np.complex64)
+    expr = blosc2.lazyexpr("x*x", {"x": blosc2.asarray(values, chunks=(2,), blocks=(1,))})
+    mask = np.array([False, True, True])
+    with pytest.warns(RuntimeWarning, match="overflow encountered in multiply"):
+        assert expr.mean(where=mask) == -6.5
+    output = np.full(values.shape, 7j, dtype=np.complex64)
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="multiply"):
+        expr.cumulative_sum(out=output)
+    np.testing.assert_array_equal(output, 7j)

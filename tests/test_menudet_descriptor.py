@@ -192,7 +192,7 @@ def test_constructor_ramp_uses_native_affine_or_imports_once_and_keeps_partition
     shape = (9, 11, 13)
     partitions = blosc2.compute_chunks_blocks(shape, dtype=np.float64)
     result = blosc2.linspace(0, 1, shape=shape, jit=False)
-    if blosc2_ext._affine_available() and not blosc2.IS_WASM:
+    if blosc2_ext._affine_available():
         assert not imports
     else:
         assert len(imports) == 1

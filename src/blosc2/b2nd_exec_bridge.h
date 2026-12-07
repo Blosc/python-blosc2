@@ -79,6 +79,7 @@ typedef struct {
     size_t staging_bytes;
     size_t interpreter_calls, jit_calls;
     unsigned cast_flags, scan_arithmetic_flags;
+    uint64_t complex_map_ops, complex_map_flags;
     int mean_divide_flags;
 } b2_exec_report;
 
@@ -299,7 +300,9 @@ static int b2_exec_mean_available(void) {
 #endif
 static int b2_exec_complex_reductions_available(void) {
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
-#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4 && ME_SCAN_SPAN_API >= 5
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 5 && ME_SCAN_SPAN_API >= 6
+    return b2_exec_available() ? 5 : 0;
+#elif B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4 && ME_SCAN_SPAN_API >= 5
     return b2_exec_available() ? 4 : 0;
 #elif B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 3 && ME_SCAN_SPAN_API >= 4
     return b2_exec_available() ? 3 : 0;
@@ -589,7 +592,10 @@ static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size
     sopts.max_mapped_bytes = budget;
     sopts.pairwise_sum = pairwise_sum != 0;
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
-    sopts.complex_contraction = (uint8_t)contraction;
+    sopts.complex_contraction = (uint8_t)(contraction & 15);
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 5
+    sopts.complex_map_contraction = (uint8_t)(contraction >> 4);
+#endif
 #else
     (void)contraction;
 #endif
@@ -656,6 +662,11 @@ static void b2_exec_fill_report(b2_exec_report *report, const b2nd_exec_report_t
     report->direct_tiles = native->direct_tiles;
     report->mapped_bytes = native->mapped_bytes;
     report->fp.flags = native->fp.flags;
+    report->complex_map_ops = report->complex_map_flags = 0;
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 5
+    report->complex_map_ops = native->complex_map_ops;
+    report->complex_map_flags = native->complex_map_flags;
+#endif
     report->mean_divide_flags = -1;
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4
     report->mean_divide_flags = native->mean_divide_flags;
