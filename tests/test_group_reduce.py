@@ -19,6 +19,7 @@ def test_group_reduce_size_and_sum_integer_keys():
 
 
 def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tmp_path):
+    monkeypatch.setattr("blosc2.groupby._MAX_RESIDENT_GROUP_BYTES", 0)
     if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
         pytest.skip("Requires the C grouped-count executor")
     keys = blosc2.asarray(
@@ -38,6 +39,18 @@ def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tm
         assert counts.dtype == np.dtype("int64")
         np.testing.assert_array_equal(groups, [3, 7, 65535])
         np.testing.assert_array_equal(counts, expected)
+
+
+def test_small_persistent_group_count_uses_resident_path(monkeypatch, tmp_path):
+    keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16), urlpath=tmp_path / "small.b2nd")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Small grouped count entered the bounded native path")
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_group_counts", forbidden)
+    groups, counts = blosc2.group_reduce(keys)
+    np.testing.assert_array_equal(groups, [1, 2])
+    np.testing.assert_array_equal(counts, [1, 2])
 
 
 def test_int_keys_float_aggs_with_nan_values():

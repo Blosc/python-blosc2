@@ -723,6 +723,7 @@ def test_extended_native_eye(dtype, tmp_path, monkeypatch):
 
 
 def test_native_last_axis_argsort(tmp_path, monkeypatch):
+    monkeypatch.setattr("blosc2.ndarray._CHUNKWISE_MAX_NBYTES", 0)
     if not getattr(blosc2.blosc2_ext, "_native_order_rows_available", lambda: False)():
         pytest.skip("Requires the C row sort")
     values = np.resize([5.0, np.nan, -0.0, 0.0, 5.0, 1.0, -3.0], (4, 9, 17))

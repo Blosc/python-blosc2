@@ -29,6 +29,8 @@ from blosc2.schema import bool as b2_bool
 from blosc2.schema import field as b2_field
 from blosc2.schema_compiler import _validate_column_name
 
+_MAX_RESIDENT_GROUP_BYTES = 32 * 1024**2
+
 if TYPE_CHECKING:  # pragma: no cover
     from blosc2.ctable import CTable
 
@@ -2488,7 +2490,7 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
         type(keys) is blosc2.NDArray
         and keys.ndim == 1
         and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-        and (keys.urlpath is not None or keys.nbytes > 32 * 1024**2)
+        and keys.nbytes > _MAX_RESIDENT_GROUP_BYTES
         and (
             op == "size"
             or (

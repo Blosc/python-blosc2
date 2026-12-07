@@ -8368,7 +8368,7 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
             and array.ndim > 1
             and order is None
             and "dtype" not in kwargs
-            and (path is not None or array.size * np.dtype("int64").itemsize > _CHUNKWISE_MAX_NBYTES)
+            and array.size * np.dtype("int64").itemsize > _CHUNKWISE_MAX_NBYTES
             and (path is None or not os.path.exists(path))
         ):
             ordered = rows(array, kwargs)
