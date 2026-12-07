@@ -4,7 +4,7 @@ import pytest
 import blosc2
 from blosc2.dsl_kernel import SourceKernel
 from blosc2.storage_readers import StorageReader, storage_reader_eligible
-from conftest import typed_graph_route
+from conftest import admitted_tasks, typed_graph_route
 
 
 def inject_typed_failure(monkeypatch, fail):
@@ -88,7 +88,8 @@ def test_partial_read_stays_bounded(dispatch_runtime, monkeypatch):
     np.testing.assert_array_equal(lazy[100:200], (values * 2 - 1)[100:200])
     expected = (
         "c-blosc2-logical-partitions"
-        if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)() else "bounded-readers"
+        if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
+        else "bounded-readers"
     )
     assert lazy._source_execution_report["route"] == expected
 
@@ -102,6 +103,34 @@ def test_mismatched_layouts_stay_bounded(dispatch_runtime, monkeypatch):
     monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", forbidden)
     np.testing.assert_array_equal(lazy[:], values * 2 - 1)
     assert lazy._source_execution_report["route"] == typed_graph_route("bounded-readers", storage=True)
+
+
+def test_borrowed_map_lets_c_schedule_and_rebind(dense_dispatch_runtime, monkeypatch):
+    from blosc2 import resident_execution
+
+    if not blosc2.blosc2_ext._b2nd_exec_automatic_schedule_available():
+        pytest.skip("Requires the automatic C scheduler")
+    values = np.arange(600_003, dtype=np.float64)
+    source = blosc2.asarray(values, chunks=(16384,), blocks=(1024,))
+    lazy = kernel(jit=False).lazy({"x": source, "y": values})
+    specialize = resident_execution.prepare_kernel_schedule
+    schedules = []
+
+    def prepare(*args, **kwargs):
+        bound = specialize(*args, **kwargs)
+        schedules.append(bound)
+        return bound
+
+    monkeypatch.setattr(resident_execution, "prepare_kernel_schedule", prepare)
+    monkeypatch.setattr(blosc2, "nthreads", 1)
+    np.testing.assert_array_equal(lazy[:], 2 * values - 1)
+    assert lazy._source_execution_report["tasks"] == 1
+    monkeypatch.setattr(blosc2, "nthreads", 4)
+    values += 1
+    np.testing.assert_array_equal(lazy[:], 2 * values - 2)
+    assert len(schedules) == 1
+    if admitted_tasks(4) > 1:
+        assert lazy._source_execution_report["tasks"] > 1
 
 
 def test_single_chunk_failure_never_replays(dense_dispatch_runtime, monkeypatch):

@@ -198,13 +198,12 @@ class MenudetLazyArray(LazyArray):
             )
 
             if typed_storage_inputs_eligible(self.inputs):
-                count = prod(self._domain)
-                workers = (
-                    max(1, min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS))
-                    if not blosc2.IS_WASM
-                    else 1
-                )
-                tile = min(4096, max(1, count // workers))
+                workers = 1 if blosc2.IS_WASM else blosc2.nthreads
+                tile = 65536  # The borrowed plan asks capable C executors for an automatic schedule.
+                if not blosc2.blosc2_ext._b2nd_exec_automatic_schedule_available():
+                    count = prod(self._domain)
+                    workers = max(1, min(workers, 32, count // MINIMUM_WORKER_ITEMS))
+                    tile = min(4096, max(1, count // workers))
                 signature = (
                     tile,
                     tuple((name, value.dtype.str, value.shape) for name, value in self.inputs.items()),
