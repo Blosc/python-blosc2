@@ -226,6 +226,17 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #else
 #define b2_sort_text_available() 0
 #endif
+#if B2ND_ARGSORT_API >= 4
+#define b2_sort_extended_available() b2nd_argsort_extended_available()
+#else
+#define b2_sort_extended_available() 0
+#define B2ND_SORT_FLOAT16 64
+#define B2ND_SORT_TIME64 65
+#define B2ND_SORT_ISNAN32 66
+#define B2ND_SORT_ISNAN64 67
+#define B2ND_SORT_FLOAT16_NAN_FIRST 68
+#define B2ND_SORT_SWAPPED 128
+#endif
 #if B2ND_ARGSORT_API >= 2
 #define b2_sort_runs_available() b2nd_exec_available()
 #define b2_sort_subset b2nd_argsort_subset

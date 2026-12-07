@@ -9488,11 +9488,12 @@ def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagon
     if diagonal is not None:
         k = diagonal
         offset = &k
-    if not _nogil_enter(not blosc2.IS_WASM and not blosc2.ucodecs_registry and not blosc2.ufilters_registry):
-        return None
-    with nogil:
+    if _nogil_enter(not blosc2.IS_WASM and not blosc2.ucodecs_registry and not blosc2.ufilters_registry):
+        with nogil:
+            rc = b2_generate(ctx.ptr, &array, handle._handle, handle._is_core, offset)
+        _nogil_exit()
+    else:
         rc = b2_generate(ctx.ptr, &array, handle._handle, handle._is_core, offset)
-    _nogil_exit()
     _check_rc(rc, "Could not materialize generator")
     result = blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
                             _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))

@@ -95,6 +95,14 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_affine_available()
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
+    int b2_sort_extended_available()
+    enum:
+        B2ND_SORT_FLOAT16
+        B2ND_SORT_TIME64
+        B2ND_SORT_ISNAN32
+        B2ND_SORT_ISNAN64
+        B2ND_SORT_FLOAT16_NAN_FIRST
+        B2ND_SORT_SWAPPED
     int b2_sort_text_available()
     int b2_select_available()
     int b2_select_nd_available()
@@ -458,6 +466,16 @@ cdef object typed_output_view_binding(np.ndarray array, b2_exec_output_view *out
     return root
 
 
+def _extended_order_available():
+    return bool(b2_sort_extended_available())
+
+
+# NumPy's structured half comparator can order NaNs before finite keys.
+cdef bint _record_half_nan_first = np.argsort(
+    np.array([(1,), (np.nan,)], dtype=[("key", "f2")]), kind="stable"
+)[0] == 1
+
+
 def _native_order_indices(NDArray array, order, include_remaining, subset=None, size_t budget=64 * 1024**2):
     cdef size_t local_offsets[128], nkeys, capacity, width = 0, count, rowbytes
     cdef size_t *offsets = local_offsets
@@ -489,7 +507,7 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             return None
         key_count = sum(dt.itemsize // (4 if dt.kind == "U" and dt.isnative else 1)
                         if dt.kind in "SU" or (dt.kind in "iu" and not dt.isnative)
-                        else 1 for dt, _ in fields)
+                        else 4 if dt.kind == "c" else 1 for dt, _ in fields)
         if key_count > 128:
             if not b2_sort_text_available():
                 return None
@@ -503,6 +521,36 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             types = <b2_sort_dtype *>extra_types.data
         nkeys = 0
         for field_dtype, offset in fields:
+            if (field_dtype.kind in "mMc" or
+                    (field_dtype.kind == "f" and (field_dtype.itemsize == 2 or not field_dtype.isnative))):
+                if not b2_sort_extended_available():
+                    return None
+                swapped = 0 if field_dtype.isnative else B2ND_SORT_SWAPPED
+                if field_dtype.kind == "c" and field_dtype.itemsize in (8, 16):
+                    unit_width = field_dtype.itemsize // 2
+                    component = _me_dtype_from_numpy_dtype(np.dtype("f4" if unit_width == 4 else "f8"))
+                    nan_key = B2ND_SORT_ISNAN32 if unit_width == 4 else B2ND_SORT_ISNAN64
+                    for projection, part in ((nan_key, 0), (nan_key, unit_width),
+                                             (component, 0), (component, unit_width)):
+                        types[nkeys] = <b2_sort_dtype>(projection | swapped)
+                        offsets[nkeys] = offset + part
+                        nkeys += 1
+                else:
+                    unit_width = field_dtype.itemsize
+                    if field_dtype.kind in "mM" and unit_width == 8:
+                        projection = B2ND_SORT_TIME64
+                    elif field_dtype.kind == "f" and unit_width in (2, 4, 8):
+                        projection = (B2ND_SORT_FLOAT16 if unit_width == 2 else
+                                      _me_dtype_from_numpy_dtype(field_dtype.newbyteorder("=")))
+                        if unit_width == 2 and dtype.names and include_remaining and _record_half_nan_first:
+                            projection = B2ND_SORT_FLOAT16_NAN_FIRST
+                    else:
+                        return None
+                    types[nkeys] = <b2_sort_dtype>(projection | swapped)
+                    offsets[nkeys] = offset
+                    nkeys += 1
+                width = max(width, unit_width)
+                continue
             if field_dtype.kind in "iu" and not field_dtype.isnative:
                 # Integer order is lexicographic in significance order, with a signed leading byte.
                 for byte in range(field_dtype.itemsize):

@@ -6790,9 +6790,6 @@ def materialize_generator(kernel, shape, dtype, options, *, diagonal=None):
         not shape
         or not dtype.isnative
         or options.get("out") is not None
-        or blosc2.IS_WASM
-        or blosc2.ucodecs_registry
-        or blosc2.ufilters_registry
         or not getattr(blosc2_ext, "_generator_available", lambda: False)()
     ):
         return None
@@ -6915,7 +6912,6 @@ def _native_constructor_policy(execution):
     return (
         execution["jit"] in (None, False)
         and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
-        and not blosc2.IS_WASM
         and not builtins.any(
             execution.get(k)
             for k in (
@@ -7488,7 +7484,6 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         or (dtype.kind == "c" and dtype.itemsize not in (8, 16))
         or not dtype.isnative
         or (dtype.kind == "f" and dtype.itemsize not in (4, 8))
-        or blosc2.IS_WASM
         or execution.get("jit_backend") == "js"
     ):
         lazyarr = blosc2.lazyudf(fill_eye, (k,), dtype=dtype, shape=shape)

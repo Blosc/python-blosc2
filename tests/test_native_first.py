@@ -1134,6 +1134,30 @@ def test_opposite_endian_integer_record_order():
         np.testing.assert_array_equal(blosc2.blosc2_ext._native_order_indices(source, "x", True), expected)
 
 
+@pytest.mark.parametrize("dtype", ["f2", "M8[D]", "m8[s]", "c16"])
+def test_extended_record_order(dtype):
+    key = np.dtype(dtype).newbyteorder("S")
+    values = np.empty(258, dtype=[("key", key), ("tie", "u1")])
+    if key.kind == "c":
+        samples = [complex(r, i) for r in (1, -3, np.nan) for i in (0, 4, np.nan)]
+    elif key.kind == "f":
+        samples = [-np.inf, np.nan, 0.0, -0.0, -3.0, np.inf]
+    else:
+        samples = [np.iinfo("i8").min, -1, 0, np.iinfo("i8").max, 7]
+    values["key"] = np.resize(np.array(samples, dtype=key), values.size)
+    values["tie"] = np.arange(values.size) % 17
+    source = blosc2.asarray(values, chunks=(19,), blocks=(7,))
+    expected = np.argsort(values, order="key", kind="stable")
+    np.testing.assert_array_equal(blosc2.argsort(source, order="key")[:], expected)
+    if not blosc2.IS_WASM and getattr(blosc2.blosc2_ext, "_extended_order_available", lambda: False)():
+        subset = np.arange(values.size - 1, -1, -2, dtype="i8")
+        for budget in (2048, 65536):
+            actual = blosc2.blosc2_ext._native_order_indices(source, "key", True, subset, budget)
+            np.testing.assert_array_equal(
+                actual, subset[np.argsort(values[subset], order="key", kind="stable")]
+            )
+
+
 def test_multidimensional_compressed_selection():
     if blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)():
         pytest.skip("Requires the multidimensional selection reader")

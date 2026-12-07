@@ -122,6 +122,27 @@ def read(schunk):
     return out
 
 
+def test_native_ramp_with_python_codec_or_filter(python_cparams):
+    if not getattr(blosc2.blosc2_ext, "_generator_available", lambda: False)():
+        pytest.skip("Requires the native generator writer")
+    cparams, encode, decode = python_cparams
+    lazy = blosc2.arange(4096, dtype=np.int64, lazy=True, jit=False)
+    options = {
+        "cparams": {**cparams, "typesize": 8},
+        "dparams": DPARAMS,
+        "chunks": (1024,),
+        "blocks": (256,),
+    }
+    encoded, decoded = calls[encode], calls[decode]
+    result = lazy.compute(**options)
+    assert lazy._source_execution_report["route"] == "c-blosc2-generator"
+    np.testing.assert_array_equal(result[:], np.arange(4096))
+    assert calls[encode] > encoded
+    assert calls[decode] > decoded
+    with fail(encode):
+        lazy.compute(**options)
+
+
 WRITE_PATHS = ["append", "insert", "update", "setitem"]
 
 
