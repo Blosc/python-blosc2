@@ -7,8 +7,8 @@
 """Chunk-parallel NumPy-quality random generators producing :class:`blosc2.NDArray`.
 
 Each chunk gets its own independent stream spawned from a root
-:class:`numpy.random.SeedSequence`. Eligible uniform draws use the C PCG64
-writer. NumPy-backed distributions can fill chunks concurrently.
+:class:`numpy.random.SeedSequence`. Eligible uniform, integer and normal draws
+use the C PCG64 writer. NumPy-backed distributions can fill chunks concurrently.
 Results are reproducible for a given ``(seed, call order, shape, chunks)``; changing
 the chunk layout changes the values, since the chunk grid determines the stream
 assignment.
@@ -62,6 +62,7 @@ def _native_random_parameters(dst, method, args, kwargs):
             mask = (1 << (8 * dst.dtype.itemsize)) - 1
             return (2, 0.0, 1.0, low & mask, high - low - (not kwargs["endpoint"]), False)
     if blosc2.blosc2_ext._random_sample_available() >= 2:
+        # shortcut: retain short float32 draws until native sampling wins with fewer chunks.
         if (
             method == "standard_normal"
             and dst.dtype in (np.dtype("float32"), np.dtype("float64"))

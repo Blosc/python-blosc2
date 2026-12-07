@@ -368,24 +368,27 @@ compatibility execution.
 
 | Route | Native coverage added | Open routes |
 | --- | --- | --- |
-| Reductions and scans | Basic compressed slices with an unmasked integer mean use the selected reader and the existing modular reducer. A bounded resident destination publishes after diagnostics. | Masked, advanced and unsupported slices, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
-| Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. The resident slice remains a view. Admission avoids inner chunk revisits with the single-chunk selected reader. | Wider mixed slices, remaining elementwise and WHERE fallback routes, and the historical Linux arm64 selection gate. |
-| Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs to a new persistent destination or a large in-memory result. Existing indexed, filtered, text and spill routes retain their policies. | Small in-memory row sorts, other multidimensional key contracts, and the row-sort latency gate. |
+| Reductions and scans | Unmasked basic-slice means use the selected reader with floating or integer accumulation. Compatible bounded NumPy destinations, including aliases and strided views, publish after diagnostics. | Masked, advanced and unsupported slices, empty selections, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
+| Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes, and the historical Linux arm64 selection gate. Stripes larger than the budget can still require repeated decoding. |
+| Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
 | Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
-| Random generation | The C writer owns float32/64 PCG64 draws and compressed writes for `Generator.random`. Eligible one-dimensional inputs use block prefilters to generate samples in parallel. Python supplies the existing NumPy SeedSequence child states in chunk order. Results match the previous implementation for the same seed, call order and chunk grid, independently of worker count. | Native seed derivation, parallel generation for other layouts and compression settings, other distributions, permutations and mutating RNG calls. |
+| Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in 1-D, including clevel zero. The other native samplers generate independent 1-D chunks concurrently, bounding their two worker buffers together to 64 MiB. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, other layouts, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
-| Group reductions and tables | Native uint8/uint16 grouped size and non-NaN float count use bounded compressed reads. Eligible single-key `CTable.group_by().size()` passes its live-row mask and publishes the usual CTable result. | Generic keys and aggregation states, nullable key or value sidecars, and the grouped-count latency gate. |
+| Group reductions and tables | Native uint8/uint16 grouped size and non-NaN float count use contiguous bounded compressed reads for persistent or large inputs. Small resident `group_reduce` calls use resident kernels. Eligible single-key `CTable.group_by().size()` passes its live-row mask and publishes the usual CTable result. | Generic keys and aggregation states, nullable key or value sidecars, and broader large-input performance qualification. |
 | FFT and object paths | The fourteen FFT entry points still raise `NotImplementedError`. Iterator consumption in `fromiter` and object conversion are retrieval and binding operations. | Successful built-in arithmetic reached through object-facing APIs is tracked by its numerical family. |
 
-This checkpoint lands eligible routes from both milestones. It leaves the
-compatibility implementations in place for the open contracts above. The
-broader mixed-slice route was slower on macOS because it repeatedly decoded
-inner chunks, so admission is limited to slices that fit the current reader's
-cache. Native row argsort and grouped counts remain available for the
-bounded-memory cases. Their latency gates are still open.
+The first checkpoint landed eligible routes from both milestones and retained
+compatibility implementations for open contracts. Its broader mixed-slice
+route was slower on macOS because it repeatedly decoded inner chunks, so that
+checkpoint limited mixed-slice admission. Its native row argsort and grouped
+counts missed their latency gates. The scoped follow-up expands the reader
+cache, selects resident ordering for small outputs and removes per-row index
+vectors from native grouped counts.
 
-The independent wheel builds use C-Blosc2 `267a6209` and miniexpr
+### Initial checkpoint qualification
+
+At that first checkpoint, the independent wheel builds used C-Blosc2 `267a6209` and miniexpr
 `22e495d8`. The macOS wheel passed 13,564 default tests and both heavy scans.
 The focused rerun after the final Python changes passed 1,225 tests.
 The installed C client passed on macOS and Linux arm64. The Lima wheel
@@ -413,3 +416,74 @@ both systems. Persistent argsort had upper bounds of 1.097 on macOS and
 1.298 on Linux arm64. Group size had upper bounds of 1.229 and 1.130,
 respectively. These runs cover public-call latency. Baseline calibration,
 direct-C timing and peak-memory measurements for the new cases remain open.
+
+### Scoped follow-up qualification
+
+The five scoped deliverables in section 4 of the revised plan are implemented.
+The matched native pins are C-Blosc2 `7c37d84f` and miniexpr `fee26deb`.
+Independent macOS and Linux arm64 wheels passed their installed-header C
+clients without a Python runtime. Native coverage includes cache decode counts,
+contiguous grouped reads, seeded samplers and empty radix-ordering calls.
+
+The macOS default suite passed 13,583 tests with 165 skips, and both heavy scans
+passed. After the final sampler-policy and empty-ordering refinements, fresh
+wheels passed 822 targeted macOS tests and 820 Linux tests with two skips.
+The final local Pyodide wheel passed 473 tests with eight skips and two
+deselections under Node. These results qualify the scoped routes, with the
+remaining contracts in the table above still open.
+
+Qualification exposed nested shared-pool requests that could deadlock and,
+when only the worker count was clamped, leave compressed blocks unprocessed.
+C-Blosc2 now serializes nested requests and partitions all blocks using the
+actual worker count. Native compression/decompression round-trip regressions
+pass on both operating systems. The samplers use independent chunk jobs with
+serial compression inside each job, within the requested worker allowance.
+
+Two measured dispatch decisions retain compatibility execution. Small row
+argsort outputs use resident ordering, even for persistent destinations.
+Float32 standard-normal draws use NumPy when fewer chunks are available than
+compression workers. Persistent grouped counts retain native execution with
+the new contiguous reader. These decisions preserve the bounded native routes
+for larger workloads without declaring their whole families migrated.
+
+The previous compatibility reducer returns incorrect zeros for the wide
+reverse-slice mean. That case is now a correctness regression. Latency
+comparisons use a narrower reverse slice for which both revisions are correct.
+Seed derivation still uses NumPy SeedSequence. Unsupported distribution
+parameters, layouts and registered Python compression callbacks retain their
+compatibility paths. Windows, direct-C latency, peak-memory measurements and
+the broader migration inventory remain unqualified by this follow-up.
+
+Local public-call measurements compare this stack with `8c917ba5` in 32 warm
+paired blocks per OS, after baseline-versus-baseline calibration. All ten
+calibrations and comparisons pass the 1.05 upper-confidence-bound latency
+budget on both systems. Speedups below are baseline time divided by candidate
+time. Both arms request eight generation/compression workers. RNG draws use
+1,048,583 elements, 1 MiB chunks, 32 KiB blocks and Zstd level 1 with shuffle.
+The larger float32 case has 4,194,311 elements.
+
+| Workload | macOS arm64 speedup | Lima Linux arm64 speedup |
+| --- | ---: | ---: |
+| Small persistent row argsort | 1.15× | 1.31× |
+| Persistent unsigned-key group size | 1.27× | 1.69× |
+| Wide mixed slice | 2.38× | 3.11× |
+| Selected real mean | 0.98× | 1.00× |
+| Uniform float64 | 1.17× | 1.91× |
+| Integers int32 | 1.28× | 2.19× |
+| Integers int64 | 1.69× | 3.74× |
+| Normal float64 | 1.18× | 1.84× |
+| Standard normal float32, NumPy route | 0.97× | 1.00× |
+| Standard normal float32, larger native case | 1.21× | 1.52× |
+
+Values below 1× indicate a slowdown within the accepted latency budget. The
+largest upper bound is 1.0384 on macOS and 1.0098 on Linux for these ten cases.
+These are comparisons with the previous Python-Blosc2 public calls. They do
+not measure speedups over a standalone NumPy constructor.
+
+Both previously missed gates also pass against milestone 3, `b55d5736`, after
+separate baseline calibration. Persistent row argsort is near parity at 0.97×
+on macOS and 1.00× on Linux, with latency upper bounds of 1.0391 and 1.0116.
+Grouped size improves by 1.24× and 1.60×, with upper bounds of 0.8136 and
+0.6933. These results close the two scoped historical latency gates. They do
+not close the separate historical Linux selection gate or qualify every
+ordering/grouping workload.

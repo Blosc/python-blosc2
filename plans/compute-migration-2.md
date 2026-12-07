@@ -83,6 +83,8 @@ ledger.
 
 This sequence refines the earlier family-sized milestones. Full closure of
 sections 4 and 5 still requires every supported contract in their inventories.
+The five scoped deliverables are implemented. The [follow-up qualification](compute-operation-ledger.md#scoped-follow-up-qualification)
+records local validation, measured dispatch decisions and the remaining scope.
 
 For each family below, identify the first public call still entering a Python numerical loop. Make it a regression case, implement the missing C capability, then route all equivalent spellings through it. Keep compatibility dispatch observable while work is in progress. Once the family passes the correctness and performance gates, remove its redundant implementation and mark its ledger entries complete.
 
