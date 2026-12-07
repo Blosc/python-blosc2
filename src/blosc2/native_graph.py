@@ -1529,7 +1529,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     )
     if (
         where is not None
-        or (out is not None and not integer_mean)
+        or (out is not None and operation != "mean")
         or not expr.operands
         or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None

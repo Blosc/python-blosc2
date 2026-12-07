@@ -1301,6 +1301,36 @@ def test_wide_mixed_slice_reuses_inner_chunk_stripe():
     np.testing.assert_allclose(expr.mean(item=key, axis=1), (values + resident)[key].mean(axis=1))
 
 
+def test_selected_mean_stages_strided_and_aliased_outputs(monkeypatch):
+    import importlib
+
+    values = np.arange(120, dtype=np.float64).reshape(10, 12)
+    source = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 3))
+    expr = source + values
+    key = (slice(1, 9, 2), slice(None, None, -2))
+    expected = (values + values)[key].mean(axis=1, keepdims=True)
+    out = values[:4, :1]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Selected mean entered Python reduction")
+
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    assert expr.mean(item=key, axis=1, keepdims=True, out=out) is out
+    np.testing.assert_array_equal(out, expected)
+    assert "source_chunk_decodes" in expr._native_execution_report
+
+
+def test_selected_mean_diagnostics_precede_output():
+    values = np.ones((8, 12))
+    source = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 3))
+    values[3, 5] = 0
+    expr = source / values
+    out = np.full(4, 17.0)
+    with np.errstate(divide="raise"), pytest.raises(FloatingPointError):
+        expr.mean(item=(slice(1, None, 2), slice(None)), axis=1, out=out)
+    np.testing.assert_array_equal(out, 17)
+
+
 @pytest.mark.parametrize("stored", [False, True])
 def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
     x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])
