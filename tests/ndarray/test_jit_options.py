@@ -242,13 +242,29 @@ def test_thread_context_isolation():
         assert pool.submit(blosc2.get_jit_options).result()["jit_backend"] is None
 
 
+@pytest.fixture
+def observed_reduction_options(monkeypatch):
+    from blosc2 import native_graph
+
+    observed = []
+    compile_plan = native_graph.compile_plan
+
+    def capture_plan(graph, jit=False, *args, **kwargs):
+        observed.append({**blosc2.jit_config.execution_options(), "jit": jit})
+        return compile_plan(graph, jit, *args, **kwargs)
+
+    capture_plan.cache_info = compile_plan.cache_info
+    monkeypatch.setattr(native_graph, "compile_plan", capture_plan)
+    return observed
+
+
 @pytest.mark.parametrize("method", ["mean", "var", "std"])
 @pytest.mark.parametrize(
     ("axis", "keepdims", "masked"),
     [(None, False, False), (None, True, True), (0, False, True), (0, True, False)],
 )
 def test_statistical_reductions_forward_execution_options(
-    method, axis, keepdims, masked, tmp_path, monkeypatch
+    method, axis, keepdims, masked, tmp_path, monkeypatch, observed_reduction_options
 ):
     data = np.arange(48, dtype=np.float64).reshape(8, 6) / 4
     expr = blosc2.asarray(data) + 1
@@ -262,11 +278,11 @@ def test_statistical_reductions_forward_execution_options(
         "cache_dir": str(tmp_path / "cache"),
         "compiler_output": False,
     }
-    observed = []
+    observed = observed_reduction_options
     original = blosc2.LazyExpr.sum
 
     def capture(self, *args, **kwargs):
-        observed.append(kwargs.copy())
+        observed.append({**blosc2.jit_config.execution_options(), **kwargs})
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(blosc2.LazyExpr, "sum", capture)
@@ -316,14 +332,16 @@ def test_statistical_reductions_reject_invalid_execution_options(method):
 
 @pytest.mark.parametrize("method", ["mean", "var", "std"])
 @pytest.mark.parametrize("axis", [None, 0])
-def test_statistical_reductions_slice_execution_options(method, axis, monkeypatch):
+def test_statistical_reductions_slice_execution_options(
+    method, axis, monkeypatch, observed_reduction_options
+):
     data = np.arange(48, dtype=np.float64).reshape(8, 6)
     expr = blosc2.asarray(data) + 1
-    observed = []
+    observed = observed_reduction_options
     original = blosc2.LazyExpr.compute
 
     def capture(self, *args, **kwargs):
-        observed.append(kwargs.copy())
+        observed.append({**blosc2.jit_config.execution_options(), **kwargs})
         return original(self, *args, **kwargs)
 
     monkeypatch.setattr(blosc2.LazyExpr, "compute", capture)

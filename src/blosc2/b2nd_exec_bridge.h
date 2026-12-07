@@ -255,6 +255,11 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_sort_runs_available() 0
 #define b2_sort_subset(a,o,t,k,s,n,p,c,b) ((s) ? -1 : b2_sort_indices(a,o,t,k,p,c,b))
 #endif
+#if B2ND_SELECT_API >= 4
+#define b2_select_broadcast_available() b2nd_exec_available()
+#else
+#define b2_select_broadcast_available() 0
+#endif
 #if B2ND_SELECT_API >= 3
 #define b2_select_nd_available() b2nd_exec_available()
 #else
@@ -265,7 +270,7 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) b2nd_select_fields(p,s,o,t,k,v,i,a,m,n,b,NULL,NULL)
 #else
 #define b2_select_fields_available() 0
-#define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) (-1)
+#define b2_select_fields(p,s,o,t,k,v,i,a,m,n,b) ((k) == 1 ? b2_select(p,(s)[0],(o)[0],(t)[0],v,i,a,m,n,b) : -1)
 #endif
 #ifdef B2ND_SELECT_API
 #define b2_select_available() b2nd_exec_available()

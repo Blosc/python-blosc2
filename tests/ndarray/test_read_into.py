@@ -351,3 +351,15 @@ def test_random_views(seed):
         np.testing.assert_array_equal(
             parent, ref, err_msg=f"{it} {shape} {chunks} {blocks} {key} {sel} {reverse}"
         )
+
+
+def test_selection_broadcasts_predicate_in_logical_order():
+    if not getattr(blosc2.blosc2_ext, "_select_broadcast_available", lambda: False)():
+        pytest.skip("Requires broadcastable native predicate sources")
+    values = np.arange(60, dtype=np.int32).reshape(6, 10)
+    thresholds = np.arange(10, dtype=np.int32) * 4
+    x = blosc2.asarray(values, chunks=(2, 4), blocks=(1, 2))
+    t = blosc2.asarray(thresholds, chunks=(3,), blocks=(2,))
+    expr = x[x > t]
+    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], values[values > thresholds])
+    assert expr._native_execution_report["route"] == "compressed-selection"

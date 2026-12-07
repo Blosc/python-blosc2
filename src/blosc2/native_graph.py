@@ -1699,7 +1699,10 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         )
         if (
             type(source) is not blosc2.NDArray
-            or source.shape != target.shape
+            or (
+                source.shape != target.shape
+                and not getattr(blosc2.blosc2_ext, "_select_broadcast_available", lambda: False)()
+            )
             or not operand.dtype.isnative
             or operand.dtype.kind not in "biuf"
             or operand.dtype == np.dtype("float16")
@@ -1707,6 +1710,8 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
             return None
         sources.append(source)
         fields.append(field)
+    if np.broadcast_shapes(*(source.shape for source in sources)) != target.shape:
+        return None
     kinds = {operand.dtype.kind for operand in operands.values()}
     if not _is_selection_predicate(tree, next(iter(kinds)) if len(kinds) == 1 else "mixed"):
         return None

@@ -107,6 +107,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_sort_text_available()
     int b2_select_available()
     int b2_select_nd_available()
+    int b2_select_broadcast_available()
     int b2_select_fields_available()
     int b2_select_fields(void *, b2nd_array_t **, size_t *, b2_sort_dtype *, size_t, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
     int b2_select(void *, b2nd_array_t *, size_t, int, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
@@ -668,6 +669,10 @@ cdef int _typed_field_read_cb(void *context, const size_t *indices, size_t count
     return 0
 
 
+def _select_broadcast_available():
+    return bool(b2_select_broadcast_available())
+
+
 def _select_nd_available():
     return bool(b2_select_nd_available())
 
@@ -677,7 +682,7 @@ def _select_fields_available():
 
 
 def _select_available():
-    return bool(b2_select_available() and _field_source_available())
+    return bool(b2_select_available() and b2_field_available() and b2_exec_available())
 
 
 def _field_source_available():
@@ -1247,25 +1252,26 @@ cdef class _TypedExecSchedule:
             coords = <int64_t *>matched.data
             capacity = matched.size
             budget -= matched.nbytes
+        cdef bint release
         with HandleLocks([*sources, values, dest]):
+            if values.schunk._has_postfilter or (ninputs != 1 and not b2_select_fields_available()):
+                return False
+            release = _can_release_gil(values.array.sc) and _can_release_gil(dest.array.sc) and _cctx_can_release_gil(dest.array.sc.cctx)
             for i, (source, field) in enumerate(zip(sources, fields, strict=True)):
+                if source.schunk._has_postfilter:
+                    return False
                 dt, offsets[i] = (source.dtype, 0) if field is None else source.dtype.fields[field][:2]
                 types[i] = <b2_sort_dtype>_me_dtype_from_numpy_dtype(dt)
                 arrays[i] = source.array
-                if not _can_release_gil(source.array.sc):
-                    return False
-            if ((ninputs != 1 and not b2_select_fields_available()) or not _can_release_gil(values.array.sc)
-                    or not _can_release_gil(dest.array.sc) or not _cctx_can_release_gil(dest.array.sc.cctx)
-                    or not _nogil_enter(True)):
-                return False
-            with nogil:
-                if ninputs == 1:
-                    rc = b2_select(self._schedule, arrays[0], offsets[0], types[0], values.array,
-                                   positions, dest.array, coords, capacity, budget)
-                else:
+                release = release and _can_release_gil(source.array.sc)
+            if _nogil_enter(release):
+                with nogil:
                     rc = b2_select_fields(self._schedule, arrays, offsets, types, ninputs, values.array,
                                           positions, dest.array, coords, capacity, budget)
-            _nogil_exit()
+                _nogil_exit()
+            else:
+                rc = b2_select_fields(self._schedule, arrays, offsets, types, ninputs, values.array,
+                                      positions, dest.array, coords, capacity, budget)
             _check_rc(rc, "Native compressed selection failed")
             return True
 

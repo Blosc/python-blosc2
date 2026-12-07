@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`483d7516e42d2b526d1ec3470d074256df2ec975`, paired with miniexpr
+`82fee5a26d0376b976eca22f926804f416d89020`, paired with miniexpr
 `28698c0d01af68ae854975250556c4956ba8c237`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -266,3 +266,8 @@ trace and compiler-output settings to miniexpr. Plan caches distinguish these
 task-local choices. Mean, variance, standard deviation and cumulative operations
 also accept scoped per-call overrides. Configured host JIT runs are covered by
 checking native execution and artifacts in two independent cache directories.
+
+Compressed predicates may broadcast lower-rank and singleton-dimension operands
+into the selected array’s logical shape. The compactor keeps the GIL on WASM
+and when registered Python codecs or filters can run. Stateful postfiltered
+selection inputs still use compatibility evaluation.
