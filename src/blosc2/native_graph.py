@@ -1513,9 +1513,21 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
 
     if expr._is_full_slice(item):
         return None
+    requested = np.dtype(dtype) if dtype is not None else None
+    integer_mean = (
+        operation == "mean"
+        and requested is not None
+        and requested.kind in "iu"
+        and requested.isnative
+        and (
+            expr.dtype.kind in "biu"
+            and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
+            or _saturating_mean_available(expr.dtype)
+        )
+    )
     if (
         where is not None
-        or out is not None
+        or (out is not None and not integer_mean)
         or not expr.operands
         or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
@@ -1523,8 +1535,8 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         or not _native_first_syntax(expr.expression)
     ):
         return None
-    if any(
-        type(owner) is not blosc2.NDArray or not _native_first_operand(owner, allow_empty=True)
+    if not any(type(owner) is blosc2.NDArray for owner in expr.operands.values()) or any(
+        type(owner) not in (blosc2.NDArray, np.ndarray) or not _native_first_operand(owner, allow_empty=True)
         for owner in expr.operands.values()
     ):
         return None
@@ -1569,7 +1581,11 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
             or not max(0, ddof) < math.prod(shape[a] for a in axes) <= 2**53
         ):
             return None
-        if dtype is not None and np.dtype(dtype) not in (np.dtype("float32"), np.dtype("float64")):
+        if (
+            requested is not None
+            and not integer_mean
+            and requested not in (np.dtype("float32"), np.dtype("float64"))
+        ):
             return None
     policy = blosc2.jit_config.execution_options()
     options = execution_kwargs or {}
@@ -1610,14 +1626,39 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         return None
     except (NotImplementedError, KeyError):
         return None
-    if not operation and schedule.info()["dtype"] != expr.dtype:
+    info = schedule.info()
+    if not operation and info["dtype"] != expr.dtype:
         return None
-    result = blosc2.blosc2_ext._execute_selected_schedule(schedule, owners, selections)
+    if out is not None and (
+        type(out) is not np.ndarray
+        or not out.flags.writeable
+        or out.shape != info["shape"]
+        or out.dtype != info["dtype"]
+        or out.nbytes > _CHECKED_OUTPUT_STAGING_BYTES
+    ):
+        return None
+    selected_owners = {}
+    for name, owner in owners.items():
+        if type(owner) is np.ndarray:
+            projected, owner_shape, _ = selections.pop(name)
+            # A normalized negative stop below zero must stay before index zero.
+            parts = []
+            for start, step, extent in projected:
+                stop = start + step * extent
+                parts.append(slice(start, None if step < 0 and stop < 0 else stop, step))
+            owner = owner[tuple(parts)].reshape(owner_shape) if parts else owner
+        selected_owners[name] = owner
+    result = blosc2.blosc2_ext._execute_selected_schedule(schedule, selected_owners, selections)
     if result is None:
         return None
     values, expr._native_execution_report = result
-    if operation:
+    if integer_mean and expr.dtype.kind == "f":
+        _translate_saturating_mean_flags(expr._native_execution_report)
+    elif operation:
         translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+    if out is not None:
+        out[...] = values
+        return out
     return values
 
 
@@ -1880,6 +1921,15 @@ def count_nonzero_field_if_eligible(field, axis):
     return values
 
 
+def _saturating_mean_available(dtype):
+    import blosc2
+
+    return (
+        dtype in (np.dtype("float32"), np.dtype("float64"))
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_saturating_mean_available", lambda: False)()
+    )
+
+
 def _complex_precision_change(source, dtype, *, scan=False):
     import blosc2
 
@@ -1997,10 +2047,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         and _complex_reduction_eligible(expr, None if change_precision else dtype)
         and type(where) in (type(None), np.ndarray, blosc2.NDArray)
     )
-    saturating_mean = (
-        expr.dtype in (np.dtype("float32"), np.dtype("float64"))
-        and getattr(blosc2.blosc2_ext, "_b2nd_exec_saturating_mean_available", lambda: False)()
-    )
+    saturating_mean = operation == "mean" and _saturating_mean_available(expr.dtype)
     integer_mean = (
         operation == "mean"
         and requested is not None
@@ -2268,9 +2315,7 @@ def _mean_with_deferred_output(expr, prepared, out, *, saturating_mean):
         _translate_complex_map_flags(report)
         divide = report.get("mean_divide_flags", -1)
         if saturating_mean:
-            translate_statistical_fp_flags(report["scan_arithmetic_flags"], "mean")
-            translate_statistical_fp_flags(report["cast_flags"], "cast")
-            translate_statistical_fp_flags(divide, "divide")
+            _translate_saturating_mean_flags(report)
         elif divide >= 0 and result.dtype.kind == "c":
             translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
             scalar_divide = (
@@ -2283,6 +2328,12 @@ def _mean_with_deferred_output(expr, prepared, out, *, saturating_mean):
             out[...] = result
             return out
         return result
+
+
+def _translate_saturating_mean_flags(report):
+    translate_statistical_fp_flags(report["scan_arithmetic_flags"], "mean")
+    translate_statistical_fp_flags(report["cast_flags"], "cast")
+    translate_statistical_fp_flags(report["mean_divide_flags"], "divide")
 
 
 def _scan_cast_can_signal(dtype):

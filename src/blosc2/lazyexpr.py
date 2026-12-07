@@ -4870,7 +4870,7 @@ class LazyExpr(LazyArray):
                 where=where,
                 out=kwargs.get("out"),
             )
-            if item == ()
+            if self._is_full_slice(item)
             else compute_selected_source(
                 self,
                 item,

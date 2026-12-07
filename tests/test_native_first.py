@@ -1237,15 +1237,18 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
     not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
     reason="requires current C scheduler",
 )
-def test_compressed_slice_skips_chunks_on_both_grids():
+@pytest.mark.parametrize("mixed", [False, True])
+def test_compressed_slice_skips_chunks_on_both_grids(mixed):
     x = np.arange(360).reshape(18, 20)
     y = np.arange(20)
     a = blosc2.asarray(x, chunks=(5, 7), blocks=(3, 4))
-    b = blosc2.asarray(y, chunks=(9,), blocks=(4,))
+    b = y[::-1] if mixed else blosc2.asarray(y, chunks=(9,), blocks=(4,))
+    if mixed:
+        y = b
     expr = a + b
-    key = (1, slice(5, 1, -1))
+    key = (1, slice(5, None, -2))
     np.testing.assert_array_equal(expr[key], (x + y)[key])
-    assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1, 1]
+    assert list(expr._native_execution_report["source_chunk_decodes"].values()) == ([1] if mixed else [1, 1])
     np.testing.assert_equal(expr.mean(item=key), (x + y)[key].mean())
 
 
@@ -1338,6 +1341,24 @@ def test_saturating_mean_public_spellings(automatic_native_runtime):
         np.testing.assert_equal(expr.mean(dtype="uint64"), 0.0)
     assert len(seen) == 1
     assert expr._native_execution_report["map_calls"] > 0
+
+
+def test_saturating_mean_over_reversed_compressed_slice(automatic_native_runtime):
+    if not blosc2.blosc2_ext._field_source_available():
+        pytest.skip("Requires the bounded selected-source reader")
+    values = np.array([[300.0, np.inf, np.nan, np.inf], [127.0, np.nan, 1.0, np.nan]])
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    item = (slice(None, None, -1), slice(2, None, -2))
+    out = np.full(2, 42.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="cast"):
+        expr.mean(axis=1, dtype="int8", item=item, out=out)
+    np.testing.assert_array_equal(out, 42.0)
+    with pytest.warns(RuntimeWarning, match="cast") as seen:
+        assert expr.mean(axis=1, dtype="int8", item=item, out=out) is out
+    np.testing.assert_array_equal(out, [-64, 63.5])
+    assert len(seen) == 1
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])

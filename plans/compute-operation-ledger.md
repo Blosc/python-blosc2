@@ -353,3 +353,13 @@ The new-kernel samples cover resident and compressed inputs at 32 and
 
 Windows and additional desktop CI configurations remain unverified for
 this stack.
+
+## Selected-source execution
+
+Basic slices that combine compressed arrays with strided resident views use
+the same bounded C request as all-compressed slices. Compressed inputs retain
+their independent chunk grids. Unmasked sliced means with an integer
+accumulator use the native reducer on that route, including saturating floating
+conversions and deferred publication of a compatible resident output.
+Masked slices, advanced indexing and unsupported destinations still use
+compatibility execution.

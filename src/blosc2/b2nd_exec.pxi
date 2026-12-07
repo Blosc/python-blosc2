@@ -87,6 +87,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t capacity, offset
         int64_t strides[16]
     int b2_integer_affine_available()
+    int b2_extended_eye_available()
     int b2_integer_affine(b2nd_context_t *, b2nd_array_t **, int64_t, int64_t)
     int b2_generator_available()
     int b2_generate(b2nd_context_t *, b2nd_array_t **, const void *, int, const int64_t *) nogil
@@ -715,7 +716,11 @@ def _execute_selected_schedule(schedule, owners, selections, field=None):
     sources = {}
     with HandleLocks(owners.values()):
         remaining = 64 * 1024**2
-        for name, owner in owners.items():
+        for name, binding in owners.items():
+            if type(binding) is np.ndarray:
+                sources[name] = binding
+                continue
+            owner = binding
             dtype, offset = (owner.dtype, 0) if field is None else owner.dtype.fields[field][:2]
             if (not b2_field_available() or not _can_release_gil(owner.array.sc)
                     or owner.array.sc.chunksize > remaining or not dtype.isnative):
@@ -740,7 +745,7 @@ def _execute_selected_schedule(schedule, owners, selections, field=None):
             values, report = schedule.execute_sources(sources)
             if b2_field_counts_available():
                 report["source_chunk_decodes"] = {name: b2_field_decodes((<_TypedFieldSource>src).reader)
-                                               for name, src in sources.items()}
+                                               for name, src in sources.items() if type(src) is _TypedFieldSource}
             return values, report
         finally:
             _nogil_exit()
