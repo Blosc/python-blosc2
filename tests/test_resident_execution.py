@@ -55,7 +55,7 @@ def test_integer_modular_full_read(dtype, jit, monkeypatch):
     monkeypatch.setattr("blosc2.resident_execution.MINIMUM_WORKER_ITEMS", 256)
     bounds = np.iinfo(dtype)
     # Include wrap boundaries and a worker tail, without overflowing Python scalars.
-    values = np.resize(np.array([bounds.min, bounds.max, 0, 1], dtype=dtype), 1027)
+    values = np.resize(np.array([bounds.min, bounds.max, 0, 1], dtype=dtype), 600_003)
     # Exhaustive dtype/operator arithmetic parity belongs in miniexpr. Here,
     # exercise binding and actual parallel dispatch for a nested integer recipe.
     native = kernel(dtype=dtype, jit=jit)
@@ -245,7 +245,7 @@ def test_selected_resident_views(dtype, monkeypatch):
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Parallel resident execution requires host threads")
 def test_integer_comparison_parallel_and_selected(monkeypatch):
     monkeypatch.setattr("blosc2.resident_execution.MINIMUM_WORKER_ITEMS", 64)
-    values = np.arange(1027, dtype="int64")
+    values = np.arange(600_003, dtype="int64")
     lazy = kernel("def k(x, y):\n    return x < y\n", dtype="int64", output="bool").lazy(
         {"x": values, "y": values[::-1].copy()}
     )

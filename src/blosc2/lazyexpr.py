@@ -3659,7 +3659,7 @@ def reduce_slices(  # noqa: C901
             chunks_out = chunks_out if _slice == () else None
             out_ = convert_none_out(result.dtype, reduce_op, reduced_shape, chunks=chunks_out)
             if out is not None:
-                out[:] = out_
+                out[...] = out_
                 del out_
             else:
                 out = out_
