@@ -69,6 +69,8 @@ It checks exact selected values and decode counts, and measures the public C
 call including destination creation. Use `/usr/bin/time -v` on Linux or
 `/usr/bin/time -l` on macOS to capture its process peak RSS. Keep the output in
 temporary storage. Run all measurements without simultaneous builds or tests.
+The public/C resource scripts both request interpreter execution. The paired
+historical guard retains ordinary default dispatch.
 
 `--sample --reader-contracts` measures the selected-reader additions with
 strided NumPy destinations. The masked partial-row mean raised a shape error

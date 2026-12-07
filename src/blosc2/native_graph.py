@@ -1859,7 +1859,7 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     if remaining < 0:
         return None
     cache_key = _native_plan_cache_key(expr, jit, options)
-    cache_key = (cache_key, backend, accuracy) if cache_key is not None else None
+    cache_key = (cache_key, tuple(operands), backend, accuracy) if cache_key is not None else None
     prepared = getattr(expr, "_prepared_selection", None)
     try:
         if cache_key is not None and prepared is not None and prepared[0] == cache_key:

@@ -1349,8 +1349,12 @@ def test_compressed_selection_reuses_schedule_with_current_values(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Selection rebuilt its cached numerical plan")
 
-    monkeypatch.setattr(native_graph, "_compile_reduction_plan", forbidden)
-    other[:] = 2 - values % 3
+    with monkeypatch.context() as patcher:
+        patcher.setattr(native_graph, "_compile_reduction_plan", forbidden)
+        other[:] = 2 - values % 3
+        result = expr.compute(_use_index=False)
+        np.testing.assert_array_equal(result[:], values[(values > 20) & (2 - values % 3 < 2)])
+    expr.operands = dict(reversed(list(expr.operands.items())))
     result = expr.compute(_use_index=False)
     np.testing.assert_array_equal(result[:], values[(values > 20) & (2 - values % 3 < 2)])
 

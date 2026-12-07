@@ -16,18 +16,19 @@ other = blosc2.asarray(values % 3)
 expr = source[(source > 200) & (other < 2)]
 expected = values[(values > 200) & (values % 3 < 2)]
 for _ in range(10):
-    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
+    np.testing.assert_array_equal(expr.compute(_use_index=False, jit=False)[:], expected)
 samples = []
 for _ in range(9):
     start = time.perf_counter_ns()
     for _ in range(50):
-        result = expr.compute(_use_index=False)
+        result = expr.compute(_use_index=False, jit=False)
     samples.append((time.perf_counter_ns() - start) / 50)
 rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
 print(
     json.dumps(
         {
             "ns": statistics.median(samples),
+            "execution": "interpreter",
             "peak_process_rss_bytes": rss if sys.platform == "darwin" else rss * 1024,
             "workers": source.cparams.nthreads,
             "chunks": source.chunks,
