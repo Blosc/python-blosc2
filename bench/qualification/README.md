@@ -134,12 +134,11 @@ produces complete coverage. Process crashes retain stdout/stderr in the JSON.
 
 Manual dispatch supports `smoke`, `observation`, `calibration`, and `larger`.
 Use an exact compatible baseline SHA; this is a caller-approved reference for
-that invocation, never an automatic anchor promotion. Routine scheduled runs use
+that invocation, never an automatic anchor promotion. The fallback baseline is
 `.github/menudet-performance-baseline.json`; its approved anchor is intentionally
-unset. After reviewing calibration and selecting an anchor, maintainers can set
-`MENUDET_PERF_NIGHTLY_ENABLED=true` as a repository variable. Nightly and watchdog
-jobs otherwise remain disabled. No remote repository configuration is modified
-by adding these files.
+unset. Both workflows are manual-only to avoid empty scheduled runs.
+The watchdog additionally requires `MENUDET_PERF_NIGHTLY_ENABLED=true` as a
+repository variable.
 
 Ubuntu uses `ubuntu-24.04`; macOS uses `macos-15`, documented by GitHub as ARM,
 and independently checks `platform.machine()` before building. Both arms run
@@ -148,8 +147,7 @@ cloned from one frozen dependency set. Exact-key wheel caching excludes numerica
 results. Artifacts include raw records, profiles, lock, revisions and build logs,
 with 90-day retention. A failed/incomplete pair fails the job; slowdowns only warn.
 
-Nightly scheduling is offset to 04:23 UTC. A Sunday rotation alternates bounded
-size calibration and selected 4M-element checks. The scheduled read-only watchdog
+Automatic scheduling is not enabled. The manually dispatched read-only watchdog
 requires a successful two-platform routine run within 48 hours; skipped jobs,
 smoke runs and calibration runs do not reset freshness. It uses GitHub workflow
 failure notifications, not automatic issues or external credentials. Independent

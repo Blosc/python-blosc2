@@ -1,8 +1,6 @@
 name: Menudet qualification freshness
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '13 9 * * *'
 permissions:
   contents: read
   actions: read

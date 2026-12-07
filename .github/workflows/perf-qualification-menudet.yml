@@ -12,9 +12,6 @@ on:
         type: choice
         options: [observation, smoke, calibration, larger]
         default: observation
-  schedule:
-    - cron: '23 4 * * *'
-    - cron: '41 5 * * 0'
 
 permissions:
   contents: read
