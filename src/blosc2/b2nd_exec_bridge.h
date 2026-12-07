@@ -173,6 +173,11 @@ static int b2_affine(b2nd_context_t *ctx, b2nd_array_t **array, double start, do
 }
 #endif
 
+#if B2ND_FIELD_READER_API >= 3
+#define b2_field_cache_available() 1
+#else
+#define b2_field_cache_available() 0
+#endif
 #if B2ND_FIELD_READER_API >= 2
 #define b2_field_counts_available() 1
 #define b2_field_decodes b2nd_field_reader_decodes

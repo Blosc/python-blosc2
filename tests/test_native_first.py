@@ -1285,6 +1285,22 @@ def test_selected_argextrema_ties(op):
             assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1]
 
 
+def test_wide_mixed_slice_reuses_inner_chunk_stripe():
+    if not getattr(blosc2.blosc2_ext, "_field_cache_available", lambda: False)():
+        pytest.skip("Requires the multi-chunk selected reader")
+    values = np.arange(128 * 257, dtype=np.int16).reshape(128, 257)
+    source = blosc2.asarray(values, chunks=(31, 57), blocks=(7, 13))
+    resident = values[:, ::-1].copy()[:, ::-1]
+    expr = source + resident
+    key = (slice(3, None, 2), slice(250, None, -3))
+    for _ in range(2):
+        np.testing.assert_array_equal(expr[key], (values + resident)[key])
+        report = expr._native_execution_report
+        assert max(report["source_chunk_decodes"].values()) <= source.schunk.nchunks
+        resident += 1
+    np.testing.assert_allclose(expr.mean(item=key, axis=1), (values + resident)[key].mean(axis=1))
+
+
 @pytest.mark.parametrize("stored", [False, True])
 def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
     x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])

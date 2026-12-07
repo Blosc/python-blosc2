@@ -130,6 +130,7 @@ cdef extern from "b2nd_exec_bridge.h":
     ctypedef void b2_field_reader
     int b2_take_rows(b2nd_array_t *, const int64_t *, size_t, b2nd_array_t *, size_t) nogil
     int b2_field_counts_available()
+    int b2_field_cache_available()
     size_t b2_field_decodes(b2_field_reader *)
     int b2_field_available()
     int b2_field_select(b2_field_reader *, const int64_t *, const int64_t *, const int64_t *)
@@ -745,6 +746,10 @@ def _field_source_available():
                 and not blosc2.ucodecs_registry and not blosc2.ufilters_registry)
 
 
+def _field_cache_available():
+    return bool(b2_field_cache_available())
+
+
 def _execute_field_schedule(schedule, NDArray owner, field, name="x"):
     return _execute_selected_schedule(schedule, {name: owner}, {}, field)
 
@@ -757,6 +762,10 @@ def _execute_selected_schedule(schedule, owners, selections, field=None):
     sources = {}
     with HandleLocks(owners.values()):
         remaining = 64 * 1024**2
+        required = sum(max(1, binding.schunk.chunksize)
+                       for binding in owners.values() if type(binding) is not np.ndarray)
+        if required > remaining:
+            return None
         for name, binding in owners.items():
             if type(binding) is np.ndarray:
                 sources[name] = binding
@@ -769,9 +778,14 @@ def _execute_selected_schedule(schedule, owners, selections, field=None):
             source = _TypedFieldSource()
             source.dtype = dtype
             source.shape = owner.shape
-            rc = b2_field_open(owner.array, offset, dtype.itemsize, remaining, &source.reader)
+            minimum = max(1, owner.array.sc.chunksize)
+            budget = remaining * minimum // required
+            if owner.array.sc.chunksize > budget:
+                return None
+            rc = b2_field_open(owner.array, offset, dtype.itemsize, budget, &source.reader)
             _check_rc(rc, "Could not open structured field reader")
-            remaining -= owner.array.sc.chunksize
+            remaining -= budget
+            required -= minimum
             if name in selections:
                 geometry, source.shape, original_shape = selections[name]
                 if original_shape != owner.shape:
