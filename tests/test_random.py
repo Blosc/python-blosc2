@@ -137,10 +137,15 @@ def test_native_random_matches_seeded_chunk_streams(dtype, tmp_path, monkeypatch
     monkeypatch.setattr(blosc2, "nthreads", 4)
     rng = blosc2.random.default_rng(12345)
     seeds = np.random.SeedSequence(12345)
-    layouts = (((7, 9), (3, 5), (2, 3)), ((7, 9), (4, 3), (2, 2)), ((120013,), (32773,), (1023,)))
-    for call, (shape, chunks, blocks) in enumerate(layouts):
+    layouts = (
+        ((7, 9), (3, 5), (2, 3), 1),
+        ((7, 9), (4, 3), (2, 2), 1),
+        ((120013,), (32773,), (1023,), 1),
+        ((120013,), (32773,), (1023,), 0),
+    )
+    for call, (shape, chunks, blocks, clevel) in enumerate(layouts):
         path = tmp_path / f"random-{call}.b2nd"
-        cparams = {"nthreads": 1 if blosc2.IS_WASM else 4}
+        cparams = {"nthreads": 1 if blosc2.IS_WASM else 4, "clevel": clevel}
         result = rng.random(shape, dtype=dtype, chunks=chunks, blocks=blocks, cparams=cparams, urlpath=path)
         expected = np.empty(result.shape, dtype=dtype)
         child_seeds = seeds.spawn(1)[0].spawn(result.schunk.nchunks)
