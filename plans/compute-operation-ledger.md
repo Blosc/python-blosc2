@@ -373,7 +373,7 @@ compatibility execution.
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
 | Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
-| Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in 1-D, including clevel zero. The other native samplers generate independent 1-D chunks concurrently, bounding their two worker buffers together to 64 MiB. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, other layouts, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
+| Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in 1-D, including clevel zero. Multidimensional and other native samplers generate independent chunks concurrently, packing valid logical samples into blocked storage. Their two worker buffers share a 64 MiB limit. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, scalar outputs, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
 | Group reductions and tables | Native uint8/uint16 grouped size/count and float64 sum/mean use bounded compressed reads for eligible persistent or large inputs. Sum/mean reads can run concurrently before an ordered fold. Small resident `group_reduce` calls use resident kernels. Eligible single-key CTable size/sum/mean passes its live-row mask and preserves value NaN policy. | Generic keys and aggregation states, nullable key or value sidecars, unsorted sum/mean dispatch, and broader performance qualification. |
 | FFT and object paths | The fourteen FFT entry points still raise `NotImplementedError`. Iterator consumption in `fromiter` and object conversion are retrieval and binding operations. | Successful built-in arithmetic reached through object-facing APIs is tracked by its numerical family. |
@@ -566,3 +566,22 @@ Native tests cover both NaN policies, live rows and parallel independent grids.
 All 196 targeted group/table/null-mask tests pass locally, including delegation
 without array materialization. The `--grouped-numeric` profile compares the
 public sum and mean calls with `2259380d`.
+
+### Multidimensional native random generation
+
+The existing uniform, integer and normal samplers now support multidimensional
+chunk/block grids. The unit-uniform PCG64 writer uses the same chunk-parallel
+path for multidimensional arrays and keeps its one-dimensional prefilters.
+Each chunk generates its valid logical samples before packing them into native
+blocks. The encoded buffer doubles as logical scratch before compression, so
+the existing combined 64 MiB worker-buffer limit needs no additional buffer.
+Block and edge padding does not advance the generator.
+
+All 89 random tests pass locally. New representative bindings compare exact
+NumPy child streams on 2-D and 3-D irregular grids across repeated calls,
+worker changes, persistent output, clevel zero and LZ4 compression. The
+standalone C client compares multidimensional chunks against independently
+constructed one-dimensional streams. The `--multidimensional-random` profile
+qualifies six 2-D constructor variants against `2259380d`.
+Seed derivation and unsupported parameters/storage retain compatibility, as
+does the measured low-chunk-count float32 standard-normal case.

@@ -255,6 +255,48 @@ def grouped_numeric_cases():
             yield f"group_{operation}", run, expected
 
 
+def multidimensional_random_cases():
+    import numpy as np
+
+    import blosc2
+
+    blosc2.set_nthreads(8)
+    shape, chunks, blocks = (1024, 1027), (128, 131), (16, 33)
+    cases = (
+        ("random", (), {"dtype": np.float32}),
+        ("random", (), {"dtype": np.float64}),
+        ("uniform", (-3.0, 7.0), {}),
+        ("integers", (0, 100), {"dtype": np.int64}),
+        ("normal", (-1.5, 2.3), {}),
+        ("standard_normal", (), {"dtype": np.float32}),
+    )
+    grid = tuple((size + chunk - 1) // chunk for size, chunk in zip(shape, chunks, strict=True))
+    for method, args, options in cases:
+        dtype = np.dtype(options.get("dtype", "float64"))
+        expected = np.empty(shape, dtype=dtype)
+        children = np.random.SeedSequence(11).spawn(1)[0].spawn(np.prod(grid))
+        for coords, child in zip(np.ndindex(grid), children, strict=True):
+            item = tuple(
+                slice(c * chunk, min((c + 1) * chunk, size))
+                for c, chunk, size in zip(coords, chunks, shape, strict=True)
+            )
+            expected[item] = getattr(np.random.default_rng(child), method)(
+                *args, size=tuple(s.stop - s.start for s in item), **options
+            )
+
+        def draw(method=method, args=args, options=options):
+            return getattr(blosc2.random.default_rng(11), method)(
+                *args,
+                shape=shape,
+                chunks=chunks,
+                blocks=blocks,
+                cparams={"nthreads": 8, "clevel": 0 if method == "random" else 1},
+                **options,
+            )
+
+        yield f"{method}_{dtype.name}_2d", draw, expected
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -364,6 +406,8 @@ if __name__ == "__main__":
         print(json.dumps(measure(cases, rtol=1e-12)))
     elif sys.argv[1:] == ["--sample", "--grouped-numeric"]:
         print(json.dumps(measure(grouped_numeric_cases())))
+    elif sys.argv[1:] == ["--sample", "--multidimensional-random"]:
+        print(json.dumps(measure(multidimensional_random_cases())))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(

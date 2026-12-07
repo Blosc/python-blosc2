@@ -246,6 +246,51 @@ def test_native_distribution_matches_numpy_chunks(method, args, options, monkeyp
         np.testing.assert_array_equal(result[:], expected)
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "options"),
+    [
+        ("random", (), {"dtype": np.float32}),
+        ("random", (), {"dtype": np.float64}),
+        ("uniform", (-3.0, 7.0), {}),
+        ("integers", (-(2**62), 2**62), {"dtype": np.int64}),
+        ("normal", (-1.5, 2.3), {}),
+        ("standard_normal", (), {"dtype": np.float32}),
+    ],
+)
+def test_native_multidimensional_streams_preserve_chunk_order(method, args, options, monkeypatch, tmp_path):
+    if getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)() < 3:
+        pytest.skip("Requires multidimensional native samplers")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Multidimensional samples used Python chunk scheduling")
+
+    monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    monkeypatch.setattr(blosc2, "nthreads", 4)
+    rng, reference = blosc2.random.default_rng(42), np.random.SeedSequence(42)
+    layouts = [((13, 17), (5, 7), (3, 4)), ((3, 5, 11), (2, 3, 7), (1, 2, 4))]
+    for call, (shape, chunks, blocks) in enumerate(layouts):
+        result = getattr(rng, method)(
+            *args,
+            shape=shape,
+            chunks=chunks,
+            blocks=blocks,
+            cparams={
+                "nthreads": 1 if blosc2.IS_WASM or call else 4,
+                "clevel": 5 if call else 0,
+                "codec": blosc2.Codec.LZ4 if call else blosc2.Codec.ZSTD,
+            },
+            urlpath=tmp_path / f"draw-{call}.b2nd",
+            **options,
+        )
+        children = reference.spawn(1)[0].spawn(result.schunk.nchunks)
+        expected = np.empty(shape, dtype=result.dtype)
+        for item, child in zip(blosc2.random._chunk_slices(result), children, strict=True):
+            expected[item] = getattr(np.random.default_rng(child), method)(
+                *args, size=tuple(s.stop - s.start for s in item), **options
+            )
+        np.testing.assert_array_equal(result[:], expected)
+
+
 _DIST_CASES = {
     "beta": (2.0, 5.0),
     "binomial": (10, 0.3),

@@ -49,7 +49,8 @@ def _numpy_uniform_uses_fma():
 def _native_random_parameters(dst, method, args, kwargs):
     if method == "random":
         return (0, 0.0, 1.0, 0, 0, False)
-    if not getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)() or dst.ndim != 1:
+    available = getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)()
+    if not available or (dst.ndim != 1 and available < 3):
         return None
     if method == "uniform" and dst.dtype == np.dtype("float64") and all(np.ndim(a) == 0 for a in args):
         low, high = map(float, args)

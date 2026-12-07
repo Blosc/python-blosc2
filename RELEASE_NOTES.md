@@ -2,6 +2,15 @@
 
 ## Compute migration in 5.0
 
+- Basic-slice real means, variance and standard deviation can use resident,
+  compressed and expression masks and stage compatible NumPy destinations
+  until diagnostics have been checked. Eligible grouped float64 sums and means
+  use bounded native reads, preserving NaN policy and table live-row masks.
+  Their native fold follows logical row order, so CTable low bits can differ
+  from the previous chunk-partial merge order.
+- Native uniform, integer and normal samplers now support multidimensional
+  chunk/block grids while preserving seeded child streams. Padding consumes
+  no random values, and the two worker buffers remain bounded together.
 - Native means of float32 and float64 values can use any signed or unsigned
   integer accumulator. Selected values truncate toward zero and saturate, and
   NaN contributes zero. The sum wraps at the requested width before division

@@ -5,14 +5,16 @@ gets its own independent :class:`~numpy.random.SeedSequence`-spawned stream and 
 generated concurrently in a thread pool, so generation itself parallelizes (not just
 compression).
 
-Eligible one-dimensional ``random``, ``uniform``, ``integers``, ``normal`` and
+Eligible ``random``, ``uniform``, ``integers``, ``normal`` and
 ``standard_normal`` draws use the C-Blosc2 PCG64 writer. Native integer draws
 support signed and unsigned 32- and 64-bit dtypes. Scalar distribution
 parameters must be finite for native execution. Float32 standard-normal
 draws retain NumPy execution when there are fewer chunks than compression
-workers. Uniform ``random`` draws can
-generate inside compression blocks; the other native samplers generate
-independent chunks concurrently. Other configurations use NumPy chunk draws.
+workers. One-dimensional ``random`` draws can generate inside compression
+blocks. Multidimensional draws and the other native samplers generate
+independent chunks concurrently, packing logical samples into the blocked
+layout. Padding consumes no random values. The two buffers per worker share
+a 64 MiB limit. Other configurations use compatibility chunk draws.
 
 ``examples/ndarray/random-constructor.py`` is a runnable walkthrough: basic draws,
 reproducibility semantics, passing ``blosc2`` storage arguments through, a

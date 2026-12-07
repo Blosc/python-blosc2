@@ -79,6 +79,10 @@ incorrect or failing baseline.
 cases for paired comparisons against `2259380d`.
 `--grouped-numeric` measures uint16/float64 compressed sum/mean with independent
 grids and nullable values against the same checkpoint.
+`--multidimensional-random` compares six seeded constructors on a 1024×1027
+array, with 128×131 chunks and 16×33 blocks, against `2259380d`. Both arms use
+eight workers. Unit-uniform random uses clevel zero; the distributions use
+Zstd level 1 with shuffle. Exact references include partial edge chunks.
 
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two

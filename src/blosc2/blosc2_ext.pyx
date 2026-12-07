@@ -7046,7 +7046,7 @@ def _random_sample(NDArray out, np.ndarray states, int kind, double location, do
     cdef int rc
     with out._handle_lock:
         if (not b2_random_sample_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
-                or out.ndim != 1 or out.schunk._has_postfilter
+                or (out.ndim != 1 and b2_random_sample_available() < 3) or out.schunk._has_postfilter
                 or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
             return False
         if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
