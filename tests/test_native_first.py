@@ -1433,6 +1433,44 @@ def test_masked_selected_empty_group_diagnostics_precede_output():
     np.testing.assert_array_equal(out, [np.nan, 5.5])
 
 
+@pytest.mark.parametrize(("operation", "dtype"), [("var", "float32"), ("std", "float64")])
+def test_selected_moments_stage_masked_alias_outputs(operation, dtype, monkeypatch):
+    import importlib
+
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
+        pytest.skip("Requires reader-backed masks")
+    values = np.arange(120, dtype=dtype).reshape(10, 12)
+    source = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 3))
+    expr = source + values
+    mask_values = values % 3 != 0
+    mask = blosc2.asarray(mask_values, chunks=(4, 3), blocks=(2, 2))
+    key = (slice(1, 9, 2), slice(None, None, -2))
+    expected = getattr(np, operation)(
+        (values + values)[key], axis=1, keepdims=True, ddof=1, where=mask_values[key]
+    )
+    out = values[:4, :1]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Selected moments entered Python reduction")
+
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    assert getattr(expr, operation)(item=key, axis=1, keepdims=True, ddof=1, where=mask, out=out) is out
+    np.testing.assert_allclose(out, expected, rtol=2e-6)
+    assert "source_chunk_decodes" in expr._native_execution_report
+
+
+@pytest.mark.parametrize("operation", ["var", "std"])
+def test_selected_moments_diagnostics_precede_output(operation):
+    values = np.ones((8, 12))
+    source = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 3))
+    values[3, 5] = 0
+    expr = source / values
+    out = np.full(4, 17.0)
+    with np.errstate(divide="raise", invalid="raise"), pytest.raises(FloatingPointError):
+        getattr(expr, operation)(item=(slice(1, None, 2), slice(None)), axis=1, out=out)
+    np.testing.assert_array_equal(out, 17)
+
+
 @pytest.mark.parametrize("stored", [False, True])
 def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
     x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])

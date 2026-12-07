@@ -220,6 +220,13 @@ def reader_contract_cases():
         partial(expr.mean, item=item, axis=1, where=mask, out=out),
         values[item].mean(axis=1, where=mask[item]),
     )
+    moment_item = (slice(1, 63, 2), slice(1, 16, 2))
+    for operation in ("var", "std"):
+        yield (
+            f"selected_{operation}_out",
+            partial(getattr(expr, operation), item=moment_item, axis=1, ddof=1, out=out),
+            getattr(np, operation)(values[moment_item], axis=1, ddof=1),
+        )
 
 
 def sample(complex_only=False):
@@ -326,6 +333,9 @@ if __name__ == "__main__":
         print(json.dumps(measure(case for case in migration_cases() if case[0] == "two_input_selection")))
     elif sys.argv[1:] == ["--sample", "--reader-contracts"]:
         print(json.dumps(measure(reader_contract_cases(), rtol=1e-12)))
+    elif sys.argv[1:] == ["--sample", "--selected-moments"]:
+        cases = (case for case in reader_contract_cases() if case[0] != "masked_selected_mean")
+        print(json.dumps(measure(cases, rtol=1e-12)))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(

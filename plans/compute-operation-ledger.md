@@ -530,3 +530,18 @@ values and empty groups. All 249 targeted native-first tests pass on macOS.
 The reproducible masked partial-row benchmark takes about 0.11 ms locally.
 The previous Python call raises a shape error or produces incorrect zeros for
 representative reverse slices, so those cases have no valid baseline speedup.
+
+### Selected variance and standard-deviation destinations
+
+Selected real VAR/STD requests now stage compatible NumPy destinations using
+the same bounded reader path as means. This includes strided aliases and
+supported array/expression masks. Masked outputs retain NaN handling and
+diagnostics, and errors precede publication. Unsupported dtype/storage,
+advanced and empty selections, and unadmitted ddof configurations remain open.
+
+The installed C client covers masked reverse-reader variance and standard
+deviation. Binding tests cover float32/64 aliases, keepdims, ddof and untouched
+destinations on errors, among 253 passing native-first tests. The reproducible
+`--selected-moments` comparisons use positive strides for which the previous
+call returns correct values. Reverse output slices previously reached an
+unsupported ndindex compatibility path and have correctness coverage instead.

@@ -4998,6 +4998,8 @@ class LazyExpr(LazyArray):
                 fp_accuracy=fp_accuracy,
                 execution_kwargs=execution_kwargs,
             )
+            if out is not None and kwargs.get("out") is not None:
+                return kwargs["out"]
         out = (
             compute_prefilter_moments_if_eligible(
                 self,

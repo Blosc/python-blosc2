@@ -75,6 +75,8 @@ strided NumPy destinations. The masked partial-row mean raised a shape error
 in `2259380d`, and reverse masked means could return zeros. Validate against
 NumPy and report candidate latency for these cases without a speedup over an
 incorrect or failing baseline.
+`--selected-moments` selects the two positive-stride variance/std destination
+cases for paired comparisons against `2259380d`.
 
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two

@@ -1528,7 +1528,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         )
     )
     if (
-        (out is not None and operation != "mean")
+        (out is not None and operation not in {"mean", "var", "std"})
         or not expr.operands
         or any(hasattr(expr, key) for key in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
@@ -1557,7 +1557,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     domain = np.broadcast_shapes(*(owner.shape for owner in expr.operands.values()))
     if where is not None and (
         _NUMPY_VALUE_PROMOTION
-        or operation != "mean"
+        or operation not in {"mean", "var", "std"}
         or type(where) not in (np.ndarray, blosc2.NDArray, blosc2.LazyExpr)
         or where.dtype != np.dtype("bool")
         or np.broadcast_shapes(domain, where.shape) != domain
