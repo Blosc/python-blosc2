@@ -64,7 +64,9 @@ def _native_random_parameters(dst, method, args, kwargs):
     if blosc2.blosc2_ext._random_sample_available() >= 2:
         if method == "standard_normal" and dst.dtype in (np.dtype("float32"), np.dtype("float64")):
             return (4, 0.0, 1.0, 0, 0, _numpy_uniform_uses_fma())
-        if method == "normal" and all(np.ndim(a) == 0 and np.isfinite(a) for a in args):
+        if method == "normal" and all(
+            isinstance(a, int | float | np.integer | np.floating) and np.isfinite(float(a)) for a in args
+        ):
             return (3, float(args[0]), float(args[1]), 0, 0, _numpy_uniform_uses_fma())
     return None
 

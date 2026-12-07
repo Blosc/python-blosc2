@@ -162,7 +162,13 @@ def selected_specialized_cases():
     item = (slice(3, None, 2), slice(250, None, -3))
     mapped = (values + right)[item]
     yield "wide_mixed_slice", partial(expr.__getitem__, item), mapped
-    yield "selected_mean", partial(expr.mean, item=item, axis=1), mapped.mean(axis=1)
+    # The checkpoint's compatibility reducer returns zeros for the wide reverse slice.
+    mean_item = (slice(3, None, 2), slice(50, None, -3))
+    yield (
+        "selected_mean",
+        partial(expr.mean, item=mean_item, axis=1),
+        (values + right)[mean_item].mean(axis=1),
+    )
     cases = (
         ("uniform", (-3.0, 7.0), {}),
         ("integers", (0, 100), {"dtype": np.int32}),

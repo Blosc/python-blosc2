@@ -51,6 +51,15 @@ def test_normal_distribution_sanity():
     assert abs(a.std() - 2.0) < 0.1
 
 
+def test_normal_scalar_objects_retain_numpy_conversion():
+    from decimal import Decimal
+
+    seed = np.random.SeedSequence(42).spawn(1)[0].spawn(1)[0]
+    expected = np.random.default_rng(seed).normal(Decimal("1.5"), Decimal("2.3"), 20)
+    result = blosc2.random.default_rng(42).normal(Decimal("1.5"), Decimal("2.3"), shape=20, chunks=(20,))
+    np.testing.assert_array_equal(result[:], expected)
+
+
 def test_integers_bounds_dtype_endpoint():
     a = blosc2.random.default_rng(0).integers(
         0, 10, shape=(1000,), dtype=np.int32, endpoint=True, chunks=(100,)
