@@ -145,6 +145,24 @@ def _matmul_fast_path_context(result: blosc2.NDArray):
     return threadpool_limits(limits=1, user_api="blas")
 
 
+def _matmul_prefilter(x1, x2, result, n, m, k):
+    prefilter_set = False
+    try:
+        with _matmul_fast_path_context(result):
+            result._set_pref_matmul({"x1": x1, "x2": x2}, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
+            prefilter_set = True
+            # Data to compress is fetched from operands, so it can be uninitialized here.
+            data = np.empty(result.schunk.chunksize, dtype=np.uint8)
+            for nchunk_out in range(result.schunk.nchunks):
+                result.schunk.update_data(nchunk_out, data, copy=False)
+    except Exception as exc:
+        warnings.warn(f"Fast matmul path unavailable; falling back to chunked path: {exc}", RuntimeWarning)
+        _matmul_chunked(x1, x2, result, n, m, k)
+    finally:
+        if prefilter_set:
+            result.schunk.remove_prefilter("miniexpr")
+
+
 def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArray:
     """
     Computes the matrix product between two Blosc2 NDArrays.
@@ -219,15 +237,18 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
         raise ValueError("Shapes are not aligned for matrix multiplication.")
 
     urlpath = kwargs.get("urlpath")
-    if urlpath is not None and os.path.exists(urlpath):
-        for operand in (x1, x2):
-            if (
-                isinstance(operand, blosc2.NDArray)
-                and operand.urlpath is not None
-                and os.path.exists(operand.urlpath)
-                and os.path.samefile(operand.urlpath, urlpath)
-            ):
-                raise ValueError("Matrix product destination aliases an input file.")
+    if (
+        urlpath is not None
+        and os.path.exists(urlpath)
+        and any(
+            isinstance(operand, blosc2.NDArray)
+            and operand.urlpath is not None
+            and os.path.exists(operand.urlpath)
+            and os.path.samefile(operand.urlpath, urlpath)
+            for operand in (x1, x2)
+        )
+    ):
+        raise ValueError("Matrix product destination aliases an input file.")
 
     # Promote 1D arrays to 2D if necessary
     x1_is_vector = False
@@ -251,23 +272,7 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
 
     if 0 not in result.shape + x1.shape + x2.shape:  # if any array is empty, return array of 0s
         if _matmul_can_use_fast_path(x1, x2, result, try_miniexpr):
-            prefilter_set = False
-            try:
-                with _matmul_fast_path_context(result):
-                    result._set_pref_matmul({"x1": x1, "x2": x2}, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
-                    prefilter_set = True
-                    # Data to compress is fetched from operands, so it can be uninitialized here
-                    data = np.empty(result.schunk.chunksize, dtype=np.uint8)
-                    for nchunk_out in range(result.schunk.nchunks):
-                        result.schunk.update_data(nchunk_out, data, copy=False)
-            except Exception as exc:
-                warnings.warn(
-                    f"Fast matmul path unavailable; falling back to chunked path: {exc}", RuntimeWarning
-                )
-                _matmul_chunked(x1, x2, result, n, m, k)
-            finally:
-                if prefilter_set:
-                    result.schunk.remove_prefilter("miniexpr")
+            _matmul_prefilter(x1, x2, result, n, m, k)
         elif not (
             _same_native_integer_inputs(x1, x2)
             and getattr(blosc2.blosc2_ext, "_matmul_integer", lambda *args: False)(x1, x2, result)

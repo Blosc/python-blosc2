@@ -7,9 +7,8 @@
 
 """Group-by support for :class:`blosc2.CTable`.
 
-This module contains the Phase-1, NumPy-based implementation.  It is deliberately
-chunked and columnar: only grouping columns, aggregation columns, and the
-live-row mask are read from the source table.
+Grouping reads the key columns, aggregation columns, and live-row mask from
+the source table. Eligible counts use the bounded C executor.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from typing import TYPE_CHECKING, Any, Literal
 import numpy as np
 
 import blosc2
-
 from blosc2.ctable_nulls import is_nan_sentinel, sentinel_mask
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
 from blosc2.schema import DictionarySpec, NDArraySpec, SchemaSpec, float64, int64
@@ -2493,10 +2491,12 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
         and (keys.urlpath is not None or keys.nbytes > 32 * 1024**2)
         and (
             op == "size"
-            or op == "count"
-            and type(values) is blosc2.NDArray
-            and values.shape == keys.shape
-            and values.dtype in (np.dtype("float32"), np.dtype("float64"))
+            or (
+                op == "count"
+                and type(values) is blosc2.NDArray
+                and values.shape == keys.shape
+                and values.dtype in (np.dtype("float32"), np.dtype("float64"))
+            )
         )
         and (native := getattr(blosc2.blosc2_ext, "_group_counts", None)) is not None
     ):

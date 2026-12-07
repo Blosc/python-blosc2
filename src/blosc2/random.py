@@ -6,9 +6,9 @@
 #######################################################################
 """Chunk-parallel NumPy-quality random generators producing :class:`blosc2.NDArray`.
 
-Each chunk gets its own independent stream, spawned from a root
-:class:`numpy.random.SeedSequence` via :meth:`~numpy.random.SeedSequence.spawn`, and
-generation runs in a thread pool (NumPy ``Generator`` fill loops release the GIL).
+Each chunk gets its own independent stream spawned from a root
+:class:`numpy.random.SeedSequence`. Eligible uniform draws use the C PCG64
+writer. NumPy-backed distributions can fill chunks concurrently.
 Results are reproducible for a given ``(seed, call order, shape, chunks)``; changing
 the chunk layout changes the values, since the chunk grid determines the stream
 assignment.
@@ -66,7 +66,7 @@ class Generator:
     """Chunk-parallel counterpart of :class:`numpy.random.Generator`.
 
     Create via :func:`default_rng`. Each method call draws a full
-    :class:`~blosc2.NDArray` in one shot, generating its chunks concurrently.
+    :class:`~blosc2.NDArray` using one independent stream per chunk.
     """
 
     def __init__(self, seed=None):

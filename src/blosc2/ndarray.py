@@ -7484,24 +7484,21 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         return blosc2.empty(shape, dtype=dtype, **kwargs)
     if k >= shape[1] or k <= -shape[0]:
         return blosc2.zeros(shape, dtype=dtype, **kwargs)
-    direct_eye = (
-        _native_constructor_policy(execution)
-        and (dtype.kind in "biu" or dtype.kind == "f" and dtype.itemsize in (4, 8))
-        and dtype.isnative
-        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
-    )
-    if (
-        not direct_eye
-        and _native_constructor_policy(execution)
-        and getattr(blosc2_ext, "_extended_eye_available", lambda: False)()
-    ):
-        direct_eye = (
-            dtype.kind in "biu"
-            or dtype.kind == "f"
-            and dtype.itemsize in (2, 4, 8)
-            or dtype.kind == "c"
-            and dtype.itemsize in (8, 16)
+    direct_eye = _native_constructor_policy(execution) and (
+        (
+            dtype.isnative
+            and (dtype.kind in "biu" or (dtype.kind == "f" and dtype.itemsize in (4, 8)))
+            and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
         )
+        or (
+            getattr(blosc2_ext, "_extended_eye_available", lambda: False)()
+            and (
+                dtype.kind in "biu"
+                or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
+                or (dtype.kind == "c" and dtype.itemsize in (8, 16))
+            )
+        )
+    )
     if not direct_eye and (
         dtype.kind not in "biufc"
         or (dtype.kind == "c" and dtype.itemsize not in (8, 16))

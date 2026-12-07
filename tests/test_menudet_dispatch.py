@@ -191,7 +191,7 @@ def test_native_prefilter_corrupt_layout_failure(dense_dispatch_runtime, monkeyp
     lazy = kernel().lazy({"x": x, "y": x})
     monkeypatch.setattr(blosc2.MenudetKernel, "evaluate_block", forbidden)
     monkeypatch.setattr(StorageReader, "read", forbidden)
-    with pytest.raises(blosc2.MenudetError, match="layout mismatch|Invalid storage chunk metadata"):
+    with pytest.raises(blosc2.MenudetError, match=r"layout mismatch|Invalid storage chunk metadata"):
         lazy[:]
 
 

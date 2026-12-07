@@ -1520,8 +1520,10 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         and requested.kind in "iu"
         and requested.isnative
         and (
-            expr.dtype.kind in "biu"
-            and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
+            (
+                expr.dtype.kind in "biu"
+                and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
+            )
             or _saturating_mean_available(expr.dtype)
         )
     )
