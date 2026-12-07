@@ -4858,6 +4858,7 @@ class LazyExpr(LazyArray):
         from .native_graph import compute_native_statistics_if_eligible, compute_selected_source
 
         self.__dict__.pop("_native_execution_report", None)
+        full_item = self._is_full_slice(item) and (len(item) if type(item) is tuple else 1) <= self.ndim
         native = (
             compute_native_statistics_if_eligible(
                 self,
@@ -4870,7 +4871,7 @@ class LazyExpr(LazyArray):
                 where=where,
                 out=kwargs.get("out"),
             )
-            if self._is_full_slice(item)
+            if full_item
             else compute_selected_source(
                 self,
                 item,

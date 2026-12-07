@@ -1558,12 +1558,20 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
     if selected is None:
         return None
     geometry, shape, kept = selected
+    mixed = any(type(owner) is np.ndarray for owner in expr.operands.values())
     selections = {}
     for name, owner in expr.operands.items():
         offset = len(domain) - owner.ndim
         projected = [
             g if size != 1 else (0, 1, 1) for size, g in zip(owner.shape, geometry[offset:], strict=True)
         ]
+        if mixed and type(owner) is blosc2.NDArray:
+            # shortcut: the selected reader caches one chunk, lift this when it can gather across inner chunks.
+            varying = [(g, c) for g, c in zip(projected, owner.chunks, strict=True) if g[2] > 1]
+            if any(
+                start // c != (start + step * (extent - 1)) // c for (start, step, extent), c in varying[1:]
+            ):
+                return None
         owner_shape = tuple(g[2] for g, keep in zip(projected, kept[offset:], strict=True) if keep)
         selections[name] = projected, owner_shape, owner.shape
     if operation:
