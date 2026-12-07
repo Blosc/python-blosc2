@@ -1357,6 +1357,26 @@ def test_complex_scalar_binding_for_mean_and_scan(automatic_native_runtime):
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
+def test_complex_division_reports_map_diagnostics_before_publishing(automatic_native_runtime):
+    import warnings
+
+    x = np.array([complex(1e308, 1e308), 1 + 1j, 0j, 3j])
+    y = np.array([complex(1e308, 1e308), 0j, 0j, 1e-310j])
+    expr = blosc2.lazyexpr("x/y", {"x": blosc2.asarray(x, chunks=(2,), blocks=(1,)), "y": y})
+    with warnings.catch_warnings(record=True) as baseline, np.errstate(all="warn"):
+        warnings.simplefilter("always")
+        expected = np.cumsum(x / y)
+    with warnings.catch_warnings(record=True) as actual, np.errstate(all="warn"):
+        warnings.simplefilter("always")
+        np.testing.assert_array_equal(expr.cumulative_sum(), expected)
+    assert [str(w.message) for w in actual] == [str(w.message) for w in baseline]
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    out = np.full(x.shape, 3j, dtype=x.dtype)
+    with np.errstate(all="raise"), pytest.raises(FloatingPointError, match="divide"):
+        expr.cumulative_sum(out=out)
+    np.testing.assert_array_equal(out, np.full_like(out, 3j))
+
+
 def test_complex_mean_masked_groups(automatic_native_runtime):
     values = np.array([[1 + 2j, np.nan], [3 - 1j, 6j]], np.complex64)
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))

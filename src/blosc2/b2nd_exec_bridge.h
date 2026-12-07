@@ -315,7 +315,9 @@ static int b2_exec_mean_available(void) {
 #endif
 static int b2_exec_complex_reductions_available(void) {
 #if defined(B2ND_EXEC_COMPLEX_REDUCTIONS_API) && B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 2
-#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 5 && ME_SCAN_SPAN_API >= 6
+#if B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 7 && ME_SCAN_SPAN_API >= 8
+    return b2_exec_available() ? 7 : 0;
+#elif B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 5 && ME_SCAN_SPAN_API >= 6
     return b2_exec_available() ? 5 : 0;
 #elif B2ND_EXEC_COMPLEX_REDUCTIONS_API >= 4 && ME_SCAN_SPAN_API >= 5
     return b2_exec_available() ? 4 : 0;

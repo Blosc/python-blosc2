@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`306e1472ed29420eec8f26a2211c1f649c4a6c98`, paired with miniexpr
-`e44aa837c6bb13a8fb6cc70838e28a4edf733fe1`. Python pins both revisions.
+`b6de7144f70085dee091a227307c372d4df14fec`, paired with miniexpr
+`3a611c152f86370a183de70b60bc8c8390f22224`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -277,6 +277,8 @@ selection inputs still use compatibility evaluation.
 Floating inputs with an integer mean accumulator retain the host NumPy conversion
 for values outside a proven range. Invalid conversions produce one diagnostic per
 reduction across chunks, including when a NumPy error callback is installed.
-Typed complex scalar operands and conjugation can feed native scans and means.
+Typed complex scalar operands, conjugation and division can feed native scans
+and means. Division uses the installed NumPy loop's contraction choice and
+reports exceptions before publishing an explicit scan destination.
 On WASM, direct same-precision real scans can also run under active error policies
 when the installed NumPy accumulator reports no floating exceptions for that operation.

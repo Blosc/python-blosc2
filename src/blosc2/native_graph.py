@@ -1960,7 +1960,18 @@ def _complex_reduction_eligible(expr, dtype):
         and all(
             isinstance(
                 node,
-                (ast.Name, ast.Load, ast.UnaryOp, ast.UAdd, ast.USub, ast.BinOp, ast.Add, ast.Sub, ast.Mult),
+                (
+                    ast.Name,
+                    ast.Load,
+                    ast.UnaryOp,
+                    ast.UAdd,
+                    ast.USub,
+                    ast.BinOp,
+                    ast.Add,
+                    ast.Sub,
+                    ast.Mult,
+                    ast.Div,
+                ),
             )
             or (
                 isinstance(node, ast.Call)
@@ -2495,7 +2506,7 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
 def _translate_complex_map_flags(report):
     ops = report.get("complex_map_ops", 0)
     flags = report.get("complex_map_flags", 0)
-    labels = (None, "add", "subtract", "multiply", "negative", "positive", "conjugate")
+    labels = (None, "add", "subtract", "multiply", "negative", "positive", "conjugate", "divide")
     while flags:
         translate_statistical_fp_flags(flags & 15, labels[ops & 15])
         flags >>= 4

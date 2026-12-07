@@ -40,6 +40,15 @@ def numpy_complex_contraction(dtype, length, strided, *, map_product=False):
     return mode
 
 
+@lru_cache(maxsize=2)
+def numpy_complex_division_fused(dtype):
+    delta = 2.0 ** (-13 if dtype == np.dtype("complex64") else -27)
+    # The real numerator cancels exactly unless the multiplication and addition fuse.
+    numerator = np.array([complex(-1, 1 + delta)], dtype)
+    denominator = np.array([complex(1, 1 - delta)], dtype)
+    return bool((numerator / denominator)[0].real)
+
+
 TYPED_RESIDENT_DTYPES = {
     "bool",
     "int8",

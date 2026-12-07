@@ -1199,6 +1199,9 @@ cdef class _TypedExecPlan:
                 _numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype).kind == "c"):
             from .typed_exec import numpy_complex_contraction
             contraction |= numpy_complex_contraction(_numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype), 64, False, map_product=True) << 4
+            if b2_exec_complex_reductions_available() >= 7:
+                from .typed_exec import numpy_complex_division_fused
+                contraction |= int(numpy_complex_division_fused(_numpy_dtype_from_me_dtype(<me_dtype>self._info.map_dtype))) << 8
         with nogil:
             if self._staged:
                 rc = b2_st_specialize(self._plan, metadata, count, tile_items, max_mapped_bytes,
