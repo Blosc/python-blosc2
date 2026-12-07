@@ -204,6 +204,24 @@ def selected_specialized_cases():
         yield f"{method}_{dtype.name}{suffix}", draw, expected
 
 
+def reader_contract_cases():
+    import numpy as np
+
+    import blosc2
+
+    values = np.arange(64 * 65, dtype=np.float64).reshape(64, 65)
+    source = blosc2.asarray(values, chunks=(16, 17), blocks=(7, 5))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    mask = values % 3 != 0
+    item = (slice(1, 63, 2), slice(15, None, -2))
+    out = np.empty(62)[::2]
+    yield (
+        "masked_selected_mean",
+        partial(expr.mean, item=item, axis=1, where=mask, out=out),
+        values[item].mean(axis=1, where=mask[item]),
+    )
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -306,6 +324,8 @@ if __name__ == "__main__":
         print(json.dumps(measure(cases)))
     elif sys.argv[1:] == ["--sample", "--selection-only"]:
         print(json.dumps(measure(case for case in migration_cases() if case[0] == "two_input_selection")))
+    elif sys.argv[1:] == ["--sample", "--reader-contracts"]:
+        print(json.dumps(measure(reader_contract_cases(), rtol=1e-12)))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(

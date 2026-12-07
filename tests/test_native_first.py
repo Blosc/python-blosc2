@@ -1366,6 +1366,73 @@ def test_selected_mean_diagnostics_precede_output():
     np.testing.assert_array_equal(out, 17)
 
 
+@pytest.mark.parametrize("mask_kind", ["resident", "compressed", "expression"])
+def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch):
+    import importlib
+
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
+        pytest.skip("Requires reader-backed masks")
+    values = np.arange(77, dtype=np.float64).reshape(7, 11)
+    source = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 3))
+    mask_values = (values > 30) & (values < 70)
+    if mask_kind == "resident":
+        backing = np.zeros((7, 22), dtype=bool)
+        backing[:, ::2] = mask_values
+        mask = backing[:, ::2]
+    elif mask_kind == "compressed":
+        mask = blosc2.asarray(mask_values, chunks=(2, 3), blocks=(1, 2))
+    else:
+        mask = (source > 30) & (source < 70)
+    key = (slice(6, 0, -2), slice(10, None, -2))
+    expected = (values + values)[key].mean(axis=1, keepdims=True, where=mask_values[key])
+    expr = source + values
+    out = values[:3, :1]
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Masked selected mean entered Python reduction")
+
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    assert expr.mean(item=key, axis=1, keepdims=True, where=mask, out=out) is out
+    np.testing.assert_array_equal(out, expected)
+    assert "source_chunk_decodes" in expr._native_execution_report
+
+
+def test_masked_selected_integer_mean_saturates_only_selected_lanes():
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
+        pytest.skip("Requires reader-backed masks")
+    values = np.array([[300.0, np.nan, 1.0, 1e30, -1e30], [np.inf, -np.inf, 127.0, 1.0, np.nan]])
+    mask = np.array([[True, False, True, False, False], [False, False, True, True, False]])
+    source = blosc2.asarray(values, chunks=(1, 3), blocks=(1, 2))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    key = (slice(None), slice(None, None, -1))
+    out = np.full(2, 17.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError):
+        expr.mean(item=key, axis=1, dtype="int8", where=mask, out=out)
+    np.testing.assert_array_equal(out, 17)
+    with np.errstate(invalid="ignore"):
+        np.testing.assert_array_equal(expr.mean(item=key, axis=1, dtype="int8", where=mask), [-64.0, -64.0])
+    mask[0, 0] = False
+    with np.errstate(invalid="raise"):
+        np.testing.assert_array_equal(expr.mean(item=key, axis=1, dtype="int8", where=mask), [1.0, -64.0])
+
+
+def test_masked_selected_empty_group_diagnostics_precede_output():
+    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
+        pytest.skip("Requires reader-backed masks")
+    values = np.arange(8, dtype=np.float64).reshape(2, 4)
+    source = blosc2.asarray(values, chunks=(1, 3), blocks=(1, 2))
+    mask = blosc2.asarray(np.array([[False] * 4, [True] * 4]), chunks=(2, 2))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    key = (slice(None), slice(None, None, -1))
+    out = np.full(2, 17.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError):
+        expr.mean(item=key, axis=1, where=mask, out=out)
+    np.testing.assert_array_equal(out, 17)
+    with np.errstate(invalid="ignore"):
+        assert expr.mean(item=key, axis=1, where=mask, out=out) is out
+    np.testing.assert_array_equal(out, [np.nan, 5.5])
+
+
 @pytest.mark.parametrize("stored", [False, True])
 def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
     x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])

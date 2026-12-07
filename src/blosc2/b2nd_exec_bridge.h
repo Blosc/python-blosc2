@@ -254,8 +254,10 @@ typedef struct {
 #define b2_compiler_options_available() 0
 #endif
 #ifdef B2ND_EXEC_REDUCTION_SOURCES_API
+#define b2_exec_masked_sources_available() (B2ND_EXEC_REDUCTION_SOURCES_API >= 2)
 #define b2_reduction_sources_available() b2nd_exec_available()
 #else
+#define b2_exec_masked_sources_available() 0
 #define b2_reduction_sources_available() 0
 #endif
 #ifdef B2ND_EXEC_SIGNED_DDOF_API

@@ -368,7 +368,7 @@ compatibility execution.
 
 | Route | Native coverage added | Open routes |
 | --- | --- | --- |
-| Reductions and scans | Unmasked basic-slice means use the selected reader with floating or integer accumulation. Compatible bounded NumPy destinations, including aliases and strided views, publish after diagnostics. | Masked, advanced and unsupported slices, empty selections, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
+| Reductions and scans | Basic-slice real means use the selected reader with floating or integer accumulation and compatible Boolean array/expression masks. Compatible bounded NumPy destinations, including aliases and strided views, publish after diagnostics. | Advanced and unsupported slices, empty selections, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
 | Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes. Stripes larger than the budget can still require repeated decoding. |
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
@@ -512,3 +512,21 @@ The reproducible `selection.py` and standalone `selection.c` benchmarks expose
 public-call versus C latency and whole-process peak RSS. Decode cache bytes
 exclude reader metadata and codec/executor scratch, which also contribute to
 process RSS. Raw timing, profiler and RSS output stays in temporary storage.
+
+### Masked selected means
+
+Direct C reduction sources now accept reader-backed Boolean and expression
+masks. The Python binding projects every mask operand through the same basic
+slice as the mapped data, preserving broadcasting and independent chunk grids.
+Only selected lanes enter integer saturation. Empty masked groups preserve
+native diagnostics, and explicit outputs publish only after diagnostics.
+Advanced and empty selections, staged masked graphs, NumPy 1 promotion and
+unsupported masks retain compatibility execution.
+
+The installed C client covers a reverse selected mask with integer saturation
+and a computed mask with source readers. Public tests cover compressed,
+strided resident and expression masks, aliased outputs, ignored exceptional
+values and empty groups. All 249 targeted native-first tests pass on macOS.
+The reproducible masked partial-row benchmark takes about 0.11 ms locally.
+The previous Python call raises a shape error or produces incorrect zeros for
+representative reverse slices, so those cases have no valid baseline speedup.

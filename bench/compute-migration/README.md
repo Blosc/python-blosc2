@@ -70,6 +70,12 @@ call including destination creation. Use `/usr/bin/time -v` on Linux or
 `/usr/bin/time -l` on macOS to capture its process peak RSS. Keep the output in
 temporary storage. Run all measurements without simultaneous builds or tests.
 
+`--sample --reader-contracts` measures the selected-reader additions with
+strided NumPy destinations. The masked partial-row mean raised a shape error
+in `2259380d`, and reverse masked means could return zeros. Validate against
+NumPy and report candidate latency for these cases without a speedup over an
+incorrect or failing baseline.
+
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
 exact build manifests and separate installed environments; select `--size` and

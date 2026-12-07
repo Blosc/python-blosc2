@@ -170,6 +170,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_streamed_reductions_available()
     int b2_exec_expression_mask_available()
     int b2_exec_masked_statistics_available()
+    int b2_exec_masked_sources_available()
     int b2_exec_automatic_schedule_available()
     int b2_exec_strided_storage_output_available()
     int b2_exec_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int, const me_jit_options *, void **, me_error *) nogil
@@ -291,6 +292,9 @@ def _b2nd_exec_expression_mask_available():
 
 def _b2nd_exec_masked_statistics_available():
     return bool(b2_exec_masked_statistics_available())
+
+def _b2nd_exec_masked_sources_available():
+    return bool(b2_exec_masked_sources_available())
 
 
 def _b2nd_exec_automatic_schedule_available():
