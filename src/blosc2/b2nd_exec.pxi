@@ -99,6 +99,9 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_random_pcg64_available()
     int b2_random_pcg64(b2nd_array_t *, const uint64_t *, size_t) nogil
     int b2_group_counts_available()
+    int b2_group_sum_mean_available()
+    int b2_group_sum_mean(b2nd_array_t *, b2nd_array_t *, b2nd_array_t *, int, int, uint16_t *, double *,
+                         size_t, size_t *, size_t) nogil
     int b2_group_counts(b2nd_array_t *, b2nd_array_t *, b2nd_array_t *, uint16_t *, int64_t *,
                         size_t, size_t *, size_t) nogil
     int b2_affine_available()

@@ -375,7 +375,7 @@ compatibility execution.
 | Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
 | Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in 1-D, including clevel zero. The other native samplers generate independent 1-D chunks concurrently, bounding their two worker buffers together to 64 MiB. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, other layouts, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
-| Group reductions and tables | Native uint8/uint16 grouped size and non-NaN float count use contiguous bounded compressed reads for persistent or large inputs. Small resident `group_reduce` calls use resident kernels. Eligible single-key `CTable.group_by().size()` passes its live-row mask and publishes the usual CTable result. | Generic keys and aggregation states, nullable key or value sidecars, and broader large-input performance qualification. |
+| Group reductions and tables | Native uint8/uint16 grouped size/count and float64 sum/mean use bounded compressed reads for eligible persistent or large inputs. Sum/mean reads can run concurrently before an ordered fold. Small resident `group_reduce` calls use resident kernels. Eligible single-key CTable size/sum/mean passes its live-row mask and preserves value NaN policy. | Generic keys and aggregation states, nullable key or value sidecars, unsorted sum/mean dispatch, and broader performance qualification. |
 | FFT and object paths | The fourteen FFT entry points still raise `NotImplementedError`. Iterator consumption in `fromiter` and object conversion are retrieval and binding operations. | Successful built-in arithmetic reached through object-facing APIs is tracked by its numerical family. |
 
 The first checkpoint landed eligible routes from both milestones and retained
@@ -545,3 +545,24 @@ destinations on errors, among 253 passing native-first tests. The reproducible
 `--selected-moments` comparisons use positive strides for which the previous
 call returns correct values. Reverse output slices previously reached an
 unsupported ndindex compatibility path and have correctness coverage instead.
+
+### Grouped float64 sum and mean
+
+The standalone C API aggregates float64 values by uint8/uint16 key, skipping
+or propagating NaNs as requested and excluding dead rows. All-NaN groups have
+sum zero and mean NaN when NaNs are null sentinels. Persistent or large public
+arrays and eligible single-key CTable aggregations delegate to it. Small
+resident arrays, explicit unsorted requests, custom sentinels and null
+sidecars retain compatibility.
+
+The initial serial reader route missed its throughput comparison. Bounded
+parallel reads now fill up to eight 65536-row tiles, followed by a serial fold
+in logical row order. Dense aggregation states use at most 17 bytes per key
+and tile buffers at most 5 MiB, in addition to the decode budget. Numerical
+order is independent of decode completion. CTable low bits can differ from
+the previous chunk-partial merge order.
+
+Native tests cover both NaN policies, live rows and parallel independent grids.
+All 196 targeted group/table/null-mask tests pass locally, including delegation
+without array materialization. The `--grouped-numeric` profile compares the
+public sum and mean calls with `2259380d`.

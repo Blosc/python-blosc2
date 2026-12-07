@@ -7088,6 +7088,18 @@ def _group_counts_available():
 
 
 def _group_counts(NDArray keys, NDArray values=None, NDArray live=None):
+    return _group_reduce_native(keys, values, live, 0, True)
+
+
+def _group_sum_mean_available():
+    return bool(b2_group_sum_mean_available())
+
+
+def _group_sum_mean(NDArray keys, NDArray values, NDArray live=None, bint mean=False, bint skip_nan=True):
+    return _group_reduce_native(keys, values, live, 2 if mean else 1, skip_nan)
+
+
+cdef _group_reduce_native(NDArray keys, NDArray values, NDArray live, int operation, bint skip_nan):
     cdef size_t budget = 64 * 1024**2
     cdef size_t capacity, n = 0
     cdef b2nd_array_t *data = NULL if values is None else values.array
@@ -7096,22 +7108,36 @@ def _group_counts(NDArray keys, NDArray values=None, NDArray live=None):
     cdef int rc
     arrays = tuple(array for array in (keys, values, live) if array is not None)
     with HandleLocks(arrays):
-        if (not b2_group_counts_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+        if (not (b2_group_sum_mean_available() if operation else b2_group_counts_available())
+                or keys.ndim != 1 or keys.dtype not in (np.dtype("uint8"), np.dtype("uint16"))
+                or (operation and (values is None or values.dtype != np.dtype("float64")))
+                or (values is not None and (values.shape != keys.shape or
+                    values.dtype not in (np.dtype("float32"), np.dtype("float64"))))
+                or (live is not None and (live.shape != keys.shape or live.dtype != np.dtype("bool")))
+                or blosc2.ucodecs_registry or blosc2.ufilters_registry
                 or any(array.schunk._has_postfilter for array in arrays)
                 or sum(array.schunk.chunksize for array in arrays) > budget):
             return None
         capacity = min(keys.shape[0], 1 << (keys.dtype.itemsize * 8))
         groups = np.empty(capacity, dtype=np.uint16)
-        counts = np.empty(capacity, dtype=np.int64)
+        counts = np.empty(capacity, dtype=np.float64 if operation else np.int64)
         if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
             with nogil:
-                rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
+                if operation:
+                    rc = b2_group_sum_mean(keys.array, data, mask, operation == 2, skip_nan,
+                                     <uint16_t *>groups.data, <double *>counts.data, capacity, &n, budget)
+                else:
+                    rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
                                      capacity, &n, budget)
             _nogil_exit()
         else:
-            rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
+            if operation:
+                rc = b2_group_sum_mean(keys.array, data, mask, operation == 2, skip_nan,
+                                     <uint16_t *>groups.data, <double *>counts.data, capacity, &n, budget)
+            else:
+                rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
                                  capacity, &n, budget)
-        _check_rc(rc, "Could not compute grouped counts")
+        _check_rc(rc, "Could not compute grouped reduction")
         return groups[:n].astype(keys.dtype), counts[:n].copy()
 
 

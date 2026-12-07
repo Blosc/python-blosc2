@@ -541,7 +541,7 @@ class CTableGroupBy:
         mask_null = self._mask_null_columns(specs)
         if not use_arg_positions and not mask_null:
             for attempt in (
-                self._try_native_size,
+                self._try_native_group,
                 self._try_execute_cython_dense_int_key,
                 self._try_execute_cython_two_int_key_hash,
                 self._try_execute_cython_i32_f64_sum,
@@ -563,8 +563,13 @@ class CTableGroupBy:
             return self._try_execute_cython_float_hash(specs)
         return None
 
-    def _try_native_size(self, specs):
-        if len(self.keys) != 1 or len(specs) != 1 or specs[0].op != "size" or self.sort is False:
+    def _try_native_group(self, specs):
+        if (
+            len(self.keys) != 1
+            or len(specs) != 1
+            or specs[0].op not in {"size", "sum", "mean"}
+            or self.sort is False
+        ):
             return None
         native = getattr(blosc2.blosc2_ext, "_group_counts", None)
         if native is None:
@@ -580,12 +585,30 @@ class CTableGroupBy:
         live = self.table._valid_rows
         if type(live) is not blosc2.NDArray or live.shape != keys.shape or live.dtype != np.dtype("bool"):
             return None
-        grouped = native(keys, live=live)
+        spec = specs[0]
+        if spec.op == "size":
+            grouped = native(keys, live=live)
+        else:
+            values = self.table._cols[spec.input_col]
+            value_spec = self.table._schema.columns_by_name[spec.input_col].spec
+            null = getattr(value_spec, "null_value", None)
+            native = getattr(blosc2.blosc2_ext, "_group_sum_mean", None)
+            if (
+                native is None
+                or type(values) is not blosc2.NDArray
+                or values.dtype != np.dtype("float64")
+                or (null is not None and not is_nan_sentinel(null))
+            ):
+                return None
+            grouped = native(keys, values, live=live, mean=spec.op == "mean", skip_nan=is_nan_sentinel(null))
         if grouped is None:
             return None
         groups, counts = grouped
         output = specs[0].output_col
-        rows = [{name: int(key), output: int(count)} for key, count in zip(groups, counts, strict=True)]
+        rows = [
+            {name: int(key), output: int(count) if spec.op == "size" else float(count)}
+            for key, count in zip(groups, counts, strict=True)
+        ]
         return self._build_result(rows, specs)
 
     def _execute_with_result_target(self, specs: list[_AggSpec]):
@@ -2472,6 +2495,13 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
     groups, result : numpy.ndarray, numpy.ndarray
         Group keys and reduced values.
 
+    Notes
+    -----
+    Eligible compressed uint8/uint16 keys and float64 values use a bounded
+    native sum/mean executor. It folds values in logical row order after
+    parallel reads. Small resident inputs and unsupported contracts retain
+    their existing kernels.
+
     Examples
     --------
     >>> import blosc2
@@ -2485,6 +2515,22 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
     """
     if op not in {"size", "count", "sum", "mean", "min", "max"}:
         raise ValueError(f"unsupported group_reduce operation {op!r}")
+
+    if (
+        op in {"sum", "mean"}
+        and sort is not False
+        and type(keys) is blosc2.NDArray
+        and keys.ndim == 1
+        and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
+        and (keys.urlpath is not None or keys.nbytes > _MAX_RESIDENT_GROUP_BYTES)
+        and type(values) is blosc2.NDArray
+        and values.shape == keys.shape
+        and values.dtype == np.dtype("float64")
+        and (native := getattr(blosc2.blosc2_ext, "_group_sum_mean", None)) is not None
+    ):
+        grouped = native(keys, values, mean=op == "mean")
+        if grouped is not None:
+            return grouped
 
     if (
         type(keys) is blosc2.NDArray

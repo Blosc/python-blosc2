@@ -53,6 +53,40 @@ def test_small_resident_group_count_uses_resident_path(monkeypatch):
     np.testing.assert_array_equal(counts, [1, 2])
 
 
+def test_native_group_sum_mean_reads_independent_columns(monkeypatch, tmp_path):
+    if not getattr(blosc2.blosc2_ext, "_group_sum_mean_available", lambda: False)():
+        pytest.skip("Requires native grouped sums and means")
+    keys = blosc2.asarray(
+        np.resize(np.array([255, 3, 255, 7, 3], dtype=np.uint8), 100000),
+        chunks=(4097,),
+        urlpath=tmp_path / "keys.b2nd",
+    )
+    values = blosc2.asarray(np.resize([4.0, np.nan, np.nan, 5.0, np.nan], 100000), chunks=(8191,))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Grouped sum/mean materialized an input")
+
+    monkeypatch.setattr(blosc2.NDArray, "__array__", forbidden, raising=False)
+    for op, expected in (("sum", [0.0, 100000.0, 80000.0]), ("mean", [np.nan, 5.0, 4.0])):
+        groups, result = blosc2.group_reduce(keys, values, op=op)
+        np.testing.assert_array_equal(groups, np.array([3, 7, 255], dtype=np.uint8))
+        assert result.dtype == np.dtype("float64")
+        np.testing.assert_array_equal(result, expected)
+
+
+def test_unsorted_group_sum_retains_compatibility_path(monkeypatch, tmp_path):
+    keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16), urlpath=tmp_path / "keys.b2nd")
+    values = blosc2.asarray(np.array([1.0, 2.0, 3.0]))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Unsorted grouped sum entered the sorted native route")
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_group_sum_mean", forbidden)
+    groups, result = blosc2.group_reduce(keys, values, op="sum", sort=False)
+    np.testing.assert_array_equal(groups, [1, 2])
+    np.testing.assert_array_equal(result, [2.0, 4.0])
+
+
 def test_int_keys_float_aggs_with_nan_values():
     keys = np.array([0, 1, 0, 1, 2], dtype=np.uint16)
     values = np.array([1.0, np.nan, 3.0, np.nan, 10.0])

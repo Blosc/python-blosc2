@@ -37,6 +37,36 @@ def test_native_group_size_uses_live_rows(monkeypatch, tmp_path):
     np.testing.assert_array_equal(result["size"][:], [2, 1, 1])
 
 
+@pytest.mark.parametrize("nullable", [False, True])
+def test_native_group_sum_mean_preserves_nulls_and_live_rows(monkeypatch, nullable):
+    if not getattr(blosc2.blosc2_ext, "_group_sum_mean_available", lambda: False)():
+        pytest.skip("Requires native grouped sums and means")
+
+    @dataclass
+    class Row:
+        key: int = blosc2.field(blosc2.uint16())
+        value: float = blosc2.field(
+            blosc2.float64(nullable=nullable, null_storage="sentinel" if nullable else None)
+        )
+
+    table = CTable(
+        Row,
+        new_data={"key": [1, 3, 5, 3, 65535], "value": [99.0, 4.0, np.nan, np.nan, 8.0]},
+        expected_size=12,
+    )
+    table.delete(0)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Grouped sum/mean used the compatibility dense-key loop")
+
+    monkeypatch.setattr(CTableGroupBy, "_try_execute_cython_dense_int_key", forbidden)
+    for op in ("sum", "mean"):
+        result = table.group_by("key").agg({"value": op})
+        np.testing.assert_array_equal(result["key"][:], [3, 5, 65535])
+        expected = [4.0, 0.0 if op == "sum" else np.nan, 8.0] if nullable else [np.nan, np.nan, 8.0]
+        np.testing.assert_array_equal(result[f"value_{op}"][:], expected)
+
+
 @dataclass
 class SalesRow:
     city: str = blosc2.field(blosc2.string(max_length=16))

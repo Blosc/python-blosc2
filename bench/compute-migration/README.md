@@ -77,6 +77,8 @@ NumPy and report candidate latency for these cases without a speedup over an
 incorrect or failing baseline.
 `--selected-moments` selects the two positive-stride variance/std destination
 cases for paired comparisons against `2259380d`.
+`--grouped-numeric` measures uint16/float64 compressed sum/mean with independent
+grids and nullable values against the same checkpoint.
 
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two

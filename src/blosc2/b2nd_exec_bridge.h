@@ -163,6 +163,14 @@ static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1;
 #define b2_group_counts(k, v, live, g, c, cap, n, budget) (-1)
 #endif
 
+#ifdef B2ND_GROUP_SUM_MEAN_API
+#define b2_group_sum_mean_available() 1
+#define b2_group_sum_mean b2nd_group_sum_mean
+#else
+#define b2_group_sum_mean_available() 0
+#define b2_group_sum_mean(k, v, live, mean, skip_nan, g, r, cap, n, budget) (-1)
+#endif
+
 #ifdef B2ND_RANDOM_SAMPLE_API
 #define b2_random_sample_available() B2ND_RANDOM_SAMPLE_API
 static int b2_random_sample(b2nd_array_t *out, const uint64_t *states, size_t count,

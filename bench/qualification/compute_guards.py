@@ -229,6 +229,32 @@ def reader_contract_cases():
         )
 
 
+def grouped_numeric_cases():
+    import numpy as np
+
+    import blosc2
+
+    blosc2.set_nthreads(8)
+    rng = np.random.default_rng(42)
+    keys = rng.integers(0, 200, 200_003, dtype=np.uint16)
+    values = rng.integers(-20, 21, len(keys)).astype(np.float64)
+    values[::17] = np.nan
+    finite = ~np.isnan(values)
+    sums = np.bincount(keys[finite], weights=values[finite], minlength=200)
+    counts = np.bincount(keys[finite], minlength=200)
+    with tempfile.TemporaryDirectory() as directory:
+        stored_keys = blosc2.asarray(
+            keys, chunks=(4096,), blocks=(1024,), urlpath=Path(directory) / "keys.b2nd"
+        )
+        stored_values = blosc2.asarray(values, chunks=(8191,), blocks=(1023,))
+        for operation, expected in (("sum", sums), ("mean", sums / counts)):
+
+            def run(operation=operation):
+                return blosc2.group_reduce(stored_keys, stored_values, op=operation)[1]
+
+            yield f"group_{operation}", run, expected
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -336,6 +362,8 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--sample", "--selected-moments"]:
         cases = (case for case in reader_contract_cases() if case[0] != "masked_selected_mean")
         print(json.dumps(measure(cases, rtol=1e-12)))
+    elif sys.argv[1:] == ["--sample", "--grouped-numeric"]:
+        print(json.dumps(measure(grouped_numeric_cases())))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
