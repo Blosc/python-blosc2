@@ -23,8 +23,9 @@
   products for equal native-endian compressed dtypes.
 - `Generator.random` can write PCG64 float32 and float64 samples directly
   into compressed storage while preserving the seeded results for the same
-  chunk grid. Eligible unsigned-key grouped counts and table sizes can run
-  over compressed inputs with bounded memory.
+  chunk grid. Eligible one-dimensional arrays generate samples in parallel
+  inside compression workers. Eligible unsigned-key grouped counts and table
+  sizes can run over compressed inputs with bounded memory.
 
 ## Changes from 4.17.0 to 4.17.1
 
