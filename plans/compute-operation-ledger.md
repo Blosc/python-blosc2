@@ -8,7 +8,7 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | --- | --- | --- |
 | `sum`, `prod`, `min`, `max`, `any`, `all`; NDArray/LazyExpr methods, expression calls, NumPy dispatch | Eligible real resident and compressed reductions submit one C request, including serial products, grouped outputs and explicit NumPy or compressed destinations; `chunked_eval` still calls `reduce_slices` when native admission declines | `b2nd_plan_from_graph`, `b2nd_schedule_create`, `b2nd_execute`; complete option/storage parity and performance qualification required before deleting remaining compatibility paths |
 | `var`, `std`; NDArray/LazyExpr methods and expression calls | Real resident and compressed expressions use C VAR/STD, including Boolean array/expression masks, axes, floating output dtype and keepdims; other options retain compatibility routes | Existing VAR/STD nodes; remaining degenerate domains, unsupported dtypes and compiler policies, and full performance qualification remain open |
-| `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v3, masked and unmasked Boolean and integer maps also accept signed or unsigned integer accumulators, and return float64 after modular summation. | A two-sided range mask on the floating input can qualify its conversion to an integer accumulator. Direct complex inputs support masked and grouped means in either complex precision. Same-precision complex addition, subtraction, multiplication and unary signs can map values before a masked or grouped mean. General floating-to-integer conversion and additional map operators remain open. |
+| `mean`; methods and expression calls | Real expressions use C MEAN and native sum/count finalization. With mean API v3, masked and unmasked Boolean and integer maps also accept signed or unsigned integer accumulators, and return float64 after modular summation. | Mean API v5 saturates selected float32 and float64 lanes for integer accumulation. Direct complex inputs support masked and grouped means in either complex precision. Same-precision complex addition, subtraction, multiplication and unary signs can map values before a masked or grouped mean. Compatibility routes and additional complex map operators remain open. |
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; basic sliced compressed inputs use a bounded reader and report indices relative to the selected domain. Unsupported dtypes and some policy overrides retain compatibility |
 | `count_nonzero` | The public numeric NDArray call captures a nonzero comparison and submits one C sum. Numeric NDField inputs use a bounded C field reader. | Public tests cover the NDArray route and field values for scalar and grouped results. Unsupported field types retain compatibility. |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs include eligible two-arm selections and bounded multi-input basic slices on independent compressed grids; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and broader predicate coverage. Real comparisons across compressed operands and their Boolean combinations can compact directly into compressed output, including multidimensional selections on independent chunk grids in logical C order |
@@ -287,3 +287,24 @@ Sorting can gather ordered records into a compressed destination in bounded batc
 while holding the GIL on WASM or for Python-backed codecs and filters. Arrays with
 Python postfilters and destinations with Python prefilters retain compatibility
 materialization to preserve callback traversal.
+
+## Saturating integer means
+
+The mean API revision 5 keeps the original float32 or float64 map up to the
+masked integer accumulator. It truncates selected lanes, clamps out-of-range
+values and infinities, and uses zero for NaN. It reports conversion invalid
+once, separately from map and empty-group diagnostics. Integer summation wraps
+at the requested width before the float64 division. An int8 mean of
+`[300.0, NaN]` returns `63.5` and reports invalid conversion.
+
+The public native-first tests cover resident and compressed inputs, a lazy
+range mask, grouped outputs and callback coalescing. The standalone installed
+C client checks the exceptional example through graph and prepared-expression
+plans with one and several requested workers. Miniexpr span tests cover all
+eight accumulator dtypes and run with float-cast-overflow sanitization.
+
+Whole-domain calls admitted by the matched executor use the new contract.
+Compatibility routes still include unsupported slices, layouts, output dtypes,
+compiler policies and older dependencies. They retain the host conversion
+when they fall through to the Python sum/count path. The Python NumPy-function
+dispatch shares the public array mean for Blosc2 arrays.

@@ -1880,46 +1880,6 @@ def count_nonzero_field_if_eligible(field, axis):
     return values
 
 
-def _range_mask_fits_integer(expr, where, dtype):
-    """Prove that a two-sided mask on the mapped input excludes invalid casts."""
-    import blosc2
-
-    if type(where) is not blosc2.LazyExpr or expr.dtype not in (np.dtype("float32"), np.dtype("float64")):
-        return False
-    value = expression_syntax(expr.expression)[0].body
-    mask = expression_syntax(where.expression)[0].body
-    if (
-        not isinstance(value, ast.Name)
-        or not isinstance(mask, ast.BinOp)
-        or not isinstance(mask.op, ast.BitAnd)
-    ):
-        return False
-    limits = np.iinfo(dtype)
-    lower = upper = False
-    for test in (mask.left, mask.right):
-        if not (
-            isinstance(test, ast.Compare)
-            and len(test.ops) == 1
-            and isinstance(test.left, ast.Name)
-            and where.operands.get(test.left.id) is expr.operands[value.id]
-        ):
-            return False
-        try:
-            bound = ast.literal_eval(test.comparators[0])
-        except (ValueError, TypeError):
-            return False
-        # The comparison rounds its scalar to the input dtype. Require an exact finite bound.
-        if (
-            type(bound) not in (int, float)
-            or not limits.min <= bound <= limits.max
-            or float(expr.dtype.type(bound)) != bound
-        ):
-            return False
-        lower |= isinstance(test.ops[0], (ast.Gt, ast.GtE))
-        upper |= isinstance(test.ops[0], (ast.Lt, ast.LtE))
-    return lower and upper
-
-
 def _complex_precision_change(source, dtype, *, scan=False):
     import blosc2
 
@@ -2034,6 +1994,10 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         and _complex_reduction_eligible(expr, None if change_precision else dtype)
         and type(where) in (type(None), np.ndarray, blosc2.NDArray)
     )
+    saturating_mean = (
+        expr.dtype in (np.dtype("float32"), np.dtype("float64"))
+        and getattr(blosc2.blosc2_ext, "_b2nd_exec_saturating_mean_available", lambda: False)()
+    )
     integer_mean = (
         operation == "mean"
         and requested is not None
@@ -2043,7 +2007,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             where is None
             or getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_integer_mean_available", lambda: False)()
         )
-        and (expr.dtype.kind in "biu" or _range_mask_fits_integer(expr, where, requested))
+        and (expr.dtype.kind in "biu" or saturating_mean)
         and getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)()
     )
     if (
@@ -2162,8 +2126,6 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     root = adapter.visit(
         ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval").body
     )
-    if integer_mean and expr.dtype.kind == "f":
-        root = adapter.add("cast", args=[root], dtype=requested.name)
     mask = None
     if where is not None:
         if np.broadcast_shapes(expr.shape, where.shape) != expr.shape or (
@@ -2255,8 +2217,10 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
                 out[...] = result
                 return out
             return result
-    if (integer_mean and where is not None) or complex_mean:
-        return _mean_with_deferred_output(expr, (plan, adapter.arrays, True), out)
+    if (integer_mean and (where is not None or saturating_mean)) or complex_mean:
+        return _mean_with_deferred_output(
+            expr, (plan, adapter.arrays, True), out, saturating_mean=integer_mean and saturating_mean
+        )
     # Execution failures propagate: never replay after the native request starts.
     with _checked_output_scratch(out if stage_out else None) as scratch:
         result = compute_native_graph(
@@ -2284,7 +2248,7 @@ def _checked_output_scratch(out):
         yield np.memmap(staging, mode="w+", shape=out.shape, dtype=out.dtype).view(np.ndarray)
 
 
-def _mean_with_deferred_output(expr, prepared, out):
+def _mean_with_deferred_output(expr, prepared, out, *, saturating_mean):
     import blosc2
 
     # Empty groups can raise during division. Publish out after the warning handler succeeds.
@@ -2300,7 +2264,11 @@ def _mean_with_deferred_output(expr, prepared, out):
         report = expr._native_execution_report
         _translate_complex_map_flags(report)
         divide = report.get("mean_divide_flags", -1)
-        if divide >= 0 and result.dtype.kind == "c":
+        if saturating_mean:
+            translate_statistical_fp_flags(report["scan_arithmetic_flags"], "mean")
+            translate_statistical_fp_flags(report["cast_flags"], "cast")
+            translate_statistical_fp_flags(divide, "divide")
+        elif divide >= 0 and result.dtype.kind == "c":
             translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
             scalar_divide = (
                 report.get("complex_map_ops") and not result.ndim and result.dtype == np.complex128

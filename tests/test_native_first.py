@@ -1293,42 +1293,33 @@ def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
         np.testing.assert_equal(expr.mean(dtype="int8", where=mask), expected)
     assert expr._native_execution_report["route"] == typed_graph_route(None, storage=stored)
 
-    # A range over another array proves nothing about the values being converted.
-    from blosc2.native_graph import _range_mask_fits_integer
 
-    other = blosc2.lazyexpr("(v >= -100) & (v <= 125)", {"v": x.copy()})
-    assert not _range_mask_fits_integer(expr, other, np.dtype("int8"))
-
-
-def test_unbounded_float_integer_mean_preserves_conversion_warnings():
-    import warnings
-
-    values = np.array([3.75, -2.5, np.nan, np.inf, -np.inf, 1e30])
-    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(3,), blocks=(2,))})
-    for dtype in ("int32", "uint64"):
-        with np.errstate(invalid="ignore"):
-            expected = expr.sum(dtype=dtype) / values.size
-        with warnings.catch_warnings(record=True) as baseline:
-            warnings.simplefilter("always")
-            np.add.reduce(values, dtype=dtype)
-        with warnings.catch_warnings(record=True) as actual:
-            warnings.simplefilter("always")
-            np.testing.assert_equal(expr.mean(dtype=dtype), expected)
-        assert [(w.category, str(w.message)) for w in actual] == [
-            (w.category, str(w.message)) for w in baseline
-        ]
+@pytest.mark.parametrize("stored", [False, True])
+def test_saturating_float_integer_mean(stored, automatic_native_runtime):
+    values = np.array([[300.0, np.nan, np.inf], [127.0, 1.0, -np.inf]])
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1)) if stored else values
+    expr = blosc2.lazyexpr("x", {"x": source})
+    mask = np.array([[True, True, False], [True, True, False]])
+    out = np.full(2, 42.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="cast"):
+        expr.mean(axis=1, dtype="int8", where=mask, out=out)
+    np.testing.assert_array_equal(out, [42, 42])
+    calls = []
+    with np.errstate(invalid="call", call=lambda *args: calls.append(args)):
+        assert expr.mean(axis=1, dtype="int8", where=mask, out=out) is out
+    np.testing.assert_array_equal(out, [63.5, -64])
+    assert calls == [("invalid value", 8)]
+    assert expr._native_execution_report["route"] == typed_graph_route(None, storage=stored)
 
 
 @pytest.mark.parametrize("chunk", [2, 12])
-def test_integer_mean_calls_invalid_handler_once(chunk):
+def test_integer_mean_calls_invalid_handler_once(chunk, automatic_native_runtime):
     values = np.full(12, np.inf)
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(chunk,), blocks=(1,))})
-    expected_calls, actual_calls = [], []
-    with np.errstate(invalid="call", call=lambda *args: expected_calls.append(args)):
-        expected = np.add.reduce(values, dtype="int32") / values.size
-    with np.errstate(invalid="call", call=lambda *args: actual_calls.append(args)):
-        np.testing.assert_equal(expr.mean(dtype="int32"), expected)
-    assert actual_calls == expected_calls
+    calls = []
+    with np.errstate(invalid="call", call=lambda *args: calls.append(args)):
+        np.testing.assert_equal(expr.mean(dtype="int32"), -1.0)
+    assert calls == [("invalid value", 8)]
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
