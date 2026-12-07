@@ -2,6 +2,7 @@
 
 import inspect
 import json
+import os
 
 import numpy as np
 import pytest
@@ -101,9 +102,13 @@ def test_menudet_and_jit_keep_distinct_contracts():
     assert "portable" not in inspect.signature(blosc2.jit).parameters
 
 
-def test_native_reduction_and_scan_use_task_local_compiler_cache(tmp_path, monkeypatch):
+def test_native_reduction_and_scan_use_task_local_compiler_cache(
+    tmp_path, monkeypatch, automatic_native_runtime
+):
     import shutil
 
+    if os.name == "nt":
+        pytest.skip("miniexpr's host cc backend loads shared kernels on POSIX")
     if not getattr(blosc2.blosc2_ext, "_compiler_options_available", lambda: False)() or not shutil.which(
         "cc"
     ):

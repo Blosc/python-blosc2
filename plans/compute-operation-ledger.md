@@ -252,8 +252,10 @@ One-dimensional scans and unmasked mean, variance and standard deviation can
 bind a single postfiltered source to the serial C scheduler. The reader keeps
 one physical chunk across tile boundaries, preserving callback order and
 avoiding repeated calls on the same block. Explicit destinations receive the
-result after successful execution. Multidimensional callback sources can
-require a different traversal to preserve those guarantees.
+result after successful execution. Scans over multidimensional sources with
+stateful Python postfilters stay on the existing evaluation path for both
+in-memory and file-backed arrays. This preserves callback order and invocation
+counts without adding a temporary file for decoded input chunks.
 
 Zero-length reduced axes retain the public empty-array exception for unmasked
 statistics. Masked empty groups use native finalization when the historical

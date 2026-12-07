@@ -88,8 +88,10 @@ def test_argextrema_fallback_and_no_replay(monkeypatch):
     array = blosc2.asarray(values, chunks=(100,), blocks=(10,))
     expr = blosc2.lazyexpr("a", {"a": array})
     assert expr.argmax(item=slice(0, 30)) == 29
-    if getattr(blosc2.blosc2_ext, "_select_available", lambda: False)():
+    if getattr(blosc2.blosc2_ext, "_field_source_available", lambda: False)():
         assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1]
+    else:
+        assert not hasattr(expr, "_native_execution_report")
     original = blosc2.NDArray._execute_menudet_prefilter
 
     def fail(self, *args, **kwargs):
