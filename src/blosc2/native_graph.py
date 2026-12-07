@@ -1953,6 +1953,29 @@ def _complex_reduction_eligible(expr, dtype):
     )
 
 
+def _sequential_callback_source(inputs):
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    if len(inputs) != 1 or not getattr(blosc2.blosc2_ext, "_reduction_sources_available", lambda: False)():
+        return False
+    source = next(iter(inputs.values()))
+    return (
+        type(source) is blosc2.NDArray
+        and source.ndim == 1
+        and source.dtype.isnative
+        and source.schunk.chunksize <= 64 * 1024**2
+        and (
+            source.schunk._has_postfilter
+            or (
+                bool(blosc2.ucodecs_registry or blosc2.ufilters_registry)
+                and not typed_storage_inputs_eligible(inputs)
+            )
+        )
+    )
+
+
 def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves public dtype and warning policies
     expr, *, operation, axis, dtype, ddof=0, keepdims, fp_accuracy, execution_kwargs, where=None, out=None
 ):
@@ -2062,10 +2085,17 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         return None
     from .resident_execution import typed_storage_inputs_eligible
 
-    if any(
-        type(value) is blosc2.NDArray for value in expr.operands.values()
-    ) and not typed_storage_inputs_eligible(
-        {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
+    callback_source = where is None and _sequential_callback_source(expr.operands)
+    if (
+        not callback_source
+        and any(type(value) is blosc2.NDArray for value in expr.operands.values())
+        and not typed_storage_inputs_eligible(
+            {
+                name: value
+                for name, value in expr.operands.items()
+                if type(value) in (np.ndarray, blosc2.NDArray)
+            }
+        )
     ):
         return None
     adapter = GraphAdapter(dict(expr.operands))
@@ -2123,13 +2153,14 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             raise
         return None
     callback_out = _has_output_callback(out)
+    stage_out = callback_out or (out is not None and callback_source)
     if out is not None and (
         type(out) not in (np.ndarray, blosc2.NDArray)
         or out.shape != schedule.info()["shape"]
         or out.dtype != schedule.info()["dtype"]
         or (
             type(out) is blosc2.NDArray
-            and not callback_out
+            and not stage_out
             and not schedule.admit_array_output(adapter.arrays, out)
         )
         or (
@@ -2142,7 +2173,9 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         )
     ):
         return None
-    if callback_out:
+    if stage_out and type(out) is np.ndarray and not out.flags.writeable:
+        raise ValueError("output array is read-only")
+    if stage_out and type(out) is blosc2.NDArray:
         from .lazyexpr import check_reopened_output
 
         check_reopened_output(adapter.arrays, out)
@@ -2173,16 +2206,16 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     if (integer_mean and where is not None) or complex_mean:
         return _mean_with_deferred_output(expr, (plan, adapter.arrays, True), out)
     # Execution failures propagate: never replay after the native request starts.
-    with _checked_output_scratch(out if callback_out else None) as scratch:
+    with _checked_output_scratch(out if stage_out else None) as scratch:
         result = compute_native_graph(
             expr,
             prepared=(plan, adapter.arrays, True),
             parallel_reductions=True,
             _getitem=True,
-            out=scratch if callback_out else out,
+            out=scratch if stage_out else out,
         )
         _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
-        if callback_out:
+        if stage_out:
             out[...] = result
             return out
         return result
@@ -2301,7 +2334,7 @@ def compute_native_scan_if_eligible(
         and expr.dtype.itemsize < 8
     ):
         dtype = "uint32" if expr.dtype.kind == "u" else "int32"
-    if not typed_storage_inputs_eligible(
+    if not _sequential_callback_source(expr.operands) and not typed_storage_inputs_eligible(
         {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
     ):
         return None
@@ -2346,10 +2379,11 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
     import blosc2
 
     callback_output = _has_output_callback(output)
-    if callback_output:
+    callback_source = output is not None and _sequential_callback_source(inputs)
+    if (callback_output or callback_source) and type(output) is blosc2.NDArray:
         blosc2.blosc2_ext.check_access_mode(output.schunk.urlpath, output.schunk.mode)
     deferred_output = callback_output or (
-        output is not None and expr.dtype.kind == "c" and not plan.info()["identity"]
+        output is not None and (callback_source or (expr.dtype.kind == "c" and not plan.info()["identity"]))
     )
     if output is not None and (
         type(output) not in (np.ndarray, blosc2.NDArray)
@@ -2359,6 +2393,7 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
         or (
             type(output) is blosc2.NDArray
             and not callback_output
+            and not callback_source
             and not schedule.admit_array_output(inputs, output)
         )
     ):
@@ -3732,6 +3767,22 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
                 else 0,
             )
         arrays = inputs
+    elif (
+        prepared is not None
+        and reduction
+        and full_selection
+        and typed
+        and not storage_ok
+        and plan.reduction_info()["op"] in SCAN_OPERATIONS | {"mean", "var", "std"}
+        and _sequential_callback_source(inputs)
+    ):
+        from .storage_readers import SequentialChunkReader
+
+        arrays = inputs
+        name, source = next(iter(inputs.items()))
+        with source._handle_lock:
+            result, report = schedule.execute_sources({name: SequentialChunkReader(source)}, out=output)
+        typed_result = result, report
     elif reduction and not selection and compressed:
         streamed = (
             _parallel_compressed_reduction(plan, inputs, shape, tile_items) if parallel_reductions else None

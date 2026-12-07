@@ -199,6 +199,33 @@ class StorageReader:
         return self.value.flat[indices]
 
 
+class SequentialChunkReader:
+    """Keep the current physical chunk so splitting a scan tile never replays a user callback."""
+
+    def __init__(self, value):
+        self.value = value
+        self.shape = value.shape
+        self.dtype = value.dtype
+        self.chunk = -1
+        self.buffer = None
+
+    def read(self, indices):
+        start = int(indices[0])
+        stop = start + len(indices)
+        if int(indices[-1]) != stop - 1:
+            raise ValueError("Expected a contiguous reduction source span")
+        result = np.empty(len(indices), self.dtype)
+        size = self.value.chunks[0]
+        for chunk in range(start // size, (stop - 1) // size + 1):
+            origin = chunk * size
+            if chunk != self.chunk:
+                self.buffer = self.value[origin : origin + size]
+                self.chunk = chunk
+            lo, hi = max(start, origin), min(stop, origin + size)
+            result[lo - start : hi - start] = self.buffer[lo - origin : hi - origin]
+        return result
+
+
 class ReaderState:
     def __init__(self, reader):
         self.reader = reader

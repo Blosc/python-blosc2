@@ -205,6 +205,11 @@ typedef struct {
 #ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"
 #endif
+#ifdef B2ND_EXEC_REDUCTION_SOURCES_API
+#define b2_reduction_sources_available() b2nd_exec_available()
+#else
+#define b2_reduction_sources_available() 0
+#endif
 #ifdef B2ND_EXEC_SIGNED_DDOF_API
 #define b2_signed_ddof_available() b2nd_exec_available()
 #else

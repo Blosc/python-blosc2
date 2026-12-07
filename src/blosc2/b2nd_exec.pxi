@@ -148,6 +148,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_signed_ddof_available()
     int b2_degenerate_ddof_available()
     int b2_exec_mean_available()
+    int b2_reduction_sources_available()
     int b2_exec_scan_available()
     int b2_exec_complex_reductions_available()
     int b2_exec_streamed_reductions_available()
@@ -234,6 +235,10 @@ def _b2nd_exec_widened_complex_scan_available():
 
 def _b2nd_exec_narrowed_complex_scan_available():
     return b2_exec_complex_reductions_available() >= 4
+
+
+def _reduction_sources_available():
+    return bool(b2_reduction_sources_available())
 
 
 def _b2nd_exec_scan_available():

@@ -377,3 +377,36 @@ def test_scan_ignoring_floating_exceptions_uses_native_arithmetic():
     with np.errstate(all="ignore"):
         np.testing.assert_array_equal(expr.cumulative_sum(), np.cumsum(values))
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+
+
+def test_postfiltered_source_runs_once_per_block_and_preserves_output():
+    if not getattr(blosc2.blosc2_ext, "_reduction_sources_available", lambda: False)():
+        pytest.skip("Requires reduction source callbacks")
+    values = np.arange(16507, dtype=np.int64)
+    source = blosc2.asarray(values, chunks=(4189,), blocks=(1111,), dparams={"nthreads": 1})
+    offsets = []
+    fail = False
+
+    @source.schunk.postfilter(values.dtype)
+    def shift(inp, out, offset):
+        offsets.append(offset)
+        if fail and offset >= 4189:
+            raise RuntimeError("postfilter stopped")
+        out[:] = inp + 1
+
+    try:
+        expected = source[:]
+        expected_calls = offsets.copy()
+        expr = blosc2.lazyexpr("x+x", {"x": source})
+        for operation, reference in ((expr.cumulative_sum, np.cumsum), (expr.mean, np.mean)):
+            offsets.clear()
+            np.testing.assert_array_equal(operation(), reference(expected + expected))
+            assert offsets == expected_calls
+            assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+        fail = True
+        out = np.full(values.shape, -1, dtype=np.int64)
+        with pytest.raises(RuntimeError, match="postfilter stopped"):
+            expr.cumulative_sum(out=out)
+        np.testing.assert_array_equal(out, -1)
+    finally:
+        source.schunk.remove_postfilter("shift")

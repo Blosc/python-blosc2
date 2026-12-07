@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`dad66f27eac3884954de1e6ed0ee6ad5ae08729d`, paired with miniexpr
+`80a69460f5c0588a27f21cb7cfe00398ef8b7297`, paired with miniexpr
 `28698c0d01af68ae854975250556c4956ba8c237`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -247,3 +247,10 @@ integer fields refine by byte significance, respecting signed leading bytes.
 Variable-length UTF-8 fill
 constructors generate int64 offsets and repeated encoded bytes directly in
 compressed storage, including fills that cross a chunk within a code point.
+
+One-dimensional scans and unmasked mean, variance and standard deviation can
+bind a single postfiltered source to the serial C scheduler. The reader keeps
+one physical chunk across tile boundaries, preserving callback order and
+avoiding repeated calls on the same block. Explicit destinations receive the
+result after successful execution. Multidimensional callback sources can
+require a different traversal to preserve those guarantees.
