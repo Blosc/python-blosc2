@@ -126,6 +126,37 @@ def test_scan_floating_error_policy():
         expr.cumulative_sum()
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("product", [False, True])
+def test_direct_scan_matches_numpy_floating_diagnostics(dtype, product):
+    import warnings
+
+    limit = np.finfo(dtype)
+    values = np.array(
+        [
+            [limit.max, 2 if product else limit.max],
+            [limit.tiny, limit.tiny],
+            [np.inf, 0 if product else -np.inf],
+        ],
+        dtype=dtype,
+    )
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(2, 1), blocks=(1, 1))})
+    reference = np.cumprod if product else np.cumsum
+    evaluate = expr.cumulative_prod if product else expr.cumulative_sum
+    with np.errstate(all="warn"), warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected = reference(values, axis=1)
+    with np.errstate(all="warn"), warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
+        actual = evaluate(axis=1)
+    np.testing.assert_array_equal(actual, expected)
+    assert [str(w.message).split(" encountered")[0] for w in actual_warnings] == [
+        str(w.message).split(" encountered")[0] for w in expected_warnings
+    ]
+    if not expected_warnings or not blosc2.IS_WASM:
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+
+
 def test_scan_inplace_uses_bounded_tiles():
     values = np.arange(30, dtype=np.int64).reshape(3, 10)[:, ::-1]
     expected = np.cumsum(values + values, axis=1)

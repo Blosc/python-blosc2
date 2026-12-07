@@ -840,6 +840,8 @@ def mean(
     Return the arithmetic mean along the specified axis.
 
     The parameters are documented in the :func:`sum <blosc2.sum>`.
+    When floating-point values are accumulated with an integer `dtype`,
+    NumPy's invalid-conversion policy applies once per reduction across all chunks.
 
     Returns
     -------

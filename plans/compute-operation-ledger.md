@@ -47,8 +47,8 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`82fee5a26d0376b976eca22f926804f416d89020`, paired with miniexpr
-`28698c0d01af68ae854975250556c4956ba8c237`. Python pins both revisions.
+`306e1472ed29420eec8f26a2211c1f649c4a6c98`, paired with miniexpr
+`e44aa837c6bb13a8fb6cc70838e28a4edf733fe1`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
 Masked statistics carry selected counts and skip discarded values inside C.
@@ -273,3 +273,10 @@ Compressed predicates may broadcast lower-rank and singleton-dimension operands
 into the selected array’s logical shape. The compactor keeps the GIL on WASM
 and when registered Python codecs or filters can run. Stateful postfiltered
 selection inputs still use compatibility evaluation.
+
+Floating inputs with an integer mean accumulator retain the host NumPy conversion
+for values outside a proven range. Invalid conversions produce one diagnostic per
+reduction across chunks, including when a NumPy error callback is installed.
+Typed complex scalar operands and conjugation can feed native scans and means.
+On WASM, direct same-precision real scans can also run under active error policies
+when the installed NumPy accumulator reports no floating exceptions for that operation.

@@ -876,6 +876,12 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             and blosc2.IS_WASM
             and schedule.info()["dtype"].kind == "f"
             and any(mode != "ignore" for mode in np.geterr().values())
+            and (
+                not prepared[0].info()["identity"]
+                or len(prepared[1]) != 1
+                or next(iter(prepared[1].values())).dtype != schedule.info()["dtype"]
+                or _numpy_scan_signals(schedule.info()["dtype"], reducer["op"] == "cumulative_prod")
+            )
         ):
             return None  # Preserve NumPy warning policy without native floating exception support.
         if stored_output:
@@ -1611,7 +1617,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         return None
     values, expr._native_execution_report = result
     if operation:
-        _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+        translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
     return values
 
 
@@ -1870,7 +1876,7 @@ def count_nonzero_field_if_eligible(field, axis):
     if result is None:
         return None
     values, report = result
-    _translate_statistical_fp_flags(report["fp_flags"], "count_nonzero")
+    translate_statistical_fp_flags(report["fp_flags"], "count_nonzero")
     return values
 
 
@@ -1947,7 +1953,8 @@ def _complex_reduction_eligible(expr, dtype):
     return (
         getattr(blosc2.blosc2_ext, "_b2nd_exec_mapped_complex_available", lambda: False)()
         and all(
-            type(value) in (np.ndarray, blosc2.NDArray) and value.dtype == expr.dtype
+            (type(value) in (np.ndarray, blosc2.NDArray) or isinstance(value, np.complexfloating))
+            and value.dtype == expr.dtype
             for value in expr.operands.values()
         )
         and all(
@@ -1955,9 +1962,21 @@ def _complex_reduction_eligible(expr, dtype):
                 node,
                 (ast.Name, ast.Load, ast.UnaryOp, ast.UAdd, ast.USub, ast.BinOp, ast.Add, ast.Sub, ast.Mult),
             )
+            or (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "conj"
+                and len(node.args) == 1
+                and not node.keywords
+            )
             for node in ast.walk(root)
         )
     )
+
+
+def _complex_map_operands(operands):
+    # Bind scalar components at their declared precision, including signed zeros.
+    return {k: np.asarray(v) if isinstance(v, np.complexfloating) else v for k, v in operands.items()}
 
 
 def _sequential_callback_source(inputs):
@@ -2120,7 +2139,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         )
     ):
         return None
-    adapter = GraphAdapter(dict(expr.operands))
+    adapter = GraphAdapter(_complex_map_operands(expr.operands) if complex_mean else dict(expr.operands))
     tree = ast.parse(expr.expression, mode="eval")
     if any(
         isinstance(node, ast.Name)
@@ -2219,8 +2238,8 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
                 else operation
             )
             report = expr._native_execution_report
-            _translate_statistical_fp_flags(report["fp_flags"] & 12, "mean")
-            _translate_statistical_fp_flags(report["mean_divide_flags"], label)
+            translate_statistical_fp_flags(report["fp_flags"] & 12, "mean")
+            translate_statistical_fp_flags(report["mean_divide_flags"], label)
             if out is not None:
                 out[...] = result
                 return out
@@ -2236,7 +2255,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             _getitem=True,
             out=scratch if stage_out else out,
         )
-        _translate_statistical_fp_flags(
+        translate_statistical_fp_flags(
             expr._native_execution_report["fp_flags"], "divide" if empty_masked else operation
         )
         if stage_out:
@@ -2271,13 +2290,13 @@ def _mean_with_deferred_output(expr, prepared, out):
         _translate_complex_map_flags(report)
         divide = report.get("mean_divide_flags", -1)
         if divide >= 0 and result.dtype.kind == "c":
-            _translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
+            translate_statistical_fp_flags(report["scan_arithmetic_flags"], "reduce")
             scalar_divide = (
                 report.get("complex_map_ops") and not result.ndim and result.dtype == np.complex128
             )
-            _translate_statistical_fp_flags(divide, "scalar divide" if scalar_divide else "divide")
+            translate_statistical_fp_flags(divide, "scalar divide" if scalar_divide else "divide")
         else:
-            _translate_statistical_fp_flags(report["fp_flags"], "divide")
+            translate_statistical_fp_flags(report["fp_flags"], "divide")
         if out is not None:
             out[...] = result
             return out
@@ -2289,6 +2308,25 @@ def _scan_cast_can_signal(dtype):
     errors = np.geterr()
     categories = ("invalid",) if dtype.itemsize == 8 else ("invalid", "over", "under")
     return any(errors[k] != "ignore" for k in categories)
+
+
+@lru_cache(maxsize=4)
+def _numpy_scan_signals(dtype, product):
+    """Some WASM NumPy builds cannot observe floating-point exceptions in accumulate."""
+    limit = np.finfo(dtype)
+    cases = (
+        ((limit.max, 2), (limit.tiny, limit.tiny), (np.inf, 0))
+        if product
+        else ((limit.max, limit.max), (np.inf, -np.inf))
+    )
+    accumulate = np.multiply.accumulate if product else np.add.accumulate
+    with np.errstate(all="raise"):
+        try:
+            for pair in cases:
+                accumulate(np.array(pair, dtype=dtype))
+        except FloatingPointError:
+            return True
+    return False
 
 
 def compute_native_scan_if_eligible(
@@ -2322,6 +2360,12 @@ def compute_native_scan_if_eligible(
             blosc2.IS_WASM
             and (expr.dtype.kind == "f" or (dtype is not None and np.dtype(dtype).kind == "f"))
             and any(mode != "ignore" for mode in np.geterr().values())
+            and (
+                expr.expression not in expr.operands
+                or expr.dtype not in (np.dtype("float32"), np.dtype("float64"))
+                or (dtype is not None and np.dtype(dtype) != expr.dtype)
+                or _numpy_scan_signals(expr.dtype, operation == "cumulative_prod")
+            )
         )
         or options.pop("_require_native", None) is False
         or options
@@ -2362,7 +2406,7 @@ def compute_native_scan_if_eligible(
         {name: value for name, value in expr.operands.items() if type(value) in (np.ndarray, blosc2.NDArray)}
     ):
         return None
-    adapter = GraphAdapter(expr.operands)
+    adapter = GraphAdapter(_complex_map_operands(expr.operands) if complex_scan else expr.operands)
     tree = ast.parse(normalize_native_arithmetic(expr.expression, expr.operands), mode="eval")
     try:
         root = adapter.visit(tree.body)
@@ -2451,14 +2495,14 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
 def _translate_complex_map_flags(report):
     ops = report.get("complex_map_ops", 0)
     flags = report.get("complex_map_flags", 0)
-    labels = (None, "add", "subtract", "multiply", "negative", "positive")
+    labels = (None, "add", "subtract", "multiply", "negative", "positive", "conjugate")
     while flags:
-        _translate_statistical_fp_flags(flags & 15, labels[ops & 15])
+        translate_statistical_fp_flags(flags & 15, labels[ops & 15])
         flags >>= 4
         ops >>= 4
 
 
-def _translate_statistical_fp_flags(flags, operation):
+def translate_statistical_fp_flags(flags, operation):
     numpy_flags = ((flags & 1) << 3) | ((flags & 14) >> 1)
     for bit, category, reason in (
         (2, "divide", "divide by zero"),
@@ -3918,13 +3962,13 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         _translate_complex_map_flags(report)
         flags = report["scan_arithmetic_flags"] if report.get("complex_map_ops") else report["fp_flags"]
         if report.get("cast_flags"):
-            _translate_statistical_fp_flags(report["cast_flags"], "cast")
+            translate_statistical_fp_flags(report["cast_flags"], "cast")
             flags = report["scan_arithmetic_flags"]
         if checked_scan_out is not None:
             checked_scan_out[...] = result
             expr._native_execution_report["output_copy_bytes"] = result.nbytes
             result = checked_scan_out
-        _translate_statistical_fp_flags(flags, operation)
+        translate_statistical_fp_flags(flags, operation)
         if scan_selection:
             result = result[scan_selection]
     if getitem or reduction:

@@ -3363,6 +3363,17 @@ def reduce_slices(  # noqa: C901
     kwargs.pop("jit", None)
     kwargs.pop("jit_backend", None)
     optimization = kwargs.pop("_optimization", "moderate")
+    group_cast_diagnostics = kwargs.pop("_mean_cast_diagnostics", False) and np.geterr()["invalid"] not in {
+        "ignore",
+        "raise",
+    }
+    invalid_cast = False
+    if group_cast_diagnostics:
+
+        def record_invalid_cast(reason, flags):
+            nonlocal invalid_cast
+            invalid_cast = True
+
     where: dict | None = kwargs.pop("_where_args", None)
     reduce_op = reduce_args.pop("op")
     reduce_op_str = reduce_args.pop("op_str", None)
@@ -3631,6 +3642,10 @@ def reduce_slices(  # noqa: C901
                 )
                 result = result if keepdims else result.squeeze(axis=reduce_args["axis"])
                 result_idx += slice_ref[reduce_args["axis"]]
+        elif group_cast_diagnostics and result.dtype.kind == "f":
+            # Report an invalid cast once per mean, even when NumPy receives several chunks.
+            with np.errstate(invalid="call", call=record_invalid_cast):
+                result = reduce_op.value.reduce(result, **reduce_args)
         else:
             result = reduce_op.value.reduce(result, **reduce_args)
 
@@ -3695,6 +3710,10 @@ def reduce_slices(  # noqa: C901
 
     # No longer need res_out_
     del res_out_
+    if invalid_cast:
+        from .native_graph import translate_statistical_fp_flags
+
+        translate_statistical_fp_flags(1, "reduce")
 
     if out is None:
         if reduce_op in (ReduceOp.MIN, ReduceOp.MAX, ReduceOp.ARGMIN, ReduceOp.ARGMAX):
@@ -4873,13 +4892,16 @@ class LazyExpr(LazyArray):
             return blosc2.asarray(out, **kwargs) if kwargs and out.ndim else out
         where = self._normalize_where(where)
         expr = self if where is None else where.where(self, 0)
+        sum_options = execution_kwargs
+        if self.dtype.kind == "f" and dtype is not None and np.dtype(dtype).kind in "iu":
+            sum_options = {**execution_kwargs, "_mean_cast_diagnostics": True}
         total_sum = expr.sum(
             axis=axis,
             dtype=dtype,
             keepdims=keepdims,
             item=item,
             fp_accuracy=fp_accuracy,
-            **execution_kwargs,
+            **sum_options,
         )
         num_elements = (
             self.get_num_elements(axis, item, fp_accuracy=fp_accuracy, **execution_kwargs)

@@ -1306,15 +1306,29 @@ def test_unbounded_float_integer_mean_preserves_conversion_warnings():
     values = np.array([3.75, -2.5, np.nan, np.inf, -np.inf, 1e30])
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(3,), blocks=(2,))})
     for dtype in ("int32", "uint64"):
+        with np.errstate(invalid="ignore"):
+            expected = expr.sum(dtype=dtype) / values.size
         with warnings.catch_warnings(record=True) as baseline:
             warnings.simplefilter("always")
-            expected = expr.sum(dtype=dtype) / values.size
+            np.add.reduce(values, dtype=dtype)
         with warnings.catch_warnings(record=True) as actual:
             warnings.simplefilter("always")
             np.testing.assert_equal(expr.mean(dtype=dtype), expected)
         assert [(w.category, str(w.message)) for w in actual] == [
             (w.category, str(w.message)) for w in baseline
         ]
+
+
+@pytest.mark.parametrize("chunk", [2, 12])
+def test_integer_mean_calls_invalid_handler_once(chunk):
+    values = np.full(12, np.inf)
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(chunk,), blocks=(1,))})
+    expected_calls, actual_calls = [], []
+    with np.errstate(invalid="call", call=lambda *args: expected_calls.append(args)):
+        expected = np.add.reduce(values, dtype="int32") / values.size
+    with np.errstate(invalid="call", call=lambda *args: actual_calls.append(args)):
+        np.testing.assert_equal(expr.mean(dtype="int32"), expected)
+    assert actual_calls == expected_calls
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
@@ -1330,6 +1344,17 @@ def test_complex_scan_order_across_chunks(dtype, automatic_native_runtime):
             assert op(axis=axis, out=output) is output
             assert output[:].tobytes() == reference(values, axis=axis).tobytes()
             assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+
+
+def test_complex_scalar_binding_for_mean_and_scan(automatic_native_runtime):
+    x = np.array([1 + 1j, -3 + 2j], np.complex64)
+    source = blosc2.asarray(x, chunks=(1,), blocks=(1,))
+    factor = np.complex64(1 - 2j)
+    expr = blosc2.lazyexpr("conj(x)*s", {"x": source, "s": factor})
+    np.testing.assert_equal(expr.mean(), np.mean(np.conj(x) * factor))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    np.testing.assert_array_equal(expr.cumulative_sum(), np.cumsum(np.conj(x) * factor))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
 def test_complex_mean_masked_groups(automatic_native_runtime):

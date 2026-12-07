@@ -615,7 +615,9 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             selected = <const int64_t *>indices.data
             count = indices.size
         rowbytes = (1 + nkeys) * sizeof(uint64_t)
-        if array.array.sc.chunksize + count * (16 + width) > budget and (
+        if count and <size_t>array.array.sc.chunksize > budget:
+            return None
+        if count and count > (budget - array.array.sc.chunksize) // (16 + width) and (
                 not b2_sort_runs_available() or blosc2.IS_WASM or
                 array.array.sc.chunksize + 3 * rowbytes + width + 24 > budget):
             return None
