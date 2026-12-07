@@ -190,6 +190,48 @@ def test_native_random_matches_seeded_chunk_streams(dtype, tmp_path, monkeypatch
         np.testing.assert_array_equal(blosc2.open(path)[:], expected)
 
 
+@pytest.mark.parametrize(
+    ("method", "args", "options"),
+    [
+        ("uniform", (-3.0, 7.0), {}),
+        ("integers", (-2147483648, 3), {"dtype": np.int32}),
+        ("integers", (-(2**62), 2**62), {"dtype": np.int64}),
+        ("integers", (0, 2**32 - 1), {"dtype": np.uint32, "endpoint": True}),
+        ("integers", (0, 2**64 - 1), {"dtype": np.uint64, "endpoint": True}),
+    ],
+)
+def test_native_distribution_matches_numpy_chunks(method, args, options, monkeypatch, tmp_path):
+    if not getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)():
+        pytest.skip("Requires the native distribution writer")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Native distribution used Python chunk scheduling")
+
+    monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    monkeypatch.setattr(blosc2, "nthreads", 4)
+    rng, reference = blosc2.random.default_rng(42), np.random.SeedSequence(42)
+    for call in range(2):
+        result = getattr(rng, method)(
+            *args,
+            shape=17003,
+            chunks=(4097,),
+            blocks=(1023,),
+            cparams={"nthreads": 1 if blosc2.IS_WASM else 4},
+            urlpath=tmp_path / f"draw-{call}.b2nd",
+            **options,
+        )
+        children = reference.spawn(1)[0].spawn(result.schunk.nchunks)
+        expected = np.concatenate(
+            [
+                getattr(np.random.default_rng(seed), method)(
+                    *args, size=min(4097, 17003 - i * 4097), **options
+                )
+                for i, seed in enumerate(children)
+            ]
+        )
+        np.testing.assert_array_equal(result[:], expected)
+
+
 _DIST_CASES = {
     "beta": (2.0, 5.0),
     "binomial": (10, 0.3),

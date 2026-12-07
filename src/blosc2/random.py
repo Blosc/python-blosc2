@@ -17,6 +17,7 @@ assignment.
 from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -36,6 +37,31 @@ def _chunk_slices(a: blosc2.NDArray):
 
 def _materialize(x) -> np.ndarray:
     return x[:] if isinstance(x, blosc2.NDArray) else np.asarray(x)
+
+
+@lru_cache(maxsize=1)
+def _numpy_uniform_uses_fma():
+    values = np.random.default_rng(42).random(32)
+    expected = np.random.default_rng(42).uniform(-3.0, 7.0, 32)
+    return not np.array_equal(expected, -3.0 + 10.0 * values)
+
+
+def _native_random_parameters(dst, method, args, kwargs):
+    if method == "random":
+        return (0, 0.0, 1.0, 0, 0, False)
+    if not getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)() or dst.ndim != 1:
+        return None
+    if method == "uniform" and dst.dtype == np.dtype("float64") and all(np.ndim(a) == 0 for a in args):
+        low, high = map(float, args)
+        if np.isfinite(low) and np.isfinite(high - low):
+            return (1, low, high - low, 0, 0, _numpy_uniform_uses_fma())
+    if method == "integers" and dst.dtype.kind in "iu" and dst.dtype.itemsize in (4, 8):
+        low, high = args
+        if isinstance(low, int | np.integer) and (high is None or isinstance(high, int | np.integer)):
+            low, high = (0, int(low)) if high is None else (int(low), int(high))
+            mask = (1 << (8 * dst.dtype.itemsize)) - 1
+            return (2, 0.0, 1.0, low & mask, high - low - (not kwargs["endpoint"]), False)
+    return None
 
 
 def _bounded_map(fn, n: int, max_workers: int):
@@ -77,8 +103,9 @@ class Generator:
     def _fill_chunks(self, dst, method, args, kwargs, chunk_shape_of) -> blosc2.NDArray:
         call_ss = self._root.spawn(1)[0]
         chunk_streams = call_ss.spawn(dst.schunk.nchunks)
+        parameters = _native_random_parameters(dst, method, args, kwargs)
         if (
-            method == "random"
+            parameters is not None
             and dst.ndim
             and dst.schunk.chunksize <= 64 * 1024**2
             and not (blosc2.ucodecs_registry or blosc2.ufilters_registry)
@@ -94,7 +121,15 @@ class Generator:
                 word, inc = state["state"], state["inc"]
                 words[i] = word & mask, word >> 64, inc & mask, inc >> 64
             else:
-                if blosc2.blosc2_ext._random_pcg64(dst, words):
+                kind, location, scale, offset, span, fused = parameters
+                native = (
+                    blosc2.blosc2_ext._random_pcg64(dst, words)
+                    if kind == 0
+                    else blosc2.blosc2_ext._random_sample(
+                        dst, words, kind, location, scale, offset, span, fused
+                    )
+                )
+                if native:
                     return dst
 
         slices = list(_chunk_slices(dst))

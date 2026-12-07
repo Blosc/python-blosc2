@@ -7031,6 +7031,36 @@ def _random_pcg64_available():
     return bool(b2_random_pcg64_available())
 
 
+def _random_sample_available():
+    return b2_random_sample_available()
+
+
+def _random_sample(NDArray out, np.ndarray states, int kind, double location, double scale,
+                   uint64_t offset, uint64_t span, int fused):
+    if states.dtype != np.dtype("uint64") or states.ndim != 2 or states.shape[1] != 4 or not (
+        states.flags.c_contiguous and states.flags.aligned
+    ):
+        raise ValueError("PCG64 state must contain four uint64 words per chunk")
+    cdef const uint64_t *words = <const uint64_t *>states.data
+    cdef size_t count = states.shape[0]
+    cdef int rc
+    with out._handle_lock:
+        if (not b2_random_sample_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or out.ndim != 1 or out.schunk._has_postfilter
+                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
+            return False
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2_random_sample(out.array, words, count, kind, location, scale, offset, span, fused)
+            _nogil_exit()
+        else:
+            rc = b2_random_sample(out.array, words, count, kind, location, scale, offset, span, fused)
+        if rc == 1:
+            return False
+        _check_rc(rc, "Could not generate PCG64 distribution samples")
+        return True
+
+
 def _random_pcg64(NDArray out, np.ndarray states):
     if states.dtype != np.dtype("uint64") or states.ndim != 2 or states.shape[1] != 4 or not (
         states.flags.c_contiguous and states.flags.aligned

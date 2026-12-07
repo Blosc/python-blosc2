@@ -130,6 +130,8 @@ cdef extern from "b2nd_exec_bridge.h":
     ctypedef void b2_field_reader
     int b2_take_rows(b2nd_array_t *, const int64_t *, size_t, b2nd_array_t *, size_t) nogil
     int b2_field_counts_available()
+    int b2_random_sample_available()
+    int b2_random_sample(b2nd_array_t *, const uint64_t *, size_t, int, double, double, uint64_t, uint64_t, int) nogil
     int b2_field_cache_available()
     size_t b2_field_decodes(b2_field_reader *)
     int b2_field_available()

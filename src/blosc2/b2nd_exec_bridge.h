@@ -163,6 +163,18 @@ static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1;
 #define b2_group_counts(k, v, live, g, c, cap, n, budget) (-1)
 #endif
 
+#ifdef B2ND_RANDOM_SAMPLE_API
+#define b2_random_sample_available() B2ND_RANDOM_SAMPLE_API
+static int b2_random_sample(b2nd_array_t *out, const uint64_t *states, size_t count,
+                            int kind, double location, double scale, uint64_t offset, uint64_t range, int fused) {
+    b2nd_random_options options = {sizeof(options), (b2nd_random_kind)kind, location, scale, offset, range, fused != 0};
+    return b2nd_random_sample(out, states, count, &options);
+}
+#else
+#define b2_random_sample_available() 0
+#define b2_random_sample(out, states, count, kind, loc, scale, offset, range, fused) (-1)
+#endif
+
 #ifdef B2ND_AFFINE_API
 #define b2_affine_available() 1
 #define b2_affine b2nd_affine
