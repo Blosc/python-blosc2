@@ -840,8 +840,12 @@ def mean(
     Return the arithmetic mean along the specified axis.
 
     The parameters are documented in the :func:`sum <blosc2.sum>`.
-    When floating-point values are accumulated with an integer `dtype`,
-    NumPy's invalid-conversion policy applies once per reduction across all chunks.
+    In native float32 and float64 means with an integer accumulator, selected
+    values truncate toward zero and clamp to the accumulator range. Infinities
+    clamp to the corresponding endpoint and NaN contributes zero. The sum wraps
+    at the accumulator width before division in float64. NumPy's error policy
+    handles invalid conversion once per reduction. Compatibility paths,
+    including unsupported slices and older dependencies, use host conversion.
 
     Returns
     -------

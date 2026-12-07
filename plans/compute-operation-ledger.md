@@ -326,3 +326,30 @@ WASM. Python still excludes complex reductions from this native route on WASM
 because the surrounding complex arithmetic needs its own diagnostic coverage.
 Generic miniexpr exponential backends and Python compatibility routes retain
 their existing implementations.
+
+## Matched-stack qualification
+
+The numerical stack uses miniexpr `22e495d8`, C-Blosc2 `4bc145a0`, and the
+Python binding at `9244de06`. C-Blosc2 `e4428bdd` adds a test fixture
+initialization fix for GCC on Linux without changing library sources.
+The independent macOS arm64 wheel passed 13,547 default tests and both heavy
+scans. The installed-header C client passed on macOS, Linux arm64 and
+Emscripten. The miniexpr boundary test passed under float-cast-overflow
+sanitization on macOS and Linux arm64. The locally built Pyodide 314 wheel
+passed the exceptional mean test, 31 scan tests, and both runtime certification
+scripts under Node.
+
+The six existing guards are measured against `e114ded1` with 32 paired
+blocks per OS. On macOS, the largest upper confidence bound for the
+candidate-to-baseline ratio was 0.987 for two-input selection, below 1.05.
+Five guards passed on Linux arm64 in Lima. Selection had a median ratio of
+1.249 and an upper bound of 1.298 against the historical baseline. The starting
+checkpoint also missed that guard (median 1.208, upper bound 1.222). Against
+the checkpoint directly, this stack had a median selection ratio of 0.990 and
+an upper bound of 1.010. The historical Linux arm64 selection gate remains
+open.
+The new-kernel samples cover resident and compressed inputs at 32 and
+262,144 items. They are separate from the six release guards.
+
+Windows and additional desktop CI configurations remain unverified for
+this stack.

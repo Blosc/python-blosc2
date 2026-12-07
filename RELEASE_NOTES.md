@@ -1,5 +1,20 @@
 # Release notes
 
+## Compute migration in 5.0
+
+- Native means of float32 and float64 values can use any signed or unsigned
+  integer accumulator. Selected values truncate toward zero and saturate, and
+  NaN contributes zero. The sum wraps at the requested width before division
+  in float64. An int8 mean of `[300.0, NaN]` returns `63.5` and reports invalid
+  conversion once under NumPy's error policy. Compatibility routes such as
+  unsupported slices or layouts and older native dependencies use host conversion.
+- Native ordered scans and means can map complex64 and complex128 exponential
+  expressions on eligible resident and compressed inputs. Component-wise
+  scaling preserves finite components near overflow. The native route reports
+  exponential, accumulation and division diagnostics separately and checks
+  them before writing an explicit output. Python uses its compatibility route
+  for complex reductions on WebAssembly.
+
 ## Changes from 4.17.0 to 4.17.1
 
 XXX version-specific blurb XXX

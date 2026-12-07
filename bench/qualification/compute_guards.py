@@ -78,6 +78,27 @@ def migration_cases():
     yield "lazy_ramp", partial(ramp.compute, chunks=(4096,), blocks=(512,)), numbers
 
 
+def new_kernel_cases():
+    import numpy as np
+
+    import blosc2
+
+    for size in (32, 262144):
+        floats = np.resize([300.0, -300.0, np.nan, 1.0], size)
+        complex_values = np.resize([0.75j, -0.75j, 0.25 + 0.5j, -0.25 - 0.5j], size)
+        mapped = np.exp(complex_values)
+        for layout in ("resident", "compressed"):
+            x, z = floats, complex_values
+            if layout == "compressed":
+                grid = {"chunks": (min(size, 8192),), "blocks": (min(size, 1024),)}
+                x, z = blosc2.asarray(x, **grid), blosc2.asarray(z, **grid)
+            mean = blosc2.lazyexpr("x", {"x": x})
+            exponential = blosc2.lazyexpr("exp(z)", {"z": z})
+            yield f"saturating_mean_{layout}_{size}", partial(mean.mean, dtype="int8"), 0.0
+            yield f"exponential_mean_{layout}_{size}", exponential.mean, mapped.mean()
+            yield f"exponential_scan_{layout}_{size}", exponential.cumulative_sum, mapped.cumsum()
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -111,7 +132,7 @@ def sample(complex_only=False):
     return measure(cases)
 
 
-def measure(cases):
+def measure(cases, rtol=None):
     import numpy as np
 
     import blosc2
@@ -119,7 +140,11 @@ def measure(cases):
     timings = {}
     for name, run, expected in cases:
         result = run()
-        np.testing.assert_array_equal(result[:] if isinstance(result, blosc2.NDArray) else result, expected)
+        actual = result[:] if isinstance(result, blosc2.NDArray) else result
+        if rtol is None:
+            np.testing.assert_array_equal(actual, expected)
+        else:
+            np.testing.assert_allclose(actual, expected, rtol=rtol, atol=1e-14)
         start = time.perf_counter_ns()
         run()
         batch = max(1, min(64, 10_000_000 // max(1, time.perf_counter_ns() - start)))
@@ -160,7 +185,12 @@ def compare(environments, output, options=()):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--sample"]:
+    if sys.argv[1:] == ["--sample", "--new-kernels"]:
+        import numpy as np
+
+        with np.errstate(invalid="ignore"):
+            print(json.dumps(measure(new_kernel_cases(), rtol=1e-12)))
+    elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
                 measure(migration_cases())

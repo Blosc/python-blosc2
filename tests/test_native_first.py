@@ -1322,6 +1322,24 @@ def test_integer_mean_calls_invalid_handler_once(chunk, automatic_native_runtime
     assert calls == [("invalid value", 8)]
 
 
+def test_saturating_mean_public_spellings(automatic_native_runtime):
+    source = blosc2.asarray(np.array([300, np.nan], dtype=np.float32), chunks=(1,), blocks=(1,))
+    for mean in (
+        source.mean,
+        lambda **kwargs: blosc2.mean(source, **kwargs),
+        lambda **kw: np.mean(source, **kw),
+    ):
+        with np.errstate(invalid="warn"), pytest.warns(RuntimeWarning, match="cast") as seen:
+            np.testing.assert_equal(mean(dtype="int8"), 63.5)
+        assert len(seen) == 1
+
+    expr = blosc2.lazyexpr("x - 300", {"x": source})
+    with np.errstate(invalid="warn"), pytest.warns(RuntimeWarning, match="cast") as seen:
+        np.testing.assert_equal(expr.mean(dtype="uint64"), 0.0)
+    assert len(seen) == 1
+    assert expr._native_execution_report["map_calls"] > 0
+
+
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
 def test_complex_scan_order_across_chunks(dtype, automatic_native_runtime):
     rng = np.random.default_rng(42)
@@ -1368,14 +1386,26 @@ def test_complex_division_reports_map_diagnostics_before_publishing(automatic_na
     np.testing.assert_array_equal(out, np.full_like(out, 3j))
 
 
-def test_complex_exp_maps_mean_and_scan(automatic_native_runtime):
+def test_complex_exp_maps_mean_and_scan(automatic_native_runtime, monkeypatch):
+    from blosc2 import native_graph
+
     values = np.array([[0.5j, 1 + 1j, 0.5 - 1j], [0.25, 0.25j, 0.75 + 0.25j]])
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
     expr = blosc2.lazyexpr("exp(conj(x))", {"x": source})
     mapped = np.exp(np.conj(values))
+    execute = native_graph.compute_native_graph
+    requests = []
+
+    def record(*args, **kwargs):
+        requests.append(kwargs["prepared"])
+        return execute(*args, **kwargs)
+
+    monkeypatch.setattr(native_graph, "compute_native_graph", record)
     np.testing.assert_allclose(expr.mean(axis=1), mapped.mean(axis=1), rtol=4e-15, atol=1e-15)
+    assert len(requests) == 1
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
     np.testing.assert_allclose(expr.cumulative_sum(axis=1), mapped.cumsum(axis=1), rtol=4e-15, atol=1e-15)
+    assert len(requests) == 2
     assert expr._native_execution_report["complex_map_ops"] == 0x86
 
 

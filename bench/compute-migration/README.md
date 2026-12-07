@@ -37,6 +37,13 @@ a single invocation cannot establish the 5% acceptance gate. Do not run these
 measurements alongside builds or tests. Keep all generated results outside the
 repository.
 
+Run the established six guards locally with `bench/qualification/compute_guards.py`
+and `--migration`. Pass a JSON file mapping `baseline` and `candidate` to the
+Python executables for the two installed wheels, followed by a temporary output
+path. On Linux arm64 in Lima, run both executables in the same guest. Run
+`--sample --new-kernels` in the candidate environment to measure saturating
+means and mapped exponentials separately.
+
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
 exact build manifests and separate installed environments; select `--size` and
