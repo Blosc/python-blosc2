@@ -15,12 +15,12 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans and direct complex scans (including widening and narrowing) submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; compressed writer coverage includes independent chunk grids; precision-changing scans use file-backed staging above 64 MiB for admitted explicit destinations. Destination callbacks run through their registered array write path after native arithmetic and diagnostics. Complex exponential is supported on the mapped native path. Additional complex map operators, source callbacks and execution policies still need compatibility coverage before retiring the scan loop |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real and text keys, including filtered positions and temporary-file runs above the scratch budget | The measured single-key spill case is accepted. Adjacent byte and Unicode keys can be gathered in one bounded read, including fields wider than 128 code units. Half, temporal and complex keys use native stable projections, including opposite-endian fields and disk-backed runs. In-memory ordering can keep the GIL for WASM and Python-backed codecs or filters. Performance qualification remains open |
 | `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Fixed-width empty, uninit, zeros, ones, full, nans and their public like variants already delegate to C. Variable-length repeated UTF-8 fills build offsets and bytes in C. Prepared lazy ramps, configured eager ramps and numeric diagonals can materialize with the C generator writer. The native generator writer keeps the GIL for Python-backed codecs and filters and on WASM |
-| `blosc2.random.default_rng` and `Generator` methods | Python assigns per-chunk streams, schedules workers and writes compressed output; NumPy draws the values | Native generation and bounded output with a decision on preserving seeded results for a fixed call order, shape and chunk grid |
-| `matmul`, `tensordot`, `vecdot` and related linalg operations | Python chunk loops and NumPy kernels remain in `linalg.py` | C-owned planning, bounded storage, kernel dispatch and merging |
+| `blosc2.random.default_rng` and `Generator` methods | C produces and compresses eligible uniform PCG64 draws using the existing child seed states. Other methods draw values with NumPy. | Migrate other distributions and stateful operations with the existing stream compatibility contract. |
+| `matmul`, `tensordot`, `vecdot` and related linalg operations | C owns eligible compressed integer matrix products. Integer contractions can reuse matmul and mapped sum. | Complete C-owned planning, bounded storage, kernel dispatch and merging across the other supported contracts. |
 | FFT family | `fft.py` functions currently raise `NotImplementedError` | Record as unsupported baseline API; no existing successful operation to migrate |
-| Menudet/DSL, LazyUDF | Typed and legacy kernel paths, Python partitioning, optional JS backend | C scheduling and compatibility decision for backend contracts |
+| Menudet/DSL, LazyUDF | The C scheduler sizes eligible borrowed maps. Other typed and legacy paths still use Python partitioning or the optional JS backend. | Complete scheduling and settle the remaining backend contracts. |
 | CTable computed/nullable columns and containers | Feed expression routes and specialized container implementations | Follow nested callers, null masks, query/index pushdown and output ownership; family audit remains open |
-| `group_reduce`, `CTable.group_by` | Python selects grouping strategy and coordinates aggregation; specialized loops live in `groupby_ext.pyx` | Move planning and aggregation behind the C-Blosc2 API while preserving null, key ordering and aggregation semantics |
+| `group_reduce`, `CTable.group_by` | C owns eligible bounded unsigned-key counts and table sizes. Other calls retain Python strategy selection and the specializations in `groupby_ext.pyx`. | Complete C planning and aggregation with the existing null, key order and aggregation semantics. |
 | Explicit Python callbacks/UDFs, prefilters/postfilters | User Python code executes in Python | Preserve callback contract; native scheduling does not make arbitrary callbacks native numerical code |
 | Retrieval and object conversion, including `fromiter` | Python consumes user iterators and binds Python objects to storage | Preserve iterator and object lifetimes; classify materialization separately from numerical work |
 
@@ -363,3 +363,53 @@ accumulator use the native reducer on that route, including saturating floating
 conversions and deferred publication of a compatible resident output.
 Masked slices, advanced indexing and unsupported destinations still use
 compatibility execution.
+
+## Milestones 4 and 5
+
+| Route | Native coverage added | Open routes |
+| --- | --- | --- |
+| Reductions and scans | Basic compressed slices with an unmasked integer mean use the selected reader and the existing modular reducer. A bounded resident destination publishes after diagnostics. | Masked, advanced and unsupported slices, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
+| Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. The resident slice remains a view. Admission avoids inner chunk revisits with the single-chunk selected reader. | Wider mixed slices, remaining elementwise and WHERE fallback routes, and the historical Linux arm64 selection gate. |
+| Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs to a new persistent destination or a large in-memory result. Existing indexed, filtered, text and spill routes retain their policies. | Small in-memory row sorts, other multidimensional key contracts, and the row-sort latency gate. |
+| Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
+| Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
+| Random generation | The C writer owns float32/64 PCG64 draws and compressed writes for `Generator.random`. Python supplies the existing NumPy SeedSequence child states in chunk order. Results match the previous implementation for the same seed, call order and chunk grid, independently of worker count. | Native seed derivation, parallel stream execution, other distributions, permutations and mutating RNG calls. |
+| Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
+| Group reductions and tables | Native uint8/uint16 grouped size and non-NaN float count use bounded compressed reads. Eligible single-key `CTable.group_by().size()` passes its live-row mask and publishes the usual CTable result. | Generic keys and aggregation states, nullable key or value sidecars, and the grouped-count latency gate. |
+| FFT and object paths | The fourteen FFT entry points still raise `NotImplementedError`. Iterator consumption in `fromiter` and object conversion are retrieval and binding operations. | Successful built-in arithmetic reached through object-facing APIs is tracked by its numerical family. |
+
+This checkpoint lands eligible routes from both milestones. It leaves the
+compatibility implementations in place for the open contracts above. The
+broader mixed-slice route was slower on macOS because it repeatedly decoded
+inner chunks, so admission is limited to slices that fit the current reader's
+cache. Native row argsort and grouped counts remain available for the
+bounded-memory cases. Their latency gates are still open.
+
+The independent wheel builds use C-Blosc2 `267a6209` and miniexpr
+`22e495d8`. The macOS wheel passed 13,564 default tests and both heavy scans.
+The focused rerun after the final Python changes passed 1,225 tests.
+The installed C client passed on macOS and Linux arm64. The Lima wheel
+passed 28 targeted tests, and local Pyodide passed 44 tests with 11 skips.
+The Linux tests caught a portability bug in the compressed reduction output
+view. Both staged output paths now initialize the entire active view before
+executing the plan.
+
+The local benchmark paired the candidate with the milestone 3 checkpoint
+`b55d5736` in 32 warm blocks per OS. Ratios below show candidate time divided
+by checkpoint time.
+
+| Workload | macOS median | Linux arm64 median |
+| --- | ---: | ---: |
+| Mixed compressed and resident slice | 0.495 | 0.564 |
+| Persistent last-axis argsort | 1.089 | 1.278 |
+| Float16 eye | 0.303 | 0.250 |
+| Compressed integer matmul | 0.333 | 0.297 |
+| Seeded uniform random | 0.503 | 0.274 |
+| Persistent unsigned-key group size | 1.221 | 1.103 |
+| Borrowed Menudet map | 0.983 | 0.994 |
+
+Five cases had upper confidence bounds within the 1.05 comparison budget on
+both systems. Persistent argsort had upper bounds of 1.097 on macOS and
+1.298 on Linux arm64. Group size had upper bounds of 1.229 and 1.130,
+respectively. These runs cover public-call latency. Baseline calibration,
+direct-C timing and peak-memory measurements for the new cases remain open.

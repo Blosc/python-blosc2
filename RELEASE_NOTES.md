@@ -14,6 +14,17 @@
   exponential, accumulation and division diagnostics separately and checks
   them before writing an explicit output. Python uses its compatibility route
   for complex reductions on WebAssembly.
+- Selected slices can bind resident NumPy views alongside compressed arrays.
+  Unmasked compressed slices support integer-accumulator means, including the
+  saturating conversion for floating maps.
+- Native diagonal generation now covers float16 and complex dtypes and
+  explicit byte order. The C executor also supports bounded last-axis
+  argsort for eligible plain numeric arrays and batched integer matrix
+  products for equal native-endian compressed dtypes.
+- `Generator.random` can write PCG64 float32 and float64 samples directly
+  into compressed storage while preserving the seeded results for the same
+  chunk grid. Eligible unsigned-key grouped counts and table sizes can run
+  over compressed inputs with bounded memory.
 
 ## Changes from 4.17.0 to 4.17.1
 
