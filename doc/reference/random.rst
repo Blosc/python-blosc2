@@ -33,6 +33,10 @@ consistently across the module:
   :class:`~blosc2.NDArray`, filled chunk by chunk.
 - Extra keyword arguments (``chunks``, ``cparams``, ``urlpath``, ...) are forwarded to
   :func:`blosc2.empty`.
+- :meth:`~Generator.random` defaults to ``clevel=0`` for faster generation.
+  Supply ``cparams={"clevel": 1}`` to compress the samples. Explicit storage
+  settings and a changed global compression level take precedence. Other
+  distributions use the usual compression defaults.
 - Results are reproducible for a given ``(seed, call order, shape, chunks)``; changing
   the chunk layout changes the values, since chunks map one-to-one to independent
   ``SeedSequence`` streams.

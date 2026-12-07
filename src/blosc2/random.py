@@ -23,6 +23,8 @@ import numpy as np
 
 import blosc2
 
+_INITIAL_DEFAULT_CLEVEL = blosc2.cparams_dflts["clevel"]
+
 
 def _chunk_slices(a: blosc2.NDArray):
     for info in a.iterchunks_info():
@@ -143,7 +145,21 @@ class Generator:
         )
 
     def random(self, shape, dtype=np.float64, **kwargs: Any) -> blosc2.NDArray:
-        """Draw uniform floats in [0, 1). Mirrors :meth:`numpy.random.Generator.random`."""
+        """Draw uniform floats in [0, 1). Mirrors :meth:`numpy.random.Generator.random`.
+
+        Compression defaults to ``clevel=0``. Set ``cparams={"clevel": 1}`` to
+        compress the samples. Explicit storage settings and a changed global
+        compression level take precedence.
+        """
+        storage = kwargs.get("storage")
+        options = kwargs
+        if isinstance(storage, dict) and "cparams" in storage:
+            options = storage.copy()
+            kwargs["storage"] = options
+        if blosc2.cparams_dflts["clevel"] == _INITIAL_DEFAULT_CLEVEL:
+            cparams = options.get("cparams")
+            if cparams is None or isinstance(cparams, dict):
+                options["cparams"] = {"clevel": 0, **(cparams or {})}
         return self._fill("random", (), {"dtype": dtype}, shape, **kwargs)
 
     def integers(

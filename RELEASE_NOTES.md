@@ -25,6 +25,8 @@
   into compressed storage while preserving the seeded results for the same
   chunk grid. Eligible one-dimensional arrays generate samples in parallel
   inside compression workers, including writes at compression level zero.
+  Uniform `Generator.random` draws default to compression level zero, while
+  explicit storage settings and a changed global compression level take precedence.
   Eligible unsigned-key grouped counts and table sizes can run over compressed
   inputs with bounded memory.
 

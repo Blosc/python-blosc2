@@ -78,6 +78,42 @@ def test_blosc2_kwargs_passthrough(tmp_path):
     np.testing.assert_array_equal(a[:], b[:])
 
 
+@pytest.mark.parametrize("use_storage", [False, True])
+def test_random_default_compression_level(use_storage):
+    cparams = {"nthreads": 1 if blosc2.IS_WASM else 4}
+    options = {"cparams": cparams}
+    kwargs = {"storage": options} if use_storage else options
+    result = blosc2.random.default_rng(42).random(10003, chunks=(4097,), **kwargs)
+    compressed = blosc2.random.default_rng(42).random(10003, chunks=(4097,), cparams={"clevel": 5})
+    assert result.cparams.clevel == 0
+    assert compressed.cparams.clevel == 5
+    assert "clevel" not in cparams
+    assert options == {"cparams": cparams}
+    np.testing.assert_array_equal(result[:], compressed[:])
+
+
+@pytest.mark.parametrize("use_storage", [False, True])
+def test_random_complete_compression_settings(use_storage):
+    cparams = blosc2.CParams(clevel=3)
+    kwargs = {"storage": {"cparams": cparams}} if use_storage else {"cparams": cparams}
+    result = blosc2.random.default_rng(0).random(100, **kwargs)
+    assert result.cparams.clevel == cparams.clevel == 3
+
+
+def test_random_global_compression_level(monkeypatch):
+    monkeypatch.setitem(blosc2.cparams_dflts, "clevel", 4)
+    rng = blosc2.random.default_rng(0)
+    assert rng.random(100).cparams.clevel == 4
+    assert rng.random(100, cparams={"clevel": 2}).cparams.clevel == 2
+    assert rng.normal(shape=100).cparams.clevel == 4
+
+
+def test_random_storage_compression_defaults():
+    rng = blosc2.random.default_rng(42)
+    assert rng.random(100, storage=blosc2.Storage()).cparams.clevel == 0
+    assert rng.random(100, storage={}, cparams={"clevel": 3}).cparams.clevel == 3
+
+
 def test_nd_shape():
     a = blosc2.random.default_rng(0).random((4, 5, 6), chunks=(2, 3, 3))
     assert a.shape == (4, 5, 6)
