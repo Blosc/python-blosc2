@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired native execution revision; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 77e7cd394a004ecb594780f776bf9b0be0b94824)
+set(BLOSC2_BUNDLED_VERSION e765d6963dbffac7027ee39c4a6218615bf92237)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -135,7 +135,7 @@ if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
   else()
     set(MINIEXPR_INSTALL_CORE ON)
   endif()
-  set(BLOSC2_BUNDLED_VERSION 77e7cd394a004ecb594780f776bf9b0be0b94824)
+  set(BLOSC2_BUNDLED_VERSION e765d6963dbffac7027ee39c4a6218615bf92237)
   set(B2_MINIEXPR_REVISION fee26debc86c143dd6671ada9fbdee95ea35eb57)
 else()
   message(FATAL_ERROR "Python-Blosc2 5.0 requires the shared C-Blosc2 core executor (B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON)")
@@ -168,7 +168,7 @@ elseif(WIN32 AND (CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
 endif()
 
 FetchContent_Declare(miniexpr
-    GIT_REPOSITORY https://codeberg.org/Blosc/miniexpr.git
+    GIT_REPOSITORY https://github.com/Blosc/miniexpr.git
     GIT_TAG ${B2_MINIEXPR_REVISION}
     # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../miniexpr
 )
@@ -278,7 +278,7 @@ else()
     set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
     include(FetchContent)
     FetchContent_Declare(blosc2
-        GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
+        GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
         GIT_TAG ${BLOSC2_BUNDLED_VERSION}
         # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../c-blosc2
     )

@@ -96,3 +96,143 @@ for throughput comparisons; the standalone driver also records default dispatch.
 supports independent baseline A/A sweeps. Execution diagnostics record the number
 of observed requests so a last-stage report cannot conceal Python decomposition.
 The profile remains uncalibrated until its runner evidence passes review.
+
+The experimental `pcg64-aligned-prefilter.patch` applies to C-Blosc2
+`77e7cd394a004ecb594780f776bf9b0be0b94824`. Apply it in a separate native source
+copy and rebuild an isolated Python package with that source override:
+
+```sh
+patch -d /absolute/experimental-c-blosc2 -p1 < bench/compute-migration/pcg64-aligned-prefilter.patch
+conda run -n blosc2 cmake --build /absolute/experimental-build --parallel 8
+```
+
+The build must already use `FETCHCONTENT_SOURCE_DIR_BLOSC2` pointing at that
+experimental copy. Refresh the rebuilt extension in the isolated package and
+verify both `blosc2.__file__` and `blosc2.blosc2_ext.__file__` select that package.
+Keep a second package built without the patch, using the same compiler
+settings. Supply their Python wrappers as `baseline` and
+`candidate` in the paired runner's environment JSON, and select
+`--aligned-random`. Run the baseline against itself first.
+
+This prototype reuses PCG64 skip-ahead and the full-write compression prefilter.
+Each block row starts at its logical row-major stream offset and writes directly
+into the block buffer. Admission requires 2-D `random()` float32/64 arrays,
+full chunks, blocks dividing both chunk dimensions, compatible compression
+settings and multiple workers. Other requests retain the existing writer.
+The two chunk buffers together stay within 64 MiB. This patch is retained to
+reproduce the earlier aligned 2-D comparison.
+
+The profile checks exact NumPy child-stream parity before timing, including
+odd float32 offsets with `(9, 15)` chunks and `(3, 5)` blocks. Timed constructors
+include seed derivation, allocation, generation, compression and storage, plus
+the current writer's packing pass.
+They use eight workers, fixed seeds and shuffle. The uncompressed cases use
+clevel zero; the compressed case uses LZ4 level one. Main arrays have shape
+`(2048, 4096)`; the one-chunk case has shape `(1024, 1024)`. Both dtypes use the
+same element grids, so float64 chunks and blocks occupy twice as many bytes.
+
+Local paired observations against the current chunk-parallel writer are below.
+Speedups are the reciprocal of the median paired candidate/baseline latency
+ratio, with 32 randomized process pairs and nine warm batches per observation.
+
+| Profile | macOS float32 | macOS float64 | Linux arm64 float32 | Linux arm64 float64 |
+|---|---:|---:|---:|---:|
+| Wide blocks | 1.21× | 1.32× | 1.42× | 1.55× |
+| Narrow blocks | 1.17× | 1.36× | 1.32× | 1.45× |
+| Large chunks | 1.89× | 2.11× | 2.31× | 2.36× |
+| One chunk | 2.23× | 2.92× | 4.49× | 4.16× |
+| LZ4 level one | 1.19× | 1.22× | 1.14× | 1.14× |
+
+Wide and narrow blocks share `(256, 1024)` chunks, with `(8, 1024)` and
+`(64, 128)` blocks, respectively. Large chunks and one-chunk arrays use
+`(1024, 1024)` chunks and `(64, 128)` blocks. The LZ4 case uses the wide grid.
+Every other row uses clevel zero.
+
+All paired candidate upper latency bounds favor the prototype. Linux's
+32-pair A/A calibration passes every case. After 64 macOS calibration pairs,
+the narrow-block float64 case remains just outside the 5% noise budget
+(upper ratio 1.0535); other macOS calibration cases pass. These are exploratory
+results, not completed production qualification. The strongest gains occur
+when chunk-level parallelism is limited. Larger current chunks can also reduce
+the number of generation workers admitted by the shared scratch budget.
+
+The 89 existing macOS random tests pass, as do 24 additional persistent aligned
+draws covering float32/64, one/eight workers, repeated calls and Zstd levels
+zero, one and five. Both OS benchmark profiles check exact seeded values on
+all layouts. Padding, further dimensions and other distributions were not
+added to the experimental prefilter. Raw results and build artifacts remain
+outside the repository.
+
+The N-D follow-up is C-Blosc2 revision
+`e765d6963dbffac7027ee39c4a6218615bf92237`, now pinned by the regular bundled
+build. It includes the native implementation, public C contract documentation
+and installed-client tests. PCG64 API version 2 identifies N-D prefilter support;
+`random()` already delegates multidimensional requests to C-Blosc2.
+
+The new mapping handles up to sixteen dimensions, blocks that do not divide
+chunks, partial edge chunks and wholly padded blocks. Each chunk computes its
+valid extents and logical strides once. Block rows use those strides for
+skip-ahead; padding is zero-filled without consuming draws. The 1-D fast path
+and unsupported-configuration fallbacks remain in place. Padding extends the
+same row traversal without adding a buffer. Native tests compare chunk-local
+values with independent 1-D streams and inspect raw padding bytes, including
+16-D layouts, one/four workers, float32/64 and clevel zero/five. Two representative
+Python binding tests additionally check persistent 2-D/3-D/4-D draws, exact
+NumPy child streams and repeated generator calls.
+
+Use `--nd-random-prefilter` for comparisons with the ordinary buffered N-D
+writer. It uses eight workers, clevel zero and these element grids for both
+float32 and float64:
+
+| Profile | Shape | Chunks | Blocks |
+|---|---|---|---|
+| Aligned 2-D | `(2048, 4096)` | `(256, 1024)` | `(8, 1024)` |
+| Padded 2-D | `(2049, 4099)` | `(256, 1024)` | `(31, 257)` |
+| Aligned 3-D | `(64, 256, 512)` | `(8, 128, 256)` | `(2, 16, 256)` |
+| Padded 3-D | `(65, 257, 513)` | `(8, 128, 256)` | `(3, 17, 129)` |
+| Aligned 4-D | `(8, 32, 64, 256)` | `(2, 16, 32, 128)` | `(1, 4, 8, 128)` |
+| Padded 4-D | `(9, 33, 65, 257)` | `(2, 16, 32, 128)` | `(1, 5, 7, 65)` |
+
+Padded profiles deliberately combine partial edge chunks with block padding;
+the 4-D profile also stresses short row segments and substantial storage
+padding. Timings compare identical layouts within each profile. The profiles
+are not equal-sized experiments for isolating the cost of padding alone.
+Run the same `--aligned-random` profile with the original 2-D prefilter as
+baseline and the pinned N-D revision as candidate to measure the cost of generalizing
+the previously supported 2-D cases directly.
+
+The generalized prefilter's local paired speedups over the ordinary buffered
+writer are below, using the same 32-pair, nine-warm-batch method:
+
+| Profile | macOS float32 | macOS float64 | Linux arm64 float32 | Linux arm64 float64 |
+|---|---:|---:|---:|---:|
+| Aligned 2-D | 1.19× | 1.29× | 1.46× | 1.61× |
+| Padded 2-D | 1.14× | 1.12× | 1.31× | 1.30× |
+| Aligned 3-D | 1.25× | 1.36× | 1.36× | 1.51× |
+| Padded 3-D | 1.25× | 1.12× | 1.49× | 1.31× |
+| Aligned 4-D | 1.17× | 1.27× | 1.11× | 1.18× |
+| Padded 4-D | 1.17× | 1.14× | 1.19× | 1.16× |
+
+All candidate upper latency bounds favor the new prefilter over the buffered
+writer. Linux A/A calibration passes all twelve cases. Five macOS calibration
+cases exceed the 5% noise budget, with a largest upper ratio of 1.0936, so these
+remain exploratory observations rather than completed release qualification.
+
+Against the earlier aligned 2-D prefilter, Linux median speedups range from
+0.99× to 1.04×, with all upper latency bounds below 1.014. MacOS qualification
+against that prototype remains open: a wide-block float64 slowdown in the first
+comparison did not reproduce, while the float64 single-chunk case still has
+an upper latency ratio of 1.0748 in a focused rerun. Its A/A control is also
+noisy. `--prefilter-2d-regressions` reproduces those two focused cases. All paired
+process blocks are retained, including the first comparison. The 91 macOS random
+tests and standalone native
+clients on both OSs pass with the final source; native coverage includes
+16-D layouts and verifies raw zero padding.
+
+The ordinary buffered writer already supports N-D arrays; only the earlier
+prefilter prototype was restricted to 2-D. Eligible N-D prefilters are now the
+default native route in the bundled build. This does not add prefilters for
+normal or integer distributions. Windows was not requalified. Integrated
+wheel and local Pyodide checks are recorded in the
+[migration ledger](../../plans/compute-operation-ledger.md#n-d-pcg64-prefilters-enabled).
+Raw observations and test/build logs stay in temporary storage.

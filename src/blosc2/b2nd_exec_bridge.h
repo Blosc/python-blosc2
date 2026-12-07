@@ -148,7 +148,7 @@ static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1;
 #endif
 
 #ifdef B2ND_RANDOM_PCG64_API
-#define b2_random_pcg64_available() 1
+#define b2_random_pcg64_available() B2ND_RANDOM_PCG64_API
 #define b2_random_pcg64 b2nd_random_pcg64
 #else
 #define b2_random_pcg64_available() 0

@@ -7031,6 +7031,10 @@ def _random_pcg64_available():
     return bool(b2_random_pcg64_available())
 
 
+def _random_pcg64_nd_prefilter_available():
+    return b2_random_pcg64_available() >= 2
+
+
 def _random_sample_available():
     return b2_random_sample_available()
 

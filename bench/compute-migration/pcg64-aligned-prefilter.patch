@@ -1,0 +1,44 @@
+--- a/blosc/b2nd-constructors.c
++++ b/blosc/b2nd-constructors.c
+@@ -550,0 +551 @@
++  const b2nd_array_t *array;
+@@ -557,0 +559,10 @@
++  if (source->array->ndim == 2) {
++    const b2nd_array_t *a = source->array;
++    size_t rows = a->blockshape[0], cols = a->blockshape[1];
++    if (capacity != rows * cols || start % capacity) return BLOSC2_ERROR_INVALID_PARAM;
++    size_t block = start / capacity, grid_cols = a->chunkshape[1] / cols;
++    size_t row = block / grid_cols * rows, col = block % grid_cols * cols;
++    for (size_t i = 0; i < rows; ++i)
++      pcg64_fill(p->output + i*cols*width, width, (row+i)*a->chunkshape[1]+col, cols, source->initial);
++    return 0;
++  }
+@@ -568,2 +579,7 @@
+-  /* shortcut: one logical run per block in 1-D, until multidimensional stream mapping is available. */
+-  if (out->ndim != 1 || out->blockshape[0] <= 0 || max_lanes <= out->blockshape[0] ||
++  /* shortcut: prototype 2-D mapping requires full chunks with no block padding. */
++  bool aligned_2d = out->ndim == 2 &&
++      out->shape[0] % out->chunkshape[0] == 0 && out->shape[1] % out->chunkshape[1] == 0 &&
++      out->blockshape[0] > 0 && out->blockshape[1] > 0 &&
++      out->chunkshape[0] % out->blockshape[0] == 0 && out->chunkshape[1] % out->blockshape[1] == 0 &&
++      2*(size_t)sc->chunksize + BLOSC2_MAX_OVERHEAD <= 64*1024*1024;
++  if ((out->ndim != 1 && !aligned_2d) || out->blockshape[0] <= 0 || max_lanes <= out->blocknitems ||
+@@ -586 +602 @@
+-  pcg64_block_source source;
++  pcg64_block_source source = {.array = out};
+@@ -591 +607 @@
+-  cp.blocksize = out->blockshape[0] * cp.typesize;
++  cp.blocksize = (int32_t)(out->blocknitems * cp.typesize);
+@@ -611,2 +627,4 @@
+-    source.valid = (size_t)(left < out->chunkshape[0] ? left : out->chunkshape[0]);
+-    left -= (int64_t)source.valid;
++    if (out->ndim == 1) {
++      source.valid = (size_t)(left < out->chunkshape[0] ? left : out->chunkshape[0]);
++      left -= (int64_t)source.valid;
++    }
+@@ -656,0 +675,5 @@
++    blosc2_cparams aligned = BLOSC2_CPARAMS_DEFAULTS;
++    if (pcg64_prefilter_params(out, max_lanes, &aligned)) {
++      int rc = pcg64_write_prefilter(out, states, count, aligned);
++      if (rc <= 0) return rc;
++    }

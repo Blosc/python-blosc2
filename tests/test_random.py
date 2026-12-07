@@ -291,6 +291,39 @@ def test_native_multidimensional_streams_preserve_chunk_order(method, args, opti
         np.testing.assert_array_equal(result[:], expected)
 
 
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_random_nd_padding_preserves_streams(dtype, tmp_path, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_random_pcg64_nd_prefilter_available", lambda: False)():
+        pytest.skip("Requires multidimensional PCG64 prefilters")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Random draws used Python chunk scheduling")
+
+    monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    rng, reference = blosc2.random.default_rng(42), np.random.SeedSequence(42)
+    layouts = [
+        ((7, 11), (4, 7), (3, 5)),
+        ((5, 7, 9), (3, 4, 5), (2, 3, 3)),
+        ((4, 6, 9, 15), (2, 3, 3, 5), (1, 1, 3, 5)),
+        ((3, 5, 7, 9), (2, 3, 4, 5), (2, 2, 3, 3)),
+    ]
+    for call, (shape, chunks, blocks) in enumerate(layouts):
+        result = rng.random(
+            shape,
+            dtype=dtype,
+            chunks=chunks,
+            blocks=blocks,
+            cparams={"nthreads": 1 if blosc2.IS_WASM else 4, "clevel": 5 if call % 2 else 0},
+            urlpath=tmp_path / f"nd-padding-{call}.b2nd",
+        )
+        children = reference.spawn(1)[0].spawn(result.schunk.nchunks)
+        expected = np.empty(shape, dtype=dtype)
+        for item, child in zip(blosc2.random._chunk_slices(result), children, strict=True):
+            extent = tuple(s.stop - s.start for s in item)
+            expected[item] = np.random.default_rng(child).random(extent, dtype=dtype)
+        np.testing.assert_array_equal(result[:], expected)
+
+
 _DIST_CASES = {
     "beta": (2.0, 5.0),
     "binomial": (10, 0.3),

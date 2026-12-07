@@ -373,7 +373,7 @@ compatibility execution.
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
 | Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
-| Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in 1-D, including clevel zero. Multidimensional and other native samplers generate independent chunks concurrently, packing valid logical samples into blocked storage. Their two worker buffers share a 64 MiB limit. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, scalar outputs, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
+| Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in N-D, including clevel zero, padded blocks and partial edge chunks. Unsupported prefilter configurations and other native samplers generate independent chunks concurrently, packing valid logical samples into blocked storage. Their two worker buffers share a 64 MiB limit. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, scalar outputs, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
 | Group reductions and tables | Native uint8/uint16 grouped size/count and float64 sum/mean use bounded compressed reads for eligible persistent or large inputs. Sum/mean reads can run concurrently before an ordered fold. Small resident `group_reduce` calls use resident kernels. Eligible single-key CTable size/sum/mean passes its live-row mask and preserves value NaN policy. | Generic keys and aggregation states, nullable key or value sidecars, unsorted sum/mean dispatch, and broader performance qualification. |
 | FFT and object paths | The fourteen FFT entry points still raise `NotImplementedError`. Iterator consumption in `fromiter` and object conversion are retrieval and binding operations. | Successful built-in arithmetic reached through object-facing APIs is tracked by its numerical family. |
@@ -652,3 +652,27 @@ or incorrect selected calls. Multidimensional RNG packs valid logical samples
 into blocks rather than extending the 1-D prefilter mechanism. Unsupported
 contracts retain the documented compatibility paths. The five bounded tasks
 are complete; the wider family inventories and cleanup milestones remain open.
+
+## N-D PCG64 prefilters enabled
+
+The bundled build now pins C-Blosc2
+`e765d6963dbffac7027ee39c4a6218615bf92237`. Eligible float32/64 `random()`
+requests use compression-block prefilters in every supported dimension,
+including non-dividing blocks and partial edge chunks. Each chunk's valid
+shape determines stream offsets, and padding consumes no draws. Unsupported
+prefilter configurations retain the buffered writer. Seed derivation and the
+other distributions retain their existing routes.
+
+PCG64 API version 2 exposes the native capability to the bindings. The ordinary
+wheel was built from the published GitHub pins without C-Blosc2 or MiniExpr
+source overrides; MiniExpr remains at `fee26debc86c143dd6671ada9fbdee95ea35eb57`.
+GitHub is used for fetching both dependencies because Codeberg was unavailable.
+Installed C-client checks pass, and the local Pyodide/Node wheel passed 587
+tests with ten capability skips and two deselections. That run explicitly
+checks N-D prefilter capability before exercising the single-thread fallback.
+The default-suite run passed 13,606 tests; an installed-package doctest hit a
+file left by an earlier runner invocation. The corrected isolated recheck
+passed 214 tests, including all random tests, installed-package doctests and
+the multiprocessing store case, with two skips. No product fix was needed.
+The reproducible [benchmark summary](../bench/compute-migration/README.md)
+retains the performance observations and macOS calibration limitations.

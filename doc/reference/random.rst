@@ -10,11 +10,12 @@ Eligible ``random``, ``uniform``, ``integers``, ``normal`` and
 support signed and unsigned 32- and 64-bit dtypes. Scalar distribution
 parameters must be finite for native execution. Float32 standard-normal
 draws retain NumPy execution when there are fewer chunks than compression
-workers. One-dimensional ``random`` draws can generate inside compression
-blocks. Multidimensional draws and the other native samplers generate
-independent chunks concurrently, packing logical samples into the blocked
-layout. Padding consumes no random values. The two buffers per worker share
-a 64 MiB limit. Other configurations use compatibility chunk draws.
+workers. Eligible ``random`` draws generate directly inside compression
+blocks in any supported dimension, including padded blocks and partial edge
+chunks. Padding consumes no random values. N-D prefilters share a 64 MiB
+limit between their two chunk buffers. Unsupported prefilter configurations
+and the other native samplers use independent chunk generation with bounded
+packing buffers. Other configurations use compatibility chunk draws.
 
 ``examples/ndarray/random-constructor.py`` is a runnable walkthrough: basic draws,
 reproducibility semantics, passing ``blosc2`` storage arguments through, a

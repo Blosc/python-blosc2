@@ -297,6 +297,103 @@ def multidimensional_random_cases():
         yield f"{method}_{dtype.name}_2d", draw, expected
 
 
+def aligned_random_cases():
+    """Compare the experimental aligned-block prefilter with ordinary chunk generation."""
+    import numpy as np
+
+    import blosc2
+
+    blosc2.set_nthreads(8)
+    layouts = (
+        ("wide", (2048, 4096), (256, 1024), (8, 1024), 0),
+        ("square", (2048, 4096), (256, 1024), (64, 128), 0),
+        ("large_chunk", (2048, 4096), (1024, 1024), (64, 128), 0),
+        ("one_chunk", (1024, 1024), (1024, 1024), (64, 128), 0),
+        ("lz4", (2048, 4096), (256, 1024), (8, 1024), 1),
+    )
+    for dtype in (np.float32, np.float64):
+        # Odd row offsets exercise the cached high half of float32 PCG64 words.
+        shape, chunks = (18, 30), (9, 15)
+        children = np.random.SeedSequence(11).spawn(1)[0].spawn(4)
+        expected = np.empty(shape, dtype=dtype)
+        for (row, col), child in zip(np.ndindex(2, 2), children, strict=True):
+            expected[row * 9 : (row + 1) * 9, col * 15 : (col + 1) * 15] = np.random.default_rng(
+                child
+            ).random(chunks, dtype=dtype)
+        for workers in (1, 8):
+            for level in (0, 1):
+                actual = blosc2.random.default_rng(11).random(
+                    shape,
+                    dtype=dtype,
+                    chunks=chunks,
+                    blocks=(3, 5),
+                    cparams={"nthreads": workers, "clevel": level, "codec": blosc2.Codec.LZ4},
+                )
+                np.testing.assert_array_equal(actual[:], expected)
+        for name, shape, chunks, blocks, level in layouts:
+            grid = tuple(s // c for s, c in zip(shape, chunks, strict=True))
+            children = np.random.SeedSequence(11).spawn(1)[0].spawn(np.prod(grid))
+            expected = np.empty(shape, dtype=dtype)
+            for coords, child in zip(np.ndindex(grid), children, strict=True):
+                item = tuple(slice(i * c, (i + 1) * c) for i, c in zip(coords, chunks, strict=True))
+                expected[item] = np.random.default_rng(child).random(chunks, dtype=dtype)
+
+            def draw(shape=shape, chunks=chunks, blocks=blocks, level=level, dtype=dtype):
+                return blosc2.random.default_rng(11).random(
+                    shape,
+                    dtype=dtype,
+                    chunks=chunks,
+                    blocks=blocks,
+                    cparams={
+                        "nthreads": 8,
+                        "clevel": level,
+                        "codec": blosc2.Codec.LZ4,
+                        "filters": [blosc2.Filter.NOFILTER] * 5 + [blosc2.Filter.SHUFFLE],
+                    },
+                )
+
+            yield f"{name}_{np.dtype(dtype).name}", draw, expected
+
+
+def nd_random_prefilter_cases():
+    """N-D and padded uniform draws against the current chunk-parallel writer."""
+    import numpy as np
+
+    import blosc2
+
+    blosc2.set_nthreads(8)
+    layouts = (
+        ("aligned_2d", (2048, 4096), (256, 1024), (8, 1024)),
+        ("padded_2d", (2049, 4099), (256, 1024), (31, 257)),
+        ("aligned_3d", (64, 256, 512), (8, 128, 256), (2, 16, 256)),
+        ("padded_3d", (65, 257, 513), (8, 128, 256), (3, 17, 129)),
+        ("aligned_4d", (8, 32, 64, 256), (2, 16, 32, 128), (1, 4, 8, 128)),
+        ("padded_4d", (9, 33, 65, 257), (2, 16, 32, 128), (1, 5, 7, 65)),
+    )
+    for dtype in (np.float32, np.float64):
+        for name, shape, chunks, blocks in layouts:
+            grid = tuple(1 + (s - 1) // c for s, c in zip(shape, chunks, strict=True))
+            children = np.random.SeedSequence(11).spawn(1)[0].spawn(np.prod(grid))
+            expected = np.empty(shape, dtype=dtype)
+            for coords, child in zip(np.ndindex(grid), children, strict=True):
+                item = tuple(
+                    slice(i * c, min((i + 1) * c, s)) for i, c, s in zip(coords, chunks, shape, strict=True)
+                )
+                extent = tuple(s.stop - s.start for s in item)
+                expected[item] = np.random.default_rng(child).random(extent, dtype=dtype)
+
+            def draw(shape=shape, chunks=chunks, blocks=blocks, dtype=dtype):
+                return blosc2.random.default_rng(11).random(
+                    shape,
+                    dtype=dtype,
+                    chunks=chunks,
+                    blocks=blocks,
+                    cparams={"nthreads": 8, "clevel": 0},
+                )
+
+            yield f"{name}_{np.dtype(dtype).name}", draw, expected
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -408,6 +505,13 @@ if __name__ == "__main__":
         print(json.dumps(measure(grouped_numeric_cases())))
     elif sys.argv[1:] == ["--sample", "--multidimensional-random"]:
         print(json.dumps(measure(multidimensional_random_cases())))
+    elif sys.argv[1:] == ["--sample", "--aligned-random"]:
+        print(json.dumps(measure(aligned_random_cases())))
+    elif sys.argv[1:] == ["--sample", "--prefilter-2d-regressions"]:
+        cases = (case for case in aligned_random_cases() if case[0] in {"wide_float64", "one_chunk_float64"})
+        print(json.dumps(measure(cases)))
+    elif sys.argv[1:] == ["--sample", "--nd-random-prefilter"]:
+        print(json.dumps(measure(nd_random_prefilter_cases())))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
