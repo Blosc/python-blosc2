@@ -2490,7 +2490,7 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
         type(keys) is blosc2.NDArray
         and keys.ndim == 1
         and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-        and keys.nbytes > _MAX_RESIDENT_GROUP_BYTES
+        and (keys.urlpath is not None or keys.nbytes > _MAX_RESIDENT_GROUP_BYTES)
         and (
             op == "size"
             or (

@@ -41,8 +41,8 @@ def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tm
         np.testing.assert_array_equal(counts, expected)
 
 
-def test_small_persistent_group_count_uses_resident_path(monkeypatch, tmp_path):
-    keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16), urlpath=tmp_path / "small.b2nd")
+def test_small_resident_group_count_uses_resident_path(monkeypatch):
+    keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16))
 
     def forbidden(*args, **kwargs):
         pytest.fail("Small grouped count entered the bounded native path")

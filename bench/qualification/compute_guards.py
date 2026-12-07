@@ -298,6 +298,9 @@ if __name__ == "__main__":
         print(json.dumps(measure(array_specialized_cases())))
     elif sys.argv[1:] == ["--sample", "--selected-specialized"]:
         print(json.dumps(measure(selected_specialized_cases())))
+    elif sys.argv[1:] == ["--sample", "--ordering-groups"]:
+        cases = (case for case in selected_specialized_cases() if case[0] in {"last_axis_argsort", "group_size"})
+        print(json.dumps(measure(cases)))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
