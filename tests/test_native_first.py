@@ -1301,6 +1301,23 @@ def test_wide_mixed_slice_reuses_inner_chunk_stripe():
     np.testing.assert_allclose(expr.mean(item=key, axis=1), (values + resident)[key].mean(axis=1))
 
 
+@pytest.mark.parametrize("blocks", [8192, 1023])
+def test_compressed_selection_reports_bounded_reads(blocks):
+    if not getattr(blosc2.blosc2_ext, "_select_report_available", lambda: False)():
+        pytest.skip("Requires selection resource reports")
+    values = np.arange(32771, dtype=np.int32)
+    source = blosc2.asarray(values, chunks=(8192,), blocks=(blocks,))
+    other = blosc2.asarray(values % 3, chunks=(4097,), blocks=(1000,))
+    expr = source[(source > 200) & (other < 2)]
+    result = expr.compute(_use_index=False)
+    np.testing.assert_array_equal(result[:], values[(values > 200) & (values % 3 < 2)])
+    report = expr._native_execution_report
+    assert report["source_chunk_decodes"] == source.schunk.nchunks + other.schunk.nchunks
+    assert report["decode_buffer_bytes"] == source.schunk.chunksize + other.schunk.chunksize
+    assert 0 < report["decoded_bytes"] < 1024**2
+    assert report["reader_metadata_bytes"] > 0
+
+
 def test_selected_mean_stages_strided_and_aliased_outputs(monkeypatch):
     import importlib
 
@@ -1318,6 +1335,24 @@ def test_selected_mean_stages_strided_and_aliased_outputs(monkeypatch):
     assert expr.mean(item=key, axis=1, keepdims=True, out=out) is out
     np.testing.assert_array_equal(out, expected)
     assert "source_chunk_decodes" in expr._native_execution_report
+
+
+def test_compressed_selection_reuses_schedule_with_current_values(monkeypatch):
+    from blosc2 import native_graph
+
+    values = np.arange(73, dtype=np.int32)
+    source = blosc2.asarray(values, chunks=(19,), blocks=(7,))
+    other = blosc2.asarray(values % 3, chunks=(17,), blocks=(8,))
+    expr = source[(source > 20) & (other < 2)]
+    expr.compute(_use_index=False)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Selection rebuilt its cached numerical plan")
+
+    monkeypatch.setattr(native_graph, "_compile_reduction_plan", forbidden)
+    other[:] = 2 - values % 3
+    result = expr.compute(_use_index=False)
+    np.testing.assert_array_equal(result[:], values[(values > 20) & (2 - values % 3 < 2)])
 
 
 def test_selected_mean_diagnostics_precede_output():

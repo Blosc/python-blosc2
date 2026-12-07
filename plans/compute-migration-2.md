@@ -86,6 +86,17 @@ sections 4 and 5 still requires every supported contract in their inventories.
 The five scoped deliverables are implemented. The [follow-up qualification](compute-operation-ledger.md#scoped-follow-up-qualification)
 records local validation, measured dispatch decisions and the remaining scope.
 
+The next bounded batch follows this order. Each task retains standalone C
+coverage, public delegation tests and local qualification.
+
+| Task | Scope |
+|---|---|
+| Historical selection gate | Resolve the Linux two-input selection regression against `e114ded1`. Measure public and direct-C latency, decoded volume and process peak memory. |
+| Masked selected means | Boolean masks on basic slices, integer saturation, empty-group diagnostics and staged destinations. |
+| Selected variance/std outputs | Compatible NumPy aliases and strided destinations, with diagnostics before publication. |
+| Grouped sum and mean | uint8/uint16 keys and float64 values, preserving NaN handling, group order and table live-row semantics. |
+| Multidimensional RNG | Extend existing native samplers with chunk-local seeded sequence parity, logical ordering and bounded memory. |
+
 For each family below, identify the first public call still entering a Python numerical loop. Make it a regression case, implement the missing C capability, then route all equivalent spellings through it. Keep compatibility dispatch observable while work is in progress. Once the family passes the correctness and performance gates, remove its redundant implementation and mark its ledger entries complete.
 
 | Family | Implementation work | Evidence needed to retire the old path |

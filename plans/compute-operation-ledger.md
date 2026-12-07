@@ -369,7 +369,7 @@ compatibility execution.
 | Route | Native coverage added | Open routes |
 | --- | --- | --- |
 | Reductions and scans | Unmasked basic-slice means use the selected reader with floating or integer accumulation. Compatible bounded NumPy destinations, including aliases and strided views, publish after diagnostics. | Masked, advanced and unsupported slices, empty selections, and remaining reduction or scan dtype, layout and compiler combinations. Stateful multidimensional Python postfilters retain their callback traversal. |
-| Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes, and the historical Linux arm64 selection gate. Stripes larger than the budget can still require repeated decoding. |
+| Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes. Stripes larger than the budget can still require repeated decoding. |
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
 | Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
@@ -487,3 +487,28 @@ Grouped size improves by 1.24× and 1.60×, with upper bounds of 0.8136 and
 0.6933. These results close the two scoped historical latency gates. They do
 not close the separate historical Linux selection gate or qualify every
 ordering/grouping workload.
+
+## Second scoped follow-up
+
+### Historical selection gate
+
+The two-input selection route now reuses a metadata-keyed schedule while
+rebinding current operands. Native readers share the decode budget, and report
+cache allocation, metadata, chunk decodes and decoded volume. Small chunks use
+private serial decode/compression contexts to avoid block-pool overhead.
+Padded outputs retain their general slice writer. Registered prefilters and
+special compression configurations retain their existing compression context.
+The compactor writes complete physical chunks without reading their initial
+zeros.
+
+The historical `e114ded1` public-call gate passes after 32 paired blocks per OS
+and baseline calibration. Speedups are 1.10× on macOS arm64 and 1.54× on Lima
+Linux arm64. Upper latency bounds are 0.9166 and 0.6837. The guard reads each
+input once, decoding two chunks totaling 256 KiB. Representative padded and
+independent-grid binding tests pass among 607 targeted macOS tests.
+Fresh-wheel and Pyodide qualification for the complete batch follows below.
+
+The reproducible `selection.py` and standalone `selection.c` benchmarks expose
+public-call versus C latency and whole-process peak RSS. Decode cache bytes
+exclude reader metadata and codec/executor scratch, which also contribute to
+process RSS. Raw timing, profiler and RSS output stays in temporary storage.

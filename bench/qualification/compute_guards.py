@@ -304,6 +304,8 @@ if __name__ == "__main__":
             case for case in selected_specialized_cases() if case[0] in {"last_axis_argsort", "group_size"}
         )
         print(json.dumps(measure(cases)))
+    elif sys.argv[1:] == ["--sample", "--selection-only"]:
+        print(json.dumps(measure(case for case in migration_cases() if case[0] == "two_input_selection")))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(

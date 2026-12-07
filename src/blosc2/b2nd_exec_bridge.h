@@ -310,9 +310,15 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #else
 #define b2_select_broadcast_available() 0
 #endif
+#if B2ND_SELECT_API >= 5
+#define b2_select_report_available() 1
+#else
+#define b2_select_report_available() 0
+#endif
 #if B2ND_SELECT_API >= 3
 #define b2_select_nd_available() b2nd_exec_available()
 #else
+
 #define b2_select_nd_available() 0
 #endif
 #if B2ND_SELECT_API >= 2
@@ -800,6 +806,22 @@ static void b2_exec_fill_cb_report(b2_exec_callback_report *report,
     report->output_buffer_bytes = native->output_buffer_bytes;
 }
 
+static int b2_select_fields_report(void *p, b2nd_array_t **sources, size_t *offsets,
+                                   b2_sort_dtype *types, size_t count, b2nd_array_t *values,
+                                   int positions, b2nd_array_t *out, int64_t *matched,
+                                   size_t capacity, size_t budget, b2_exec_storage_report *report) {
+    memset(report, 0, sizeof(*report));
+#if B2ND_SELECT_API >= 2
+    b2nd_exec_report_t native = B2ND_EXEC_REPORT_INITIALIZER;
+    int rc = b2nd_select_fields(p, sources, offsets, types, count, values, positions,
+                                out, matched, capacity, budget, &native, NULL);
+    b2_exec_fill_storage_report(report, &native);
+    return rc;
+#else
+    return b2_select_fields(p, sources, offsets, types, count, values, positions, out, matched, capacity, budget);
+#endif
+}
+
 static void b2_exec_fill_view_operand(const b2_exec_view *v, b2nd_operand_t *op) {
     /* Initialize the view union member so optional metadata comes from the schedule. */
     *op = (b2nd_operand_t){.struct_size = sizeof(*op), .kind = B2ND_OPERAND_VIEW,
@@ -1260,6 +1282,15 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
     return (int)st;
 }
 #else
+static int b2_select_fields_report(void *p, b2nd_array_t **sources, size_t *offsets,
+                                   b2_sort_dtype *types, size_t count, b2nd_array_t *values,
+                                   int positions, b2nd_array_t *out, int64_t *matched,
+                                   size_t capacity, size_t budget, b2_exec_storage_report *report) {
+    (void)p; (void)sources; (void)offsets; (void)types; (void)count; (void)values;
+    (void)positions; (void)out; (void)matched; (void)capacity; (void)budget;
+    memset(report, 0, sizeof(*report));
+    return -1;
+}
 static int b2_exec_admit_array_output(const void *schedule, const void *const *inputs,
                                       const b2_exec_view *views, size_t ninputs,
                                       void *output_array, int *admitted, me_error *error) {

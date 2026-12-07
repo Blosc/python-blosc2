@@ -58,6 +58,18 @@ Run baseline against itself first to check local variability.
 The `--ordering-groups` subset permits the historical comparison without
 timing the old compatibility reducer's incorrect reverse-slice means.
 
+Use `--selection-only` against `e114ded1` for the historical two-input selection
+gate. `selection.py` reports warm public-call latency, native resource counters
+and whole-process peak RSS. The RSS includes imports, inputs and allocator
+caches. It is not a measurement of executor scratch alone.
+Build `selection.c` with the installed C headers/library and run it with the
+same worker allowance and block extent reported by `selection.py`, for example
+`./selection 12 8192`.
+It checks exact selected values and decode counts, and measures the public C
+call including destination creation. Use `/usr/bin/time -v` on Linux or
+`/usr/bin/time -l` on macOS to capture its process peak RSS. Keep the output in
+temporary storage. Run all measurements without simultaneous builds or tests.
+
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
 exact build manifests and separate installed environments; select `--size` and

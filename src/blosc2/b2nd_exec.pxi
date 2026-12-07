@@ -119,7 +119,8 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_select_nd_available()
     int b2_select_broadcast_available()
     int b2_select_fields_available()
-    int b2_select_fields(void *, b2nd_array_t **, size_t *, b2_sort_dtype *, size_t, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
+    int b2_select_report_available()
+    int b2_select_fields_report(void *, b2nd_array_t **, size_t *, b2_sort_dtype *, size_t, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t, b2_exec_storage_report *) nogil
     int b2_select(void *, b2nd_array_t *, size_t, int, b2nd_array_t *, int, b2nd_array_t *, int64_t *, size_t, size_t) nogil
     int b2_sort_runs_available()
     int b2_sort_subset(b2nd_array_t *, const size_t *, const b2_sort_dtype *, size_t,
@@ -738,6 +739,9 @@ def _select_nd_available():
 def _select_fields_available():
     return bool(b2_select_fields_available())
 
+def _select_report_available():
+    return bool(b2_select_report_available())
+
 
 def _select_available():
     return bool(b2_select_available() and b2_field_available() and b2_exec_available())
@@ -1315,6 +1319,7 @@ cdef class _TypedExecSchedule:
 
     def select(self, sources, fields, NDArray values, NDArray dest, bint positions, np.ndarray matched=None):
         cdef int rc
+        cdef b2_exec_storage_report report
         cdef NDArray source
         cdef b2nd_array_t *arrays[128]
         cdef size_t offsets[128], ninputs = len(sources)
@@ -1344,14 +1349,20 @@ cdef class _TypedExecSchedule:
                 release = release and _can_release_gil(source.array.sc)
             if _nogil_enter(release):
                 with nogil:
-                    rc = b2_select_fields(self._schedule, arrays, offsets, types, ninputs, values.array,
-                                          positions, dest.array, coords, capacity, budget)
+                    rc = b2_select_fields_report(self._schedule, arrays, offsets, types, ninputs, values.array,
+                                          positions, dest.array, coords, capacity, budget, &report)
                 _nogil_exit()
             else:
-                rc = b2_select_fields(self._schedule, arrays, offsets, types, ninputs, values.array,
-                                      positions, dest.array, coords, capacity, budget)
+                rc = b2_select_fields_report(self._schedule, arrays, offsets, types, ninputs, values.array,
+                                      positions, dest.array, coords, capacity, budget, &report)
             _check_rc(rc, "Native compressed selection failed")
-            return True
+            return {"tasks": report.execution.tasks, "decode_buffer_bytes": report.decode_bytes,
+                    "source_chunk_decodes": report.decodes, "decoded_bytes": report.decoded_bytes,
+                    "reader_metadata_bytes": report.storage_metadata_bytes,
+                    "gather_bytes": report.execution.gather_bytes,
+                    "staging_bytes": report.execution.staging_bytes,
+                    "output_buffer_bytes": report.output_buffer_bytes,
+                    "worker_bytes": report.execution.worker_bytes}
 
     def info(self):
         return {"items": self._info.nitems, "tile_items": self._info.tile_items,

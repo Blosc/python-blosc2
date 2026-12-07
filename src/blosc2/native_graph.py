@@ -1830,17 +1830,25 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         remaining -= target.schunk.chunksize
     if remaining < 0:
         return None
-    adapter = GraphAdapter({}, input_dtypes={name: value.dtype for name, value in operands.items()})
+    cache_key = _native_plan_cache_key(expr, jit, options)
+    cache_key = (cache_key, backend, accuracy) if cache_key is not None else None
+    prepared = getattr(expr, "_prepared_selection", None)
     try:
-        root = adapter.visit(tree)
-        plan = _compile_reduction_plan(
-            adapter, root, jit, backend, accuracy or policy["fp_accuracy"], policy["math_backend"]
-        )
-        if not native_weak_scalars_eligible(plan, expr.expression, operands):
-            return None
-        schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in operands.items()}, tile_items=0
-        )
+        if cache_key is not None and prepared is not None and prepared[0] == cache_key:
+            schedule = prepared[1]
+        else:
+            adapter = GraphAdapter({}, input_dtypes={name: value.dtype for name, value in operands.items()})
+            root = adapter.visit(tree)
+            plan = _compile_reduction_plan(
+                adapter, root, jit, backend, accuracy or policy["fp_accuracy"], policy["math_backend"]
+            )
+            if not native_weak_scalars_eligible(plan, expr.expression, operands):
+                return None
+            schedule = plan.specialize(
+                {name: (value.dtype, value.shape) for name, value in operands.items()}, tile_items=0
+            )
+            if cache_key is not None:
+                expr._prepared_selection = cache_key, schedule
     except blosc2.MenudetError as error:
         if error.status not in {"invalid_signature", "invalid_source", "unsupported"}:
             raise
@@ -1855,13 +1863,14 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
         # Keep at most one eighth of the reader budget for opportunistic cache coordinates.
         matched = np.empty(min(target.size, remaining // 64), dtype=np.int64)
     with blosc2.blosc2_ext.HandleLocks([*sources, target, dest]):
-        if not schedule._native.select(sources, fields, target, dest, positions, matched):
+        report = schedule._native.select(sources, fields, target, dest, positions, matched)
+        if not report:
             return None
         if matched is not None and dest.size <= matched.size:
             indexing.store_cached_coords(target, expr.expression, cache_tokens, None, matched[: dest.size])
         elif getitem and cacheable:
             indexing.store_cached_coords(target, expr.expression, cache_tokens, None, dest[:])
-    expr._native_execution_report = {"route": "compressed-selection", "selected_items": dest.size}
+    expr._native_execution_report = {"route": "compressed-selection", "selected_items": dest.size, **report}
     if not positions:
         if getitem:
             return dest[:]
