@@ -2073,9 +2073,24 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
     ) != len(axes):
         return None
     count = math.prod(expr.shape[a] for a in axes)
+    empty_masked = count == 0 and where is not None
+    if count == 0:
+        if where is not None and np.broadcast_shapes(expr.shape, where.shape) != expr.shape:
+            return None
+        if where is None or len(axes) == expr.ndim:
+            raise ValueError("mean of an empty array is not defined")
+        if not getattr(blosc2.blosc2_ext, "_empty_masked_statistics_available", lambda: False)() or ddof:
+            return None
+        # The historical masked denominator drops its reduced axes, including with keepdims.
+        normalized = {a % expr.ndim for a in axes}
+        kept = tuple(1 if i in normalized else n for i, n in enumerate(expr.shape))
+        squeezed = tuple(n for i, n in enumerate(expr.shape) if i not in normalized)
+        if (keepdims or operation != "mean") and np.broadcast_shapes(kept, squeezed) != kept:
+            return None
     degenerate = ddof >= count and operation in {"std", "var"} and where is None
-    if not 0 < count <= 2**53 or (
-        ddof >= count
+    if count > 2**53 or (
+        not empty_masked
+        and ddof >= count
         and not (
             degenerate
             and not blosc2.IS_WASM
@@ -2153,7 +2168,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             raise
         return None
     callback_out = _has_output_callback(out)
-    stage_out = callback_out or (out is not None and callback_source)
+    stage_out = callback_out or (out is not None and (callback_source or empty_masked))
     if out is not None and (
         type(out) not in (np.ndarray, blosc2.NDArray)
         or out.shape != schedule.info()["shape"]
@@ -2214,7 +2229,9 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
             _getitem=True,
             out=scratch if stage_out else out,
         )
-        _translate_statistical_fp_flags(expr._native_execution_report["fp_flags"], operation)
+        _translate_statistical_fp_flags(
+            expr._native_execution_report["fp_flags"], "divide" if empty_masked else operation
+        )
         if stage_out:
             out[...] = result
             return out

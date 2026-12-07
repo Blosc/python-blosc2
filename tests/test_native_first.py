@@ -1431,3 +1431,20 @@ def test_mapped_complex_overflow_before_mask_and_output(automatic_native_runtime
     with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="multiply"):
         expr.cumulative_sum(out=output)
     np.testing.assert_array_equal(output, 7j)
+
+
+@pytest.mark.parametrize("operation", ["mean", "var", "std"])
+def test_empty_masked_axis_runs_natively(operation, automatic_native_runtime):
+    if not getattr(blosc2.blosc2_ext, "_empty_masked_statistics_available", lambda: False)():
+        pytest.skip("Requires native statistics on empty reduced axes")
+    x = blosc2.asarray(np.empty((0, 3)))
+    expr = blosc2.lazyexpr("x", {"x": x})
+    mask = np.empty(x.shape, dtype=bool)
+    out = np.full((1, 3), 9.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="divide"):
+        getattr(expr, operation)(axis=0, where=mask, keepdims=True, out=out)
+    np.testing.assert_array_equal(out, 9.0)
+    with pytest.warns(RuntimeWarning, match="invalid value encountered in divide"):
+        assert getattr(expr, operation)(axis=0, where=mask, keepdims=True, out=out) is out
+    np.testing.assert_array_equal(np.isnan(out), True)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"

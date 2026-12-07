@@ -205,6 +205,10 @@ def _b2nd_exec_mean_available():
     return bool(b2_exec_mean_available())
 
 
+def _empty_masked_statistics_available():
+    return b2_exec_mean_available() >= 4
+
+
 def _b2nd_exec_integer_mean_available():
     return b2_exec_mean_available() >= 2
 

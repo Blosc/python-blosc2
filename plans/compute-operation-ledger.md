@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`80a69460f5c0588a27f21cb7cfe00398ef8b7297`, paired with miniexpr
+`ba985a3b6e869804f699281cbf5f5572b740079e`, paired with miniexpr
 `28698c0d01af68ae854975250556c4956ba8c237`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -254,3 +254,9 @@ one physical chunk across tile boundaries, preserving callback order and
 avoiding repeated calls on the same block. Explicit destinations receive the
 result after successful execution. Multidimensional callback sources can
 require a different traversal to preserve those guarantees.
+
+Zero-length reduced axes retain the public empty-array exception for unmasked
+statistics. Masked empty groups use native finalization when the historical
+denominator broadcasts to the requested result shape. The binding delivers
+the division warning before writing an explicit destination. Masked layouts
+whose historical keepdims broadcasting expands the result retain compatibility.
