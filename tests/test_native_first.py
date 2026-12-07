@@ -572,8 +572,7 @@ def test_native_mean_translates_fp_policy(native_first_runtime):
     seen = []
     with np.errstate(invalid="call", call=lambda message, flags: seen.append((message, flags))):
         assert np.isnan(expr.mean())
-    assert len(seen) == 1
-    assert seen[0][1] & 8
+    assert seen == [("invalid value", 8)]
 
 
 def test_native_grouped_mean_has_no_spurious_fp_flags(native_first_runtime):

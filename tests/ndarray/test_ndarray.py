@@ -1264,3 +1264,12 @@ def test_nbytes_is_logical(shape, chunks):
     assert a.nbytes == np.empty(shape, dtype="f8").nbytes
     # the padded figure is still reachable, and is what cratio measures
     assert a.schunk.nbytes >= a.nbytes
+
+
+def test_native_stable_order_respects_half_nans_and_secondary_keys():
+    if not getattr(blosc2.blosc2_ext, "_extended_order_available", lambda: False)():
+        pytest.skip("Requires the extended native ordering API")
+    values = np.array([(1, 2), (np.nan, 3), (0, 0), (1, 1), (np.nan, 1)], dtype=[("k", "f2"), ("v", "i2")])
+    source = blosc2.asarray(values, chunks=(2,), blocks=(1,))
+    positions = blosc2.blosc2_ext._native_order_indices(source, "k", True)
+    np.testing.assert_array_equal(positions, np.argsort(values, order="k", kind="stable"))

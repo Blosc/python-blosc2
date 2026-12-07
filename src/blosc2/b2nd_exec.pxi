@@ -494,7 +494,7 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
     cdef const int64_t *selected = NULL
     cdef int rc
     with array._handle_lock:
-        if not b2_sort_available() or array.array.ndim != 1 or not _can_release_gil(array.array.sc):
+        if not b2_sort_available() or array.array.ndim != 1 or array.schunk._has_postfilter:
             return None
         dtype = array.dtype
         if dtype.names:
@@ -606,16 +606,14 @@ def _native_order_indices(NDArray array, order, include_remaining, subset=None, 
             return None
         positions = np.empty(count, dtype=np.int64)
         capacity = positions.nbytes
-        if not _nogil_enter(True):
-            return None
-        with nogil:
-            if selected != NULL:
+        if _nogil_enter(_can_release_gil(array.array.sc)):
+            with nogil:
                 rc = b2_sort_subset(array.array, offsets, types, nkeys, selected, count,
                                     <int64_t *>positions.data, capacity, budget)
-            else:
-                rc = b2_sort_indices(array.array, offsets, types, nkeys, <int64_t *>positions.data,
-                                     capacity, budget)
-        _nogil_exit()
+            _nogil_exit()
+        else:
+            rc = b2_sort_subset(array.array, offsets, types, nkeys, selected, count,
+                                <int64_t *>positions.data, capacity, budget)
         _check_rc(rc, "Native stable argsort failed")
         return positions
 

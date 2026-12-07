@@ -369,3 +369,11 @@ def test_widened_complex_scan(method, alias):
     with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="encountered in cast"):
         getattr(resident, alias)(dtype=out.dtype, out=out)
     np.testing.assert_array_equal(out, [42, 42])
+
+
+def test_scan_ignoring_floating_exceptions_uses_native_arithmetic():
+    values = np.array([1e308, 1e308, -np.inf])
+    expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(2,), blocks=(1,))})
+    with np.errstate(all="ignore"):
+        np.testing.assert_array_equal(expr.cumulative_sum(), np.cumsum(values))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"

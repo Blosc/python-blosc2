@@ -875,7 +875,12 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
         )
         if not prepared[2] and 0 in schedule.info()["map_shape"]:
             return None
-        if scan and blosc2.IS_WASM and schedule.info()["dtype"].kind == "f":
+        if (
+            scan
+            and blosc2.IS_WASM
+            and schedule.info()["dtype"].kind == "f"
+            and any(mode != "ignore" for mode in np.geterr().values())
+        ):
             return None  # Preserve NumPy warning policy without native floating exception support.
         if stored_output:
             if (
@@ -2259,6 +2264,7 @@ def compute_native_scan_if_eligible(
         or (
             blosc2.IS_WASM
             and (expr.dtype.kind == "f" or (dtype is not None and np.dtype(dtype).kind == "f"))
+            and any(mode != "ignore" for mode in np.geterr().values())
         )
         or options.pop("_require_native", None) is False
         or options
@@ -2395,7 +2401,7 @@ def _translate_complex_map_flags(report):
 
 def _translate_statistical_fp_flags(flags, operation):
     numpy_flags = ((flags & 1) << 3) | ((flags & 14) >> 1)
-    for bit, category, message in (
+    for bit, category, reason in (
         (2, "divide", "divide by zero"),
         (4, "over", "overflow"),
         (8, "under", "underflow"),
@@ -2404,7 +2410,7 @@ def _translate_statistical_fp_flags(flags, operation):
         if not flags & bit:
             continue
         policy = np.geterr()[category]
-        message = f"{message} encountered in {operation}"
+        message = f"{reason} encountered in {operation}"
         if policy == "warn":
             warnings.warn(message, RuntimeWarning, stacklevel=3)
         elif policy == "raise":
@@ -2414,7 +2420,7 @@ def _translate_statistical_fp_flags(flags, operation):
             if handler is None:
                 raise NameError(f"{policy} specified for floating error but no handler found")
             if policy == "call":
-                handler(message, numpy_flags)
+                handler(reason, numpy_flags)
             else:
                 handler.write(f"Warning: {message}\n")
         elif policy == "print":
