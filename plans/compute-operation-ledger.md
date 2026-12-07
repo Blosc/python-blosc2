@@ -12,7 +12,7 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `argmin`, `argmax` | Typed roots run before legacy prefilters, including axes, explicit destinations, short and serial compressed inputs | First-index ties, NaNs, scalar axes and grouped outputs have representative binding coverage; basic sliced compressed inputs use a bounded reader and report indices relative to the selected domain. Unsupported dtypes and some policy overrides retain compatibility |
 | `count_nonzero` | The public numeric NDArray call captures a nonzero comparison and submits one C sum. Numeric NDField inputs use a bounded C field reader. | Public tests cover the NDArray route and field values for scalar and grouped results. Unsupported field types retain compatibility. |
 | Elementwise arithmetic, comparisons, functions, selections; operators, `evaluate`, `compute`, slicing | Typed graphs include eligible two-arm selections and bounded multi-input basic slices on independent compressed grids; `chunked_eval`, `fast_eval` and NumPy compatibility remain | Native whole-domain scheduling, source/sink support for every admitted dtype/layout, and broader predicate coverage. Real comparisons across compressed operands and their Boolean combinations can compact directly into compressed output, including multidimensional selections on independent chunk grids in logical C order |
-| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans and direct complex scans (including widening and narrowing) submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; compressed writer coverage includes independent chunk grids; precision-changing scans use file-backed staging above 64 MiB for admitted explicit destinations. Destination callbacks run through their registered array write path after native arithmetic and diagnostics. Additional complex map operators, source callbacks and execution policies still need compatibility coverage before retiring the scan loop |
+| `cumulative_sum`, `cumulative_prod`; `cumsum`/`cumprod` in expression strings and NumPy dispatch | Eligible real scans and direct complex scans (including widening and narrowing) submit one C request, including compressed inputs, explicit axes, flattened NumPy aliases, initial identities, strided and exact in-place resident outputs | Appended native scan nodes; compressed writer coverage includes independent chunk grids; precision-changing scans use file-backed staging above 64 MiB for admitted explicit destinations. Destination callbacks run through their registered array write path after native arithmetic and diagnostics. Complex exponential is supported on the mapped native path. Additional complex map operators, source callbacks and execution policies still need compatibility coverage before retiring the scan loop |
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real and text keys, including filtered positions and temporary-file runs above the scratch budget | The measured single-key spill case is accepted. Adjacent byte and Unicode keys can be gathered in one bounded read, including fields wider than 128 code units. Half, temporal and complex keys use native stable projections, including opposite-endian fields and disk-backed runs. In-memory ordering can keep the GIL for WASM and Python-backed codecs or filters. Performance qualification remains open |
 | `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Fixed-width empty, uninit, zeros, ones, full, nans and their public like variants already delegate to C. Variable-length repeated UTF-8 fills build offsets and bytes in C. Prepared lazy ramps, configured eager ramps and numeric diagonals can materialize with the C generator writer. The native generator writer keeps the GIL for Python-backed codecs and filters and on WASM |
 | `blosc2.random.default_rng` and `Generator` methods | Python assigns per-chunk streams, schedules workers and writes compressed output; NumPy draws the values | Native generation and bounded output with a decision on preserving seeded results for a fixed call order, shape and chunk grid |
@@ -308,3 +308,21 @@ Compatibility routes still include unsupported slices, layouts, output dtypes,
 compiler policies and older dependencies. They retain the host conversion
 when they fall through to the Python sum/count path. The Python NumPy-function
 dispatch shares the public array mean for Blosc2 arrays.
+
+## Complex exponential maps
+
+Complex reduction API revision 8 admits same-precision complex64 and
+complex128 exponentials nested in otherwise supported maps. The standalone
+graph executor reports exponential exceptions in map slot 8, independently
+of ordered accumulation and mean division. The installed-client case covers
+resident and compressed inputs with grouped means and ordered scans at
+one-item tile boundaries. The Python binding tests cover a nested conjugate,
+warning order and staged destinations. A zero-initialized C schedule rounds
+products separately in multiplication and division. Python keeps its existing
+NumPy contraction probe for division.
+
+The scaled exponential uses software map flags in miniexpr, including on
+WASM. Python still excludes complex reductions from this native route on WASM
+because the surrounding complex arithmetic needs its own diagnostic coverage.
+Generic miniexpr exponential backends and Python compatibility routes retain
+their existing implementations.

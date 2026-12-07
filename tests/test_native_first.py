@@ -1368,6 +1368,38 @@ def test_complex_division_reports_map_diagnostics_before_publishing(automatic_na
     np.testing.assert_array_equal(out, np.full_like(out, 3j))
 
 
+def test_complex_exp_maps_mean_and_scan(automatic_native_runtime):
+    values = np.array([[0.5j, 1 + 1j, 0.5 - 1j], [0.25, 0.25j, 0.75 + 0.25j]])
+    source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
+    expr = blosc2.lazyexpr("exp(conj(x))", {"x": source})
+    mapped = np.exp(np.conj(values))
+    np.testing.assert_allclose(expr.mean(axis=1), mapped.mean(axis=1), rtol=4e-15, atol=1e-15)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    np.testing.assert_allclose(expr.cumulative_sum(axis=1), mapped.cumsum(axis=1), rtol=4e-15, atol=1e-15)
+    assert expr._native_execution_report["complex_map_ops"] == 0x86
+
+
+def test_complex_exp_reports_overflow_before_invalid_accumulation(automatic_native_runtime):
+    values = np.array([1000 + 0j, 1000 + np.pi * 1j])
+    expr = blosc2.lazyexpr("exp(x)", {"x": blosc2.asarray(values, chunks=(1,), blocks=(1,))})
+    out = np.full_like(values, 3j)
+    with np.errstate(over="warn", invalid="warn"), pytest.warns(RuntimeWarning) as seen:
+        assert expr.cumulative_sum(out=out) is out
+    assert [str(w.message) for w in seen] == [
+        "overflow encountered in exp",
+        "invalid value encountered in accumulate",
+    ]
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    out.fill(3j)
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="exp"):
+        expr.cumulative_sum(out=out)
+    np.testing.assert_array_equal(out, 3j)
+    mean_out = np.array(3j)
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="exp"):
+        expr.mean(out=mean_out)
+    np.testing.assert_array_equal(mean_out, 3j)
+
+
 def test_complex_mean_masked_groups(automatic_native_runtime):
     values = np.array([[1 + 2j, np.nan], [3 - 1j, 6j]], np.complex64)
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))

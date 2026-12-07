@@ -1910,6 +1910,9 @@ def _complex_reduction_eligible(expr, dtype):
     root = expression_syntax(expr.expression)[0].body
     if isinstance(root, ast.Name):
         return len(expr.operands) == 1 and type(expr.operands.get(root.id)) in (np.ndarray, blosc2.NDArray)
+    functions = {"conj"}
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_complex_exp_available", lambda: False)():
+        functions.add("exp")
     return (
         getattr(blosc2.blosc2_ext, "_b2nd_exec_mapped_complex_available", lambda: False)()
         and all(
@@ -1936,7 +1939,7 @@ def _complex_reduction_eligible(expr, dtype):
             or (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
-                and node.func.id == "conj"
+                and node.func.id in functions
                 and len(node.args) == 1
                 and not node.keywords
             )
@@ -2474,7 +2477,7 @@ def _execute_native_scan(expr, plan, inputs, schedule, output, change_precision)
 def _translate_complex_map_flags(report):
     ops = report.get("complex_map_ops", 0)
     flags = report.get("complex_map_flags", 0)
-    labels = (None, "add", "subtract", "multiply", "negative", "positive", "conjugate", "divide")
+    labels = (None, "add", "subtract", "multiply", "negative", "positive", "conjugate", "divide", "exp")
     while flags:
         translate_statistical_fp_flags(flags & 15, labels[ops & 15])
         flags >>= 4

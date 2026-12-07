@@ -239,6 +239,10 @@ def _b2nd_exec_mapped_complex_available():
     return b2_exec_complex_reductions_available() >= 5
 
 
+def _b2nd_exec_complex_exp_available():
+    return b2_exec_complex_reductions_available() >= 8
+
+
 def _b2nd_exec_widened_complex_scan_available():
     return b2_exec_complex_reductions_available() >= 3
 
