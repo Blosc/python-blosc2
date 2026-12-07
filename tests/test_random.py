@@ -198,11 +198,16 @@ def test_native_random_matches_seeded_chunk_streams(dtype, tmp_path, monkeypatch
         ("integers", (-(2**62), 2**62), {"dtype": np.int64}),
         ("integers", (0, 2**32 - 1), {"dtype": np.uint32, "endpoint": True}),
         ("integers", (0, 2**64 - 1), {"dtype": np.uint64, "endpoint": True}),
+        ("normal", (-1.5, 2.3), {}),
+        ("standard_normal", (), {"dtype": np.float32}),
+        ("standard_normal", (), {"dtype": np.float64}),
     ],
 )
 def test_native_distribution_matches_numpy_chunks(method, args, options, monkeypatch, tmp_path):
     if not getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)():
         pytest.skip("Requires the native distribution writer")
+    if method in ("normal", "standard_normal") and blosc2.blosc2_ext._random_sample_available() < 2:
+        pytest.skip("Requires the native normal writer")
 
     def forbidden(*args, **kwargs):
         pytest.fail("Native distribution used Python chunk scheduling")

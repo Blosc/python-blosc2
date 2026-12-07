@@ -61,6 +61,11 @@ def _native_random_parameters(dst, method, args, kwargs):
             low, high = (0, int(low)) if high is None else (int(low), int(high))
             mask = (1 << (8 * dst.dtype.itemsize)) - 1
             return (2, 0.0, 1.0, low & mask, high - low - (not kwargs["endpoint"]), False)
+    if blosc2.blosc2_ext._random_sample_available() >= 2:
+        if method == "standard_normal" and dst.dtype in (np.dtype("float32"), np.dtype("float64")):
+            return (4, 0.0, 1.0, 0, 0, _numpy_uniform_uses_fma())
+        if method == "normal" and all(np.ndim(a) == 0 and np.isfinite(a) for a in args):
+            return (3, float(args[0]), float(args[1]), 0, 0, _numpy_uniform_uses_fma())
     return None
 
 
