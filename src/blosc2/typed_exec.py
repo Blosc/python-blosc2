@@ -309,6 +309,7 @@ def prepare_typed_plan(
     integer_powers=False,
     fp_mode=0,
     math_accuracy=0,
+    compiler_cache_key=(),
 ):
     # Cache only descriptor semantics/exact captures. Neither arrays nor results
     # reach this key or the native plan.

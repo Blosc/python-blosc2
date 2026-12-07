@@ -15,6 +15,7 @@ from functools import lru_cache
 import numpy as np
 
 from . import blosc2_ext
+from .jit_config import compiler_options_key
 from .menudet_kernel import MenudetError, menudet_execution_environment
 from .typed_exec import (
     TYPED_RESIDENT_DTYPES,
@@ -480,6 +481,7 @@ class TypedGraphHandle:
             integer_powers,
             policy["typed_fp_mode"],
             policy["typed_math_accuracy"],
+            compiler_options_key(policy),
         )
         self._fp_mode = policy["typed_fp_mode"]
         self._math_accuracy = policy["typed_math_accuracy"]

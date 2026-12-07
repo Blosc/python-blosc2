@@ -33,6 +33,14 @@ _context = contextvars.ContextVar("blosc2_jit_options", default=None)
 _execution = contextvars.ContextVar("blosc2_jit_execution", default=None)
 
 
+_COMPILER_OPTIONS = ("compiler", "cflags", "cache_dir", "trace", "compiler_output")
+
+
+def compiler_options_key(policy):
+    """Task-local compiler inputs that distinguish prepared JIT kernels."""
+    return tuple(policy[k] for k in _COMPILER_OPTIONS)
+
+
 def _validate_string(name, value):
     compiler_path = name == "compiler" and isinstance(value, os.PathLike)
     if name in ("compiler", "cache_dir"):
@@ -203,6 +211,9 @@ def scope_compute_options(*names):
         return wrapped
 
     return decorate
+
+
+scope_compiler_options = scope_compute_options(*_COMPILER_OPTIONS)
 
 
 def pop_execution_options(kwargs):

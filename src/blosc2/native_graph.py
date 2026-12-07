@@ -471,11 +471,7 @@ def prepare_resident(
     high_accuracy = policy["fp_accuracy"] != blosc2.FPAccuracy.DEFAULT
     if high_accuracy and explicit:
         return None
-    configured = (
-        high_accuracy
-        or policy["jit_backend"] is not None
-        or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
-    )
+    configured = high_accuracy or policy["jit_backend"] is not None or _unsupported_compiler_options(policy)
     parallel = math.prod(signature[2]) >= _MINIMUM_PARALLEL_ITEMS
     if parallel and (
         blosc2.IS_WASM
@@ -703,7 +699,7 @@ def prepare_native_first(expr, item, *, jit=True, jit_backend=None, fp_accuracy=
             not native_schedule
             or jit_backend not in {None, "cc", "tcc"}
             or (fp_accuracy is not None and not isinstance(fp_accuracy, blosc2.FPAccuracy))
-            or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+            or _unsupported_compiler_options(policy)
             or (explicit is None and not _native_first_syntax(expr.expression, reduction_only=True))
         ):
             return None
@@ -1444,6 +1440,14 @@ def _bind_statistics_mask(adapter, where):
         return adapter.add("input", name=name, dtype="bool")
 
 
+def _unsupported_compiler_options(policy):
+    import blosc2
+
+    return not getattr(blosc2.blosc2_ext, "_compiler_options_available", lambda: False)() and any(
+        blosc2.jit_config.compiler_options_key(policy)
+    )
+
+
 def _compile_reduction_plan(adapter, root, jit, backend, fp_accuracy, math_backend):
     import blosc2
 
@@ -1563,9 +1567,7 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
             return None
     policy = blosc2.jit_config.execution_options()
     options = execution_kwargs or {}
-    if options.keys() - {"jit", "jit_backend", "math_backend"} or any(
-        policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")
-    ):
+    if options.keys() - {"jit", "jit_backend", "math_backend"} or _unsupported_compiler_options(policy):
         return None
     backend = options.get("jit_backend") or policy["jit_backend"]
     if backend not in {None, "cc", "tcc"}:
@@ -1709,7 +1711,7 @@ def compute_filtered_source(expr, item, options, jit, backend, accuracy):  # noq
     if not _is_selection_predicate(tree, next(iter(kinds)) if len(kinds) == 1 else "mixed"):
         return None
     policy = blosc2.jit_config.execution_options()
-    if any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir")):
+    if _unsupported_compiler_options(policy):
         return None
     order = getattr(expr, "_order", None)
     if order:
@@ -1824,7 +1826,7 @@ def count_nonzero_field_if_eligible(field, axis):
     policy = blosc2.jit_config.execution_options()
     if (
         policy["jit_backend"] not in {None, "cc", "tcc"}
-        or any(policy[k] for k in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+        or _unsupported_compiler_options(policy)
         or field.dtype.kind not in "biuf"
         or field.dtype.itemsize not in (1, 2, 4, 8)
         or (field.dtype.kind == "f" and field.dtype.itemsize < 4)
@@ -2052,7 +2054,7 @@ def compute_native_statistics_if_eligible(  # noqa: C901 -- admission preserves 
         or execution_kwargs.get("_require_native") is False
         or backend not in {None, "cc", "tcc"}
         or not isinstance(accuracy, blosc2.FPAccuracy)
-        or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+        or _unsupported_compiler_options(policy)
         or execution_kwargs.keys() - {"jit", "jit_backend", "math_backend", "_require_native"}
         or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
@@ -2320,7 +2322,7 @@ def compute_native_scan_if_eligible(
         or options
         or backend not in {None, "cc", "tcc"}
         or not isinstance(accuracy, blosc2.FPAccuracy)
-        or any(policy[name] for name in ("compiler", "cflags", "trace", "compiler_output", "cache_dir"))
+        or _unsupported_compiler_options(policy)
         or any(hasattr(expr, name) for name in ("_where_args", "_indices", "_order", "_output"))
         or getattr(expr, "_eval_kwargs", None) is not None
         or not _native_first_syntax(expr.expression)
@@ -3005,16 +3007,20 @@ def _graph_configuration(jit):
     )
     if jit is False:
         return policy
-    return policy + tuple(
-        (key, os.environ.get(key))
-        for key in (
-            "ME_DSL_JIT_COMPILER",
-            "CC",
-            "CFLAGS",
-            "ME_DSL_JIT_TCC_OPTIONS",
-            "ME_DSL_JIT_CACHE_DIR",
-            "ME_DSL_JIT",
-            "ME_DSL_JIT_LIBTCC_PATH",
+    return (
+        policy
+        + blosc2.jit_config.compiler_options_key(options)
+        + tuple(
+            (key, os.environ.get(key))
+            for key in (
+                "ME_DSL_JIT_COMPILER",
+                "CC",
+                "CFLAGS",
+                "ME_DSL_JIT_TCC_OPTIONS",
+                "ME_DSL_JIT_CACHE_DIR",
+                "ME_DSL_JIT",
+                "ME_DSL_JIT_LIBTCC_PATH",
+            )
         )
     )
 

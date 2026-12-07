@@ -99,3 +99,25 @@ def test_menudet_and_jit_keep_distinct_contracts():
     assert isinstance(blosc2.jit(add, cparams={"clevel": 0})(x), blosc2.NDArray)
     assert blosc2.jit(add, disable=True) is add
     assert "portable" not in inspect.signature(blosc2.jit).parameters
+
+
+def test_native_reduction_and_scan_use_task_local_compiler_cache(tmp_path, monkeypatch):
+    import shutil
+
+    if not getattr(blosc2.blosc2_ext, "_compiler_options_available", lambda: False)() or not shutil.which(
+        "cc"
+    ):
+        pytest.skip("Requires the native compiler settings API and a host C compiler")
+    for name in ("CC", "CFLAGS", "ME_DSL_JIT_COMPILER", "ME_DSL_JIT_CACHE_DIR", "BLOSC_ME_JIT"):
+        monkeypatch.delenv(name, raising=False)
+    x = np.arange(19, dtype=np.float64)
+    expr = blosc2.lazyexpr("x*x+x", {"x": blosc2.asarray(x)})
+    for tag in ("first", "second"):
+        cache = tmp_path / tag
+        cache.mkdir()
+        with blosc2.compute_options(jit=True, jit_backend="cc", math_backend="system"):
+            np.testing.assert_array_equal(expr.cumulative_sum(cache_dir=cache), np.cumsum(x * x + x))
+            assert expr._native_execution_report["jit_calls"] > 0
+            assert expr.mean(cache_dir=cache) == np.mean(x * x + x)
+            assert expr._native_execution_report["jit_calls"] > 0
+        assert any(cache.glob("kernel_*"))

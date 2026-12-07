@@ -205,6 +205,11 @@ typedef struct {
 #ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"
 #endif
+#ifdef B2ND_EXEC_COMPILER_OPTIONS_API
+#define b2_compiler_options_available() b2nd_exec_available()
+#else
+#define b2_compiler_options_available() 0
+#endif
 #ifdef B2ND_EXEC_REDUCTION_SOURCES_API
 #define b2_reduction_sources_available() b2nd_exec_available()
 #else
@@ -454,7 +459,7 @@ static void b2_exec_fill_schedule_info(b2_exec_info *out, const b2nd_schedule_in
 
 static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t ninputs,
                                 uint32_t root, int execution, int compiler, int math_backend,
-                                int integer_powers, int fp_mode, int accuracy, void **out,
+                                int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out,
                                 size_t *failed_stage, uint32_t *failed_node,
                                 me_error *error, int staged) {
     *out = NULL;
@@ -521,6 +526,17 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
     options.execution = (b2nd_exec_policy_t)execution;
     options.compiler = (b2nd_compiler_t)compiler;
     options.math_backend = (b2nd_math_backend_t)math_backend;
+#ifdef B2ND_EXEC_COMPILER_OPTIONS_API
+    if (jit) {
+        options.compiler_path = jit->compiler;
+        options.compiler_flags = jit->cflags;
+        options.compiler_cache_dir = jit->cache_dir;
+        options.compiler_trace = jit->trace > 0;
+        options.compiler_output = jit->compiler_output > 0;
+    }
+#else
+    (void)jit;
+#endif
     options.integer_powers = integer_powers != 0;
     options.fp_mode = (b2nd_fp_mode_t)fp_mode;
     options.math_accuracy = (b2nd_math_accuracy_t)accuracy;
@@ -543,10 +559,10 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
 
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
-                           int integer_powers, int fp_mode, int accuracy,
+                           int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit,
                            void **out, me_error *error) {
     return b2_exec_prepare_impl(nodes, count, ninputs, root, execution, compiler, math_backend,
-                                integer_powers, fp_mode, accuracy, out, NULL, NULL, error, 0);
+                                integer_powers, fp_mode, accuracy, jit, out, NULL, NULL, error, 0);
 }
 
 static void b2_exec_free(void *plan) {
@@ -1243,9 +1259,9 @@ static int b2_exec_automatic_schedule_available(void) { return 0; }
 static int b2_exec_strided_storage_output_available(void) { return 0; }
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
-                           int integer_powers, int fp_mode, int accuracy, void **out, me_error *error) {
+                           int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out, me_error *error) {
     (void)nodes; (void)count; (void)ninputs; (void)root; (void)execution; (void)error;
-    (void)compiler; (void)math_backend; (void)integer_powers;
+    (void)compiler; (void)math_backend; (void)integer_powers; (void)jit;
     (void)fp_mode; (void)accuracy;
     *out = NULL;
     return ME_ERR_UNSUPPORTED;

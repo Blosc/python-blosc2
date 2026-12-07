@@ -148,6 +148,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_signed_ddof_available()
     int b2_degenerate_ddof_available()
     int b2_exec_mean_available()
+    int b2_compiler_options_available()
     int b2_reduction_sources_available()
     int b2_exec_scan_available()
     int b2_exec_complex_reductions_available()
@@ -156,7 +157,7 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_exec_masked_statistics_available()
     int b2_exec_automatic_schedule_available()
     int b2_exec_strided_storage_output_available()
-    int b2_exec_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int, void **, me_error *) nogil
+    int b2_exec_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int, const me_jit_options *, void **, me_error *) nogil
     void b2_exec_free(void *)
     void b2_exec_schedule_free(void *)
     int b2_exec_describe(const void *, b2_exec_info *)
@@ -241,6 +242,10 @@ def _b2nd_exec_narrowed_complex_scan_available():
     return b2_exec_complex_reductions_available() >= 4
 
 
+def _compiler_options_available():
+    return bool(b2_compiler_options_available())
+
+
 def _reduction_sources_available():
     return bool(b2_reduction_sources_available())
 
@@ -289,7 +294,7 @@ cdef extern from "b2nd_exec_bridge.h":
         size_t failed_stage, failed_node
         me_fp_status fp
     int b2_st_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int,
-                      void **, b2_st_diag *, me_error *) nogil
+                      const me_jit_options *, void **, b2_st_diag *, me_error *) nogil
     void b2_st_free(void *)
     void b2_st_schedule_free(void *)
     size_t b2_st_count(const void *)
@@ -298,7 +303,7 @@ cdef extern from "b2nd_exec_bridge.h":
                        void **, b2_st_diag *, me_error *) nogil
     int b2_st_child_info(const void *, size_t, b2_exec_info *, int *, size_t *, size_t *)
     int b2_st_source(const char *, const char *, const me_signature *, int, int, int, int, int,
-                     void **, me_error *) nogil
+                     const me_jit_options *, void **, me_error *) nogil
     int b2_st_specialize(const void *, const b2_exec_meta *, size_t, size_t, size_t, size_t,
                          void **, b2_st_diag *, me_error *) nogil
     int b2_st_stage(const void *, size_t, b2_st_info *)
@@ -835,6 +840,20 @@ def _b2nd_expression_metadata(bytes source, inputs):
     return _numpy_dtype_from_me_dtype(dtype)
 
 
+cdef tuple _bind_graph_compiler_options(me_jit_options *options):
+    policy = blosc2.jit_config.execution_options()
+    cdef bytes compiler = (policy["compiler"] or "").encode()
+    cdef bytes flags = (policy["cflags"] or "").encode()
+    cdef bytes cache = (policy["cache_dir"] or "").encode()
+    options.compiler = <const char *>compiler if compiler else NULL
+    options.cflags = <const char *>flags if flags else NULL
+    options.cache_dir = <const char *>cache if cache else NULL
+    options.trace = int(policy["trace"])
+    options.compiler_output = int(policy["compiler_output"])
+    options.math_backend = NULL
+    return compiler, flags, cache
+
+
 cdef class _TypedExecPlan:
     cdef void *_plan
     cdef b2_exec_info _info
@@ -932,6 +951,8 @@ cdef class _TypedExecPlan:
                 raise ValueError("Typed function identifier limit exceeded")
             if function:
                 memcpy(native[i].function, <const char *>function, len(function))
+        cdef me_jit_options compiler_options
+        compiler_strings = _bind_graph_compiler_options(&compiler_options)
         cdef b2_st_diag diag
         diag.stage = <size_t>-1
         diag.node = <uint32_t>-1
@@ -939,11 +960,11 @@ cdef class _TypedExecPlan:
             if staged:
                 rc = b2_st_prepare(native, count, ninputs, root, execution,
                                    jit_compiler, math_backend, <int>integer_powers, fp_mode, math_accuracy,
-                                   &self._plan, &diag, &error)
+                                   &compiler_options, &self._plan, &diag, &error)
             else:
                 rc = b2_exec_prepare(native, count, ninputs, root, execution,
                                      jit_compiler, math_backend, <int>integer_powers, fp_mode, math_accuracy,
-                                     &self._plan, &error)
+                                     &compiler_options, &self._plan, &error)
         if rc:
             if staged:
                 raise_staged_error(rc, &error, diag.stage, diag.node)
@@ -1037,9 +1058,11 @@ cdef class _TypedExecPlan:
         signature.casting = {"unsafe": ME_CAST_UNSAFE, "safe": ME_CAST_SAFE, "same_kind": ME_CAST_SAME_KIND}[casting]
         cdef const char *v = version
         cdef const char *text = source
+        cdef me_jit_options compiler_options
+        compiler_strings = _bind_graph_compiler_options(&compiler_options)
         with nogil:
             rc = b2_st_source(v, text, &signature, execution, compiler, math_backend,
-                              fp_mode, math_accuracy, &result._plan, &error)
+                              fp_mode, math_accuracy, &compiler_options, &result._plan, &error)
         if rc:
             raise_exec_error(rc, &error)
         if b2_exec_describe(result._plan, &result._info):

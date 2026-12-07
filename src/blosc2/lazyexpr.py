@@ -4821,6 +4821,7 @@ class LazyExpr(LazyArray):
         return math.prod([shape[i] for i in axis])
 
     @expression_method
+    @blosc2.jit_config.scope_compiler_options
     def mean(
         self,
         axis=None,
@@ -5055,6 +5056,7 @@ class LazyExpr(LazyArray):
         return out
 
     @expression_method
+    @blosc2.jit_config.scope_compiler_options
     def std(
         self,
         axis=None,
@@ -5068,6 +5070,7 @@ class LazyExpr(LazyArray):
         return self._var(axis, dtype, keepdims, ddof, where, fp_accuracy, kwargs, np.sqrt)
 
     @expression_method
+    @blosc2.jit_config.scope_compiler_options
     def var(
         self,
         axis=None,
@@ -5192,6 +5195,7 @@ class LazyExpr(LazyArray):
         }
         return self.compute(_reduce_args=reduce_args, fp_accuracy=fp_accuracy, **kwargs)
 
+    @blosc2.jit_config.scope_compiler_options
     def cumulative_sum(
         self,
         axis=None,
@@ -5201,6 +5205,7 @@ class LazyExpr(LazyArray):
     ):
         return self._scan(ReduceOp.CUMULATIVE_SUM, axis, include_initial, fp_accuracy, kwargs)
 
+    @blosc2.jit_config.scope_compiler_options
     def cumulative_prod(
         self,
         axis=None,

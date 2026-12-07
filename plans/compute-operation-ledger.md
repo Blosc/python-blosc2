@@ -47,7 +47,7 @@ exceptions. Python translates native statistical flags using NumPy's configured
 warning, exception and callback policies.
 
 The current native checkpoint is C-Blosc2
-`ba985a3b6e869804f699281cbf5f5572b740079e`, paired with miniexpr
+`483d7516e42d2b526d1ec3470d074256df2ec975`, paired with miniexpr
 `28698c0d01af68ae854975250556c4956ba8c237`. Python pins both revisions.
 These revisions are a checkpoint, not wrapper-wide completion evidence.
 
@@ -260,3 +260,9 @@ statistics. Masked empty groups use native finalization when the historical
 denominator broadcasts to the requested result shape. The binding delivers
 the division warning before writing an explicit destination. Masked layouts
 whose historical keepdims broadcasting expands the result retain compatibility.
+
+Typed plan preparation forwards the compiler executable, flags, cache directory,
+trace and compiler-output settings to miniexpr. Plan caches distinguish these
+task-local choices. Mean, variance, standard deviation and cumulative operations
+also accept scoped per-call overrides. Configured host JIT runs are covered by
+checking native execution and artifacts in two independent cache directories.

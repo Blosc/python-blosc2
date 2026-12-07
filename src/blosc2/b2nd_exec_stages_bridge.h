@@ -19,10 +19,10 @@ typedef struct {
 #ifdef B2_HAVE_B2ND_EXEC
 static int b2_st_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                          uint32_t root, int execution, int compiler, int math_backend,
-                         int integer_powers, int fp_mode, int accuracy, void **out,
+                         int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out,
                          b2_st_diag *diag, me_error *error) {
     return b2_exec_prepare_impl(nodes, count, ninputs, root, execution, compiler, math_backend,
-                                integer_powers, fp_mode, accuracy, out, diag ? &diag->stage : NULL,
+                                integer_powers, fp_mode, accuracy, jit, out, diag ? &diag->stage : NULL,
                                 diag ? &diag->node : NULL, error, 1);
 }
 
@@ -97,11 +97,12 @@ static int b2_st_child_info(const void *plan, size_t stage, b2_exec_info *out, i
 
 static int b2_st_source(const char *version, const char *source, const me_signature *signature,
                         int execution, int compiler, int math_backend, int fp_mode, int accuracy,
-                        void **out, me_error *error) {
+                        const me_jit_options *jit, void **out, me_error *error) {
     *out = NULL;
     me_prepare_options options = ME_PREPARE_OPTIONS_INITIALIZER;
     options.execution = (me_execution_policy)execution;
     options.jit_compiler = (me_jit_compiler)compiler;
+    options.jit_options = jit;
     options.math_backend = (me_math_backend)math_backend;
     options.fp_mode = (me_fp_mode)fp_mode;
     options.math_accuracy = (me_math_accuracy)accuracy;
@@ -277,9 +278,9 @@ static int b2_st_execute_into(const void *schedule, const b2_exec_source *source
 #else
 static int b2_st_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                          uint32_t root, int execution, int compiler, int math_backend,
-                         int integer_powers, int fp_mode, int accuracy, void **out, b2_st_diag *diag, me_error *error) {
+                         int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out, b2_st_diag *diag, me_error *error) {
     (void)nodes; (void)count; (void)ninputs; (void)root; (void)execution;
-    (void)compiler; (void)math_backend; (void)integer_powers; (void)error;
+    (void)compiler; (void)math_backend; (void)integer_powers; (void)error; (void)jit;
     (void)fp_mode; (void)accuracy;
     if (diag) {
         diag->stage = (size_t)-1;
@@ -311,9 +312,9 @@ static int b2_st_child_info(const void *plan, size_t stage, b2_exec_info *out, i
 }
 static int b2_st_source(const char *version, const char *source, const me_signature *signature,
                         int execution, int compiler, int math_backend, int fp_mode, int accuracy,
-                        void **out, me_error *error) {
+                        const me_jit_options *jit, void **out, me_error *error) {
     (void)version; (void)source; (void)signature; (void)execution;
-    (void)compiler; (void)math_backend; (void)fp_mode; (void)accuracy;
+    (void)compiler; (void)math_backend; (void)fp_mode; (void)accuracy; (void)jit;
     (void)error; *out = NULL; return ME_ERR_UNSUPPORTED;
 }
 static int b2_st_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
