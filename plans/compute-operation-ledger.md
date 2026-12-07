@@ -563,6 +563,8 @@ order is independent of decode completion. CTable low bits can differ from
 the previous chunk-partial merge order.
 
 Native tests cover both NaN policies, live rows and parallel independent grids.
+Frame fetches are serialized before private-context decoding. Custom codecs,
+filters and borrowed frame views retain serial reading within the C request.
 All 196 targeted group/table/null-mask tests pass locally, including delegation
 without array materialization. The `--grouped-numeric` profile compares the
 public sum and mean calls with `2259380d`.

@@ -173,9 +173,13 @@ def test_generic_source_nd_broadcast_reduction_and_preflight_failures(monkeypatc
     assert typed_masked.evaluate_sources({"x": masked_src, "m": mask}) == 12
     np.testing.assert_array_equal(np.concatenate(masked_src.seen_indices), np.arange(8)[mask])
     masked_src = _MetadataSource((8,), "float64")
-    with pytest.raises(NotImplementedError, match="masked"):
-        typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)})
-    assert masked_src.calls == 0
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
+        assert typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)}) == 12
+        np.testing.assert_array_equal(np.concatenate(masked_src.seen_indices), np.arange(8)[mask])
+    else:
+        with pytest.raises(NotImplementedError, match="masked"):
+            typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)})
+        assert masked_src.calls == 0
 
 
 @pytest.mark.parametrize("scalar", [False, True])

@@ -262,7 +262,7 @@ typedef struct {
 #define b2_compiler_options_available() 0
 #endif
 #ifdef B2ND_EXEC_REDUCTION_SOURCES_API
-#define b2_exec_masked_sources_available() (B2ND_EXEC_REDUCTION_SOURCES_API >= 2)
+#define b2_exec_masked_sources_available() (B2ND_EXEC_REDUCTION_SOURCES_API >= 2 && b2nd_exec_available())
 #define b2_reduction_sources_available() b2nd_exec_available()
 #else
 #define b2_exec_masked_sources_available() 0
@@ -321,7 +321,7 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_select_broadcast_available() 0
 #endif
 #if B2ND_SELECT_API >= 5
-#define b2_select_report_available() 1
+#define b2_select_report_available() b2nd_exec_available()
 #else
 #define b2_select_report_available() 0
 #endif
