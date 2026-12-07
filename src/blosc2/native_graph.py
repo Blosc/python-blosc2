@@ -2372,7 +2372,7 @@ def compute_native_scan_if_eligible(
             and (expr.dtype.kind == "f" or (dtype is not None and np.dtype(dtype).kind == "f"))
             and any(mode != "ignore" for mode in np.geterr().values())
             and (
-                expr.expression not in expr.operands
+                not isinstance(expression_syntax(expr.expression)[0].body, ast.Name)
                 or expr.dtype not in (np.dtype("float32"), np.dtype("float64"))
                 or (dtype is not None and np.dtype(dtype) != expr.dtype)
                 or _numpy_scan_signals(expr.dtype, operation == "cumulative_prod")

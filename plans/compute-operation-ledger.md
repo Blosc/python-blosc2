@@ -282,3 +282,8 @@ and means. Division uses the installed NumPy loop's contraction choice and
 reports exceptions before publishing an explicit scan destination.
 On WASM, direct same-precision real scans can also run under active error policies
 when the installed NumPy accumulator reports no floating exceptions for that operation.
+
+Sorting can gather ordered records into a compressed destination in bounded batches
+while holding the GIL on WASM or for Python-backed codecs and filters. Arrays with
+Python postfilters and destinations with Python prefilters retain compatibility
+materialization to preserve callback traversal.

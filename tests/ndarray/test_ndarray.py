@@ -1273,3 +1273,6 @@ def test_native_stable_order_respects_half_nans_and_secondary_keys():
     source = blosc2.asarray(values, chunks=(2,), blocks=(1,))
     positions = blosc2.blosc2_ext._native_order_indices(source, "k", True)
     np.testing.assert_array_equal(positions, np.argsort(values, order="k", kind="stable"))
+    dest = blosc2.empty(values.shape, dtype=values.dtype, chunks=(3,), blocks=(2,))
+    assert blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+    np.testing.assert_array_equal(dest[:].tobytes(), values[positions].tobytes())

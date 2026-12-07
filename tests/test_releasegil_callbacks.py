@@ -143,6 +143,24 @@ def test_native_ramp_with_python_codec_or_filter(python_cparams):
         lazy.compute(**options)
 
 
+def test_ordered_rows_with_python_codec_or_filter(python_cparams):
+    if not getattr(blosc2.blosc2_ext, "_extended_order_available", lambda: False)():
+        pytest.skip("Requires the native ordering API")
+    cparams, encode, decode = python_cparams
+    options = {"cparams": cparams, "dparams": DPARAMS, "chunks": (128,), "blocks": (64,)}
+    values = data(512)
+    source = blosc2.asarray(values, **options)
+    positions = np.argsort(values, kind="stable").astype(np.int64)
+    dest = blosc2.empty(values.shape, dtype=values.dtype, **options)
+    encoded, decoded = calls[encode], calls[decode]
+    assert blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+    assert calls[encode] > encoded
+    assert calls[decode] > decoded
+    np.testing.assert_array_equal(dest[:], values[positions])
+    with fail(decode):
+        blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+
+
 WRITE_PATHS = ["append", "insert", "update", "setitem"]
 
 

@@ -641,15 +641,18 @@ def _take_ordered_rows(NDArray array, np.ndarray positions, NDArray dest):
     if positions.ndim != 1 or positions.dtype != np.int64 or not positions.flags.c_contiguous:
         raise ValueError("Expected contiguous int64 logical positions")
     with HandleLocks([array, dest]):
-        if (not b2_sort_runs_available() or not _can_release_gil(array.array.sc)
-                or not _cctx_can_release_gil(dest.array.sc.cctx) or not _can_release_gil(dest.array.sc)):
+        if (not b2_sort_runs_available() or array.schunk._has_postfilter
+                or dest.schunk._has_prefilter or dest.schunk._has_postfilter):
             return False
+        check_access_mode(dest.schunk.urlpath, dest.schunk.mode)
         batch = min(65536, max(1, (4 * 1024**2) // array.dtype.itemsize))
-        if not _nogil_enter(True):
-            return False
-        with nogil:
+        if _nogil_enter(_can_release_gil(array.array.sc) and _cctx_can_release_gil(dest.array.sc.cctx)
+                        and _can_release_gil(dest.array.sc)):
+            with nogil:
+                rc = b2_take_rows(array.array, <const int64_t *>positions.data, count, dest.array, batch)
+            _nogil_exit()
+        else:
             rc = b2_take_rows(array.array, <const int64_t *>positions.data, count, dest.array, batch)
-        _nogil_exit()
         _check_rc(rc, "Could not materialize ordered rows")
         return True
 
