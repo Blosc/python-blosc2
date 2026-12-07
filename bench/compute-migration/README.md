@@ -44,6 +44,12 @@ path. On Linux arm64 in Lima, run both executables in the same guest. Run
 `--sample --new-kernels` in the candidate environment to measure saturating
 means and mapped exponentials separately.
 
+Use `--array-specialized` with the same paired runner for the mixed slice,
+persistent row argsort, binary16 diagonal, integer matmul, seeded uniform
+draw, compressed group size, and borrowed Menudet map. Compare with
+`b55d5736` to isolate the changes after milestones 1–3. The row sort and
+group cases also measure the cost of bounded storage execution.
+
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
 exact build manifests and separate installed environments; select `--size` and

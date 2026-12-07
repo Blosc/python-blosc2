@@ -5,6 +5,7 @@ import random
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from functools import partial
 from pathlib import Path
@@ -99,6 +100,52 @@ def new_kernel_cases():
             yield f"exponential_scan_{layout}_{size}", exponential.cumulative_sum, mapped.cumsum()
 
 
+def array_specialized_cases():
+    import numpy as np
+
+    import blosc2
+    from blosc2.dsl_kernel import SourceKernel
+    from blosc2.menudet_kernel import prepare_menudet_kernel
+
+    rng = np.random.default_rng(42)
+    values = rng.integers(0, 100, (128, 257), dtype=np.int16)
+    source = blosc2.asarray(values, chunks=(31, 57), blocks=(7, 13))
+    right = values[:, ::-1]
+    expr = blosc2.lazyexpr("x + y", {"x": source, "y": right})
+    item = (slice(3, None, 2), slice(50, None, -3))
+    yield "mixed_slice", partial(expr.__getitem__, item), (values + right)[item]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "positions.b2nd"
+
+        def sort_rows():
+            path.unlink(missing_ok=True)
+            return source.argsort(urlpath=path)
+
+        yield "last_axis_argsort", sort_rows, np.argsort(values, kind="stable")
+    yield "float16_eye", partial(blosc2.eye, 513, 641, -7, "float16"), np.eye(513, 641, -7, "float16")
+
+    left = rng.integers(0, 100, (128, 135), dtype=np.int8)
+    right = rng.integers(0, 100, (135, 117), dtype=np.int8)
+    a = blosc2.asarray(left, chunks=(45, 37))
+    b = blosc2.asarray(right, chunks=(49, 51))
+    yield "integer_matmul", partial(blosc2.matmul, a, b, chunks=(64, 64)), left @ right
+
+    size, chunk = 131072, 4096
+    children = np.random.SeedSequence(11).spawn(1)[0].spawn(size // chunk)
+    expected = np.concatenate([np.random.default_rng(child).random(chunk) for child in children])
+    yield "seeded_random", lambda: blosc2.random.default_rng(11).random(size, chunks=(chunk,)), expected
+
+    keys = rng.integers(0, 200, 200_003, dtype=np.uint16)
+    with tempfile.TemporaryDirectory() as directory:
+        stored = blosc2.asarray(keys, chunks=(4096,), blocks=(1024,), urlpath=Path(directory) / "keys.b2nd")
+        yield "group_size", lambda: blosc2.group_reduce(stored)[1], np.bincount(keys)
+
+    author = SourceKernel.from_source("def f(x):\n    return x + x\n")
+    kernel = prepare_menudet_kernel(author, {"x": "int16"}, "int16", jit=False)
+    lazy = kernel.lazy({"x": source})
+    yield "borrowed_map", partial(lazy.__getitem__, slice(None)), values + values
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -190,6 +237,8 @@ if __name__ == "__main__":
 
         with np.errstate(invalid="ignore"):
             print(json.dumps(measure(new_kernel_cases(), rtol=1e-12)))
+    elif sys.argv[1:] == ["--sample", "--array-specialized"]:
+        print(json.dumps(measure(array_specialized_cases())))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
