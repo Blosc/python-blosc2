@@ -15,6 +15,9 @@
   them before writing an explicit output. Python uses its compatibility route
   for complex reductions on WebAssembly.
 - Selected slices can bind resident NumPy views alongside compressed arrays.
+  The selected reader caches a bounded stripe of inner chunks, including wide
+  mixed slices. Selected real means stage compatible NumPy destinations until
+  floating-point diagnostics have been checked.
   Unmasked compressed slices support integer-accumulator means, including the
   saturating conversion for floating maps.
 - Native diagonal generation now covers float16 and complex dtypes and
@@ -29,6 +32,14 @@
   explicit storage settings and a changed global compression level take precedence.
   Eligible unsigned-key grouped counts and table sizes can run over compressed
   inputs with bounded memory.
+- Eligible one-dimensional `uniform`, `integers` with 32- or 64-bit integer
+  dtypes, `normal` and `standard_normal` draws now use native PCG64 chunk
+  streams. Normal samplers use NumPy's ziggurat tables, distributed with their
+  license. The binding preserves the installed NumPy's affine contraction
+  policy for seeded uniform and normal draws. Other layouts and compression
+  settings retain compatibility execution.
+- Small persistent row argsorts and grouped counts use their faster resident
+  execution paths. Large outputs retain bounded native storage execution.
 
 ## Changes from 4.17.0 to 4.17.1
 

@@ -50,6 +50,12 @@ draw, compressed group size, and borrowed Menudet map. Compare with
 `b55d5736` to isolate the changes after milestones 1–3. The row sort and
 group cases also measure the cost of bounded storage execution.
 
+Use `--selected-specialized` to qualify wide mixed slices, selected means,
+small persistent row ordering and grouped counts, and the native uniform,
+integer and normal draws. Compare with `8c917ba5` for the scoped migration
+deliverables, and with `b55d5736` for the earlier ordering and grouping gates.
+Run baseline against itself first to check local variability.
+
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
 exact build manifests and separate installed environments; select `--size` and

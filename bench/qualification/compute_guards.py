@@ -146,6 +146,56 @@ def array_specialized_cases():
     yield "borrowed_map", partial(lazy.__getitem__, slice(None)), values + values
 
 
+def selected_specialized_cases():
+    import numpy as np
+
+    import blosc2
+
+    for name, run, expected in array_specialized_cases():
+        if name in {"last_axis_argsort", "group_size"}:
+            yield name, run, expected
+    values = np.arange(128 * 257, dtype=np.int16).reshape(128, 257)
+    source = blosc2.asarray(values, chunks=(31, 57), blocks=(7, 13))
+    right = values[:, ::-1]
+    expr = source + right
+    item = (slice(3, None, 2), slice(250, None, -3))
+    mapped = (values + right)[item]
+    yield "wide_mixed_slice", partial(expr.__getitem__, item), mapped
+    yield "selected_mean", partial(expr.mean, item=item, axis=1), mapped.mean(axis=1)
+    cases = (
+        ("uniform", (-3.0, 7.0), {}),
+        ("integers", (0, 100), {"dtype": np.int32}),
+        ("integers", (0, 100), {"dtype": np.int64}),
+        ("normal", (-1.5, 2.3), {}),
+        ("standard_normal", (), {"dtype": np.float32}),
+    )
+    size = 1_048_583
+    for method, args, options in cases:
+        dtype = np.dtype(options.get("dtype", "float64"))
+        chunk = 1024**2 // dtype.itemsize
+        children = np.random.SeedSequence(11).spawn(1)[0].spawn((size + chunk - 1) // chunk)
+        expected = np.concatenate(
+            [
+                getattr(np.random.default_rng(child), method)(
+                    *args, size=min(chunk, size - i * chunk), **options
+                )
+                for i, child in enumerate(children)
+            ]
+        )
+
+        def draw(method=method, args=args, options=options, chunk=chunk, dtype=dtype):
+            return getattr(blosc2.random.default_rng(11), method)(
+                *args,
+                shape=size,
+                chunks=(chunk,),
+                blocks=(32768 // dtype.itemsize,),
+                cparams={"nthreads": 8},
+                **options,
+            )
+
+        yield f"{method}_{dtype.name}", draw, expected
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -239,6 +289,8 @@ if __name__ == "__main__":
             print(json.dumps(measure(new_kernel_cases(), rtol=1e-12)))
     elif sys.argv[1:] == ["--sample", "--array-specialized"]:
         print(json.dumps(measure(array_specialized_cases())))
+    elif sys.argv[1:] == ["--sample", "--selected-specialized"]:
+        print(json.dumps(measure(selected_specialized_cases())))
     elif sys.argv[1:2] == ["--sample"]:
         print(
             json.dumps(
