@@ -185,6 +185,7 @@ The same switch is available globally through the `BLOSC_ME_JIT=cc` environment 
 
 *Benchmark for this tip: [`tip_15_jit_control_flow.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_15_jit_control_flow.py)*
 
+(align-your-reads-with-the-double-partition)=
 ## Align your reads with the double partition
 
 blosc2 arrays are partitioned twice: the array is split into **chunks** (the unit of storage and compression), and each chunk is subdivided into **blocks** (the unit of decompression, sized to fit CPU caches). A read that lands exactly on a partition boundary decompresses only the chunk or block it needs, while the same-sized read shifted off-grid straddles (and decompresses) extra ones.
@@ -470,6 +471,7 @@ But remember, if you need best efficiency, nothing replaces your own experimenta
 
 *Benchmark for this tip: [`tip_14_dictionary.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_14_dictionary.py)*
 
+(memory-map-read-only-opens)=
 ## Memory-map read-only opens
 
 {func}`blosc2.open(path, mmap_mode="r") <blosc2.open>` memory-maps the file instead of going through regular file I/O, so chunks are read directly from the mapped pages — no read syscall per block, and no copy out of the page cache into an intermediate buffer. For workloads that touch many scattered chunks, this adds up.

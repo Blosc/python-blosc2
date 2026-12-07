@@ -158,6 +158,7 @@ Accepted races, even under locking:
 
 Not supported in either mechanism: network filesystems (NFS). Locking additionally excludes `mmap_mode` and in-memory containers.
 
+(colophon-how-much-does-mmap-help-many-readers)=
 ## Colophon: how much does mmap help many readers?
 
 The advice above to open shared files with `mmap_mode="r"` is easy to quantify. The chart below shows waves of concurrent reader processes, each performing 300 random ~1.6 MB slice reads over the same 269 MB on-disk `NDArray` (poorly compressible data, warm OS cache — Apple M4 Pro; run [`tip_10_mmap_many_readers.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py) to reproduce):

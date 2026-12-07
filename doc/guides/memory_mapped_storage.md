@@ -94,7 +94,7 @@ This is a modest case for mmap, as we are comparing single readers.
 Mmap has a larger advantage when working with multiple concurrent
 readers.
 
-The [Optimization Tips](optimization_tips.md#memory-map-read-only-opens) guide
+The {ref}`Optimization Tips <memory-map-read-only-opens>` guide
 explains the result, and [`tip_06_mmap_read.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_06_mmap_read.py)
 contains the benchmark.
 
@@ -107,7 +107,7 @@ For the same-sized read, decompressing less blocks generally means
 less work. With that said, aligning reads with blocks and chunks (as
 opposed to having the reads cross boundaries) is good practice.
 
-The [Optimization Tips](optimization_tips.md#align-your-reads-with-the-double-partition) guide benchmarks how
+The {ref}`Optimization Tips <align-your-reads-with-the-double-partition>` guide benchmarks how
 read time is affected by keeping reads aligned to the double-partition.
 However, the benchmark was recorded with regular I/O instead of mmap.
 
@@ -170,8 +170,7 @@ read-only access. And although the benchmark above did not measure the
 memory difference, mmap readers share one set of file-backed pages and
 avoid the temporary private buffer copies made by regular I/O.
 
-See [Sharing
-Containers Across Processes](sharing_across_processes.md#colophon-how-much-does-mmap-help-many-readers)
+See {ref}`Sharing Containers Across Processes <colophon-how-much-does-mmap-help-many-readers>`
 for more details, and run [`tip_10_mmap_many_readers.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py) to reproduce.
 
 ```{note}
