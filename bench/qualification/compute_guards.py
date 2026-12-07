@@ -151,6 +151,7 @@ def selected_specialized_cases():
 
     import blosc2
 
+    blosc2.set_nthreads(8)
     for name, run, expected in array_specialized_cases():
         if name in {"last_axis_argsort", "group_size"}:
             yield name, run, expected
