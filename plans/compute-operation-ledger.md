@@ -501,12 +501,11 @@ special compression configurations retain their existing compression context.
 The compactor writes complete physical chunks without reading their initial
 zeros.
 
-The historical `e114ded1` public-call gate passes after 32 paired blocks per OS
-and baseline calibration. Speedups are 1.10× on macOS arm64 and 1.54× on Lima
-Linux arm64. Upper latency bounds are 0.9166 and 0.6837. The guard reads each
-input once, decoding two chunks totaling 256 KiB. Representative padded and
-independent-grid binding tests pass among 607 targeted macOS tests.
-Fresh-wheel and Pyodide qualification for the complete batch follows below.
+The historical `e114ded1` public-call gate is qualified separately from the
+other additions, which compare with `2259380d`. The final measurements below
+supersede intermediate tuning results. The guard reads each input once,
+decoding two chunks totaling 256 KiB. Tests cover padded and independent grids,
+cached rebinding and changed operand order.
 
 The reproducible `selection.py` and standalone `selection.c` benchmarks expose
 public-call versus C latency and whole-process peak RSS. Decode cache bytes
@@ -526,8 +525,8 @@ unsupported masks retain compatibility execution.
 The installed C client covers a reverse selected mask with integer saturation
 and a computed mask with source readers. Public tests cover compressed,
 strided resident and expression masks, aliased outputs, ignored exceptional
-values and empty groups. All 249 targeted native-first tests pass on macOS.
-The reproducible masked partial-row benchmark takes about 0.11 ms locally.
+values and empty groups. All 253 targeted native-first tests pass on macOS.
+The reproducible masked partial-row benchmark takes about 0.13 ms on macOS.
 The previous Python call raises a shape error or produces incorrect zeros for
 representative reverse slices, so those cases have no valid baseline speedup.
 
@@ -587,3 +586,69 @@ constructed one-dimensional streams. The `--multidimensional-random` profile
 qualifies six 2-D constructor variants against `2259380d`.
 Seed derivation and unsupported parameters/storage retain compatibility, as
 does the measured low-chunk-count float32 standard-normal case.
+
+### Second scoped qualification
+
+The qualified execution sources are Python `fb158586`, C-Blosc2
+`77e7cd394a004ecb594780f776bf9b0be0b94824` and unchanged MiniExpr
+`fee26debc86c143dd6671ada9fbdee95ea35eb57`. Independent native wheels at
+Python `883b9664` passed 13,605 default tests and both heavy scans on macOS,
+and 936 focused tests on Lima Linux arm64. The final Python-only cache-key
+correction then passed all 253 native-first tests in each isolated package.
+Local Pyodide/Node qualification passed 585 tests, with 22 capability skips
+and two deselections. Installed standalone C clients pass on both native OSs.
+Windows and additional NumPy versions were not qualified for this batch.
+
+The final local comparisons use 32 randomized paired process blocks per
+profile, nine warm batches per observation and bootstrap upper latency
+bounds. Every baseline A/A calibration and every candidate gate passes the
+5% non-regression budget. All six historical guards were rerun, not only
+selection. These are representative scoped workloads, not a claim about all
+sizes or storage layouts. Speedups are baseline latency divided by candidate
+latency:
+
+| Workload | macOS arm64 | Lima Linux arm64 |
+|---|---:|---:|
+| Historical two-input selection | 1.20× | 1.39× |
+| Selected variance with NumPy output | 13.72× | 16.63× |
+| Selected std with NumPy output | 13.24× | 16.23× |
+| Grouped float64 sum | 1.11× | 1.51× |
+| Grouped float64 mean | 1.12× | 1.51× |
+| 2-D random float32 | 1.87× | 2.56× |
+| 2-D random float64 | 2.06× | 3.17× |
+| 2-D uniform float64 | 1.65× | 2.09× |
+| 2-D integers int64 | 3.37× | 5.05× |
+| 2-D normal float64 | 1.66× | 2.03× |
+| 2-D standard-normal float32 | 2.06× | 2.71× |
+
+Selection compares with `e114ded1`; its upper latency bounds are 0.8686 and
+0.7508. All other rows compare with `2259380d`, not with NumPy. The benchmark
+profiles and exact layouts are documented in the
+[reproduction instructions](../bench/compute-migration/README.md).
+Masked partial-row means take approximately 0.126 ms and 0.135 ms, respectively;
+the incorrect or failing previous calls are not speedup baselines.
+
+The separate matching interpreter selection clients use twelve workers,
+32768-item chunks and blocks of 32768 items on macOS or 8192 on Linux:
+
+| Measurement | macOS arm64 | Lima Linux arm64 |
+|---|---:|---:|
+| Warm public call | 0.230 ms | 0.236 ms |
+| Direct C call, including destination creation | 0.191 ms | 0.146 ms |
+| Public process peak RSS | 71.20 MiB | 86.59 MiB |
+| C process peak RSS | 9.34 MiB | 19.71 MiB |
+
+Both clients decode two chunks totaling 256 KiB and allocate 256 KiB of decode
+cache. Public reports additionally expose reader metadata, gather, staging,
+output and worker buffers. Process RSS includes runtime initialization,
+imports, input construction, allocator caches and codec scratch; it is not
+executor scratch alone. These resource observations are separate from the
+paired default-dispatch acceptance test.
+
+The implementation needed small-chunk codec scheduling and selection schedule
+caching to close the historical gate, and ordered parallel reads to make native
+grouping competitive. Masked reader work also corrected previously failing
+or incorrect selected calls. Multidimensional RNG packs valid logical samples
+into blocks rather than extending the 1-D prefilter mechanism. Unsupported
+contracts retain the documented compatibility paths. The five bounded tasks
+are complete; the wider family inventories and cleanup milestones remain open.

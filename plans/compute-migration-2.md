@@ -97,6 +97,10 @@ coverage, public delegation tests and local qualification.
 | Grouped sum and mean | uint8/uint16 keys and float64 values, preserving NaN handling, group order and table live-row semantics. |
 | Multidimensional RNG | Extend existing native samplers with chunk-local seeded sequence parity, logical ordering and bounded memory. |
 
+These five tasks are implemented. The [second scoped follow-up](compute-operation-ledger.md#second-scoped-follow-up)
+records their supported contracts, qualification and deviations. This closes
+the bounded batch; the remaining family inventories below stay open.
+
 For each family below, identify the first public call still entering a Python numerical loop. Make it a regression case, implement the missing C capability, then route all equivalent spellings through it. Keep compatibility dispatch observable while work is in progress. Once the family passes the correctness and performance gates, remove its redundant implementation and mark its ledger entries complete.
 
 | Family | Implementation work | Evidence needed to retire the old path |
