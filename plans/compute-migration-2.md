@@ -66,6 +66,24 @@ Before enabling dispatch, publish a small table of results and flags for a signe
 
 ## 4. Close the remaining array execution paths
 
+### Next scoped deliverables
+
+Complete and commit these deliverables independently, in the order below.
+Each requires direct C coverage, representative public delegation tests and
+local performance evidence. Keep unqualified contracts open in the operation
+ledger.
+
+| Deliverable | Supported scope and acceptance |
+|---|---|
+| Selected readers | Bound a multi-chunk cache by the reader budget. Admit wide mixed compressed/resident basic slices, including reverse strides, broadcasting and independent grids. Verify decode counts and cached rebinding. |
+| Selected means | Finish unmasked basic-slice means for real maps, floating or integer accumulators, grouped axes, keepdims and staged NumPy destinations. Check diagnostics before publication. Retain masked and advanced selections as separate open contracts. |
+| Ordering and grouped-count gates | Measure persistent row argsort and unsigned-key grouped counts against the previous public calls. Improve bounded traversal where possible. Record any remaining gate misses and the measured default-dispatch decision. |
+| Uniform and integer RNG | Reuse PCG64 for native uniform and integer draws. Preserve fixed-seed, call-order and chunk-grid sequences. Check parameter errors, dtype bounds and compressed writes. |
+| Normal RNG | Add a standalone normal sampler with the existing stream compatibility contract and route normal spellings through it. Qualify representative distribution properties and local throughput. Track the remaining distributions individually. |
+
+This sequence refines the earlier family-sized milestones. Full closure of
+sections 4 and 5 still requires every supported contract in their inventories.
+
 For each family below, identify the first public call still entering a Python numerical loop. Make it a regression case, implement the missing C capability, then route all equivalent spellings through it. Keep compatibility dispatch observable while work is in progress. Once the family passes the correctness and performance gates, remove its redundant implementation and mark its ledger entries complete.
 
 | Family | Implementation work | Evidence needed to retire the old path |
