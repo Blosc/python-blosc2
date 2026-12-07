@@ -170,14 +170,14 @@ def selected_specialized_cases():
         (values + right)[mean_item].mean(axis=1),
     )
     cases = (
-        ("uniform", (-3.0, 7.0), {}),
-        ("integers", (0, 100), {"dtype": np.int32}),
-        ("integers", (0, 100), {"dtype": np.int64}),
-        ("normal", (-1.5, 2.3), {}),
-        ("standard_normal", (), {"dtype": np.float32}),
+        ("uniform", (-3.0, 7.0), {}, 1_048_583),
+        ("integers", (0, 100), {"dtype": np.int32}, 1_048_583),
+        ("integers", (0, 100), {"dtype": np.int64}, 1_048_583),
+        ("normal", (-1.5, 2.3), {}, 1_048_583),
+        ("standard_normal", (), {"dtype": np.float32}, 1_048_583),
+        ("standard_normal", (), {"dtype": np.float32}, 4_194_311),
     )
-    size = 1_048_583
-    for method, args, options in cases:
+    for method, args, options, size in cases:
         dtype = np.dtype(options.get("dtype", "float64"))
         chunk = 1024**2 // dtype.itemsize
         children = np.random.SeedSequence(11).spawn(1)[0].spawn((size + chunk - 1) // chunk)
@@ -190,7 +190,7 @@ def selected_specialized_cases():
             ]
         )
 
-        def draw(method=method, args=args, options=options, chunk=chunk, dtype=dtype):
+        def draw(method=method, args=args, options=options, chunk=chunk, dtype=dtype, size=size):
             return getattr(blosc2.random.default_rng(11), method)(
                 *args,
                 shape=size,
@@ -200,7 +200,8 @@ def selected_specialized_cases():
                 **options,
             )
 
-        yield f"{method}_{dtype.name}", draw, expected
+        suffix = "_large" if size > 1_048_583 else ""
+        yield f"{method}_{dtype.name}{suffix}", draw, expected
 
 
 def sample(complex_only=False):
@@ -299,7 +300,9 @@ if __name__ == "__main__":
     elif sys.argv[1:] == ["--sample", "--selected-specialized"]:
         print(json.dumps(measure(selected_specialized_cases())))
     elif sys.argv[1:] == ["--sample", "--ordering-groups"]:
-        cases = (case for case in selected_specialized_cases() if case[0] in {"last_axis_argsort", "group_size"})
+        cases = (
+            case for case in selected_specialized_cases() if case[0] in {"last_axis_argsort", "group_size"}
+        )
         print(json.dumps(measure(cases)))
     elif sys.argv[1:2] == ["--sample"]:
         print(

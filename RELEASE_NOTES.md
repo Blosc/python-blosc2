@@ -38,8 +38,10 @@
   license. The binding preserves the installed NumPy's affine contraction
   policy for seeded uniform and normal draws. Other layouts and compression
   settings retain compatibility execution.
-- Small persistent row argsorts and grouped counts use their faster resident
-  execution paths. Large outputs retain bounded native storage execution.
+  Float32 standard-normal draws retain the NumPy route when there are too
+  few independent chunks to meet the native throughput gate.
+- Small persistent row argsorts use resident ordering. Native grouped counts
+  read contiguous spans without constructing index vectors.
 
 ## Changes from 4.17.0 to 4.17.1
 

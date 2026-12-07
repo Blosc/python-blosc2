@@ -55,6 +55,8 @@ small persistent row ordering and grouped counts, and the native uniform,
 integer and normal draws. Compare with `8c917ba5` for the scoped migration
 deliverables, and with `b55d5736` for the earlier ordering and grouping gates.
 Run baseline against itself first to check local variability.
+The `--ordering-groups` subset permits the historical comparison without
+timing the old compatibility reducer's incorrect reverse-slice means.
 
 The paired harness now has a `compute-reductions` profile with the 36 combinations
 of reducer, dtype and storage. Use `bench/qualification/menudet.py` with the two
