@@ -221,7 +221,7 @@ def test_native_distribution_matches_numpy_chunks(method, args, options, monkeyp
             shape=17003,
             chunks=(4097,),
             blocks=(1023,),
-            cparams={"nthreads": 1 if blosc2.IS_WASM else 4},
+            cparams={"nthreads": 1 if blosc2.IS_WASM or call else 4},
             urlpath=tmp_path / f"draw-{call}.b2nd",
             **options,
         )

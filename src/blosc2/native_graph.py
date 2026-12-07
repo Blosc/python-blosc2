@@ -1567,9 +1567,11 @@ def compute_selected_source(  # noqa: C901 -- validate slice and reduction metad
         projected = [
             g if size != 1 else (0, 1, 1) for size, g in zip(owner.shape, geometry[offset:], strict=True)
         ]
-        if mixed and type(owner) is blosc2.NDArray and not getattr(
-            blosc2.blosc2_ext, "_field_cache_available", lambda: False
-        )():
+        if (
+            mixed
+            and type(owner) is blosc2.NDArray
+            and not getattr(blosc2.blosc2_ext, "_field_cache_available", lambda: False)()
+        ):
             # shortcut: the selected reader caches one chunk, lift this when it can gather across inner chunks.
             varying = [(g, c) for g, c in zip(projected, owner.chunks, strict=True) if g[2] > 1]
             if any(
