@@ -181,7 +181,7 @@ def test_matmul_fast_path_many_inner_blocks(monkeypatch, dtype):
         _toggle_miniexpr(old_flag)
 
 
-def test_matmul_falls_back_for_integer_inputs(monkeypatch):
+def test_matmul_integer_bypasses_float_prefilter(monkeypatch):
     old_flag = utils_mod.try_miniexpr
     calls = _set_pref_matmul_call_recorder(monkeypatch)
     try:
@@ -195,6 +195,59 @@ def test_matmul_falls_back_for_integer_inputs(monkeypatch):
         np.testing.assert_allclose(c[:], np.matmul(a[:], b[:]), rtol=1e-6, atol=1e-6)
     finally:
         _toggle_miniexpr(old_flag)
+
+
+@pytest.mark.parametrize("dtype", ["int8", "uint64"])
+def test_native_integer_batched_matmul(dtype, tmp_path, monkeypatch):
+    if not getattr(blosc2_ext, "_matmul_integer_available", lambda: False)():
+        pytest.skip("Requires the C integer contraction")
+    rng = np.random.default_rng(42)
+    left = rng.integers(30, 120, (2, 1, 5, 135), dtype=dtype)
+    right = rng.integers(30, 120, (1, 3, 135, 7), dtype=dtype)
+    a = blosc2.asarray(left, chunks=(1, 1, 3, 33), urlpath=tmp_path / "left.b2nd")
+    b = blosc2.asarray(right, chunks=(1, 2, 29, 4))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Integer matrix product used the Python chunk loop")
+
+    monkeypatch.setattr(blosc2_linalg, "_matmul_chunked", forbidden)
+    path = tmp_path / "product.b2nd"
+    result = a @ b
+    np.testing.assert_array_equal(result[:], left @ right)
+    blosc2.matmul(a, b, chunks=(2, 1, 4, 5), urlpath=path)
+    np.testing.assert_array_equal(blosc2.open(path)[:], left @ right)
+    with pytest.raises(ValueError, match="aliases"):
+        blosc2.matmul(a, b, urlpath=a.urlpath, mode="w")
+    np.testing.assert_array_equal(a[:], left)
+
+
+def test_integer_contractions_reuse_native_routes(monkeypatch):
+    if not getattr(blosc2_ext, "_matmul_integer_available", lambda: False)():
+        pytest.skip("Requires the C integer contraction")
+    left = np.arange(60, dtype=np.int8).reshape(5, 12)
+    right = np.arange(84, dtype=np.int8).reshape(12, 7)
+    a, b = blosc2.asarray(left), blosc2.asarray(right)
+    calls = []
+    native_matmul = blosc2_ext._matmul_integer
+
+    def matmul(*args):
+        calls.append(1)
+        return native_matmul(*args)
+
+    monkeypatch.setattr(blosc2_ext, "_matmul_integer", matmul)
+    np.testing.assert_array_equal(blosc2.tensordot(a, b, axes=1)[:], left @ right)
+    assert calls == [1]
+    original_sum = blosc2.LazyExpr.sum
+    routes = []
+
+    def sum_expr(expr, *args, **kwargs):
+        result = original_sum(expr, *args, **kwargs)
+        routes.append(expr._native_execution_report["route"])
+        return result
+
+    monkeypatch.setattr(blosc2.LazyExpr, "sum", sum_expr)
+    np.testing.assert_array_equal(blosc2.vecdot(a, a)[:], np.sum(left * left, axis=1, dtype="int8"))
+    assert routes == ["c-blosc2-typed-storage-sink"]
 
 
 def test_matmul_falls_back_for_nd_inputs(monkeypatch):

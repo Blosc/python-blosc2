@@ -94,9 +94,18 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_repeat_available()
     int b2_repeat_bytes(b2nd_context_t *, b2nd_array_t **, const uint8_t *, size_t)
     int b2_eye(b2nd_context_t *, b2nd_array_t **, int64_t)
+    int b2_matmul_integer_available()
+    int b2_matmul_integer(const b2nd_array_t *, const b2nd_array_t *, b2nd_array_t *) nogil
+    int b2_random_pcg64_available()
+    int b2_random_pcg64(b2nd_array_t *, const uint64_t *, size_t) nogil
+    int b2_group_counts_available()
+    int b2_group_counts(b2nd_array_t *, b2nd_array_t *, b2nd_array_t *, uint16_t *, int64_t *,
+                        size_t, size_t *, size_t) nogil
     int b2_affine_available()
     int b2_affine(b2nd_context_t *, b2nd_array_t **, double, double)
     ctypedef int b2_sort_dtype
+    int b2_sort_rows_available()
+    int b2_sort_rows(b2nd_array_t *, b2_sort_dtype, b2nd_array_t *, size_t) nogil
     int b2_sort_extended_available()
     enum:
         B2ND_SORT_FLOAT16
@@ -503,6 +512,38 @@ def _extended_order_available():
 cdef bint _record_half_nan_first = np.argsort(
     np.array([(1,), (np.nan,)], dtype=[("key", "f2")]), kind="stable"
 )[0] == 1
+
+
+def _native_order_rows_available():
+    return bool(b2_sort_rows_available())
+
+
+def _native_order_rows(NDArray array, kwargs):
+    cdef size_t budget = 64 * 1024**2
+    cdef b2_sort_dtype kind
+    cdef int rc
+    cdef NDArray out
+    if not b2_sort_rows_available():
+        return None
+    with array._handle_lock:
+        dtype = array.dtype
+        meta = array.shape
+        if (len(meta) < 2 or not dtype.isnative or dtype.kind not in "biuf"
+                or dtype.itemsize not in (1, 2, 4, 8) or dtype == np.dtype("float16")
+                or array.schunk._has_postfilter or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or <size_t>array.array.sc.chunksize > budget
+                or meta[-1] > (budget - array.array.sc.chunksize) // (24 + dtype.itemsize)):
+            return None
+        kind = <b2_sort_dtype>_me_dtype_from_numpy_dtype(dtype)
+        out = blosc2.empty(meta, dtype=np.int64, **kwargs)
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2_sort_rows(array.array, kind, out.array, budget)
+            _nogil_exit()
+        else:
+            rc = b2_sort_rows(array.array, kind, out.array, budget)
+        _check_rc(rc, "Could not compute last-axis argsort")
+        return out
 
 
 def _native_order_indices(NDArray array, order, include_remaining, subset=None, size_t budget=64 * 1024**2):

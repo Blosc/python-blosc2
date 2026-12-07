@@ -7,6 +7,7 @@
 
 import itertools
 import math
+from importlib import import_module
 
 import numpy as np
 import pytest
@@ -703,6 +704,39 @@ def test_eye_dtype_and_empty(dtype):
         result = blosc2.eye(*shape, dtype=dtype, jit=False)
         assert result.dtype == np.dtype(dtype)
         np.testing.assert_array_equal(result[:], np.eye(*shape, dtype=dtype))
+
+
+@pytest.mark.parametrize("dtype", ["float16", ">f2", ">i4", "complex64", ">c16"])
+def test_extended_native_eye(dtype, tmp_path, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_extended_eye_available", lambda: False)():
+        pytest.skip("Requires the extended native diagonal constructor")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Diagonal used a Python callback or prepared generator")
+
+    monkeypatch.setattr(blosc2, "lazyudf", forbidden)
+    monkeypatch.setattr(import_module("blosc2.ndarray"), "_prepare_eye", forbidden)
+    path = tmp_path / "eye.b2nd"
+    result = blosc2.eye(17, 23, -3, dtype, chunks=(7, 9), blocks=(4, 5), urlpath=path, jit=False)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(blosc2.open(path)[:], np.eye(17, 23, -3, dtype))
+
+
+def test_native_last_axis_argsort(tmp_path, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_native_order_rows_available", lambda: False)():
+        pytest.skip("Requires the C row sort")
+    values = np.resize([5.0, np.nan, -0.0, 0.0, 5.0, 1.0, -3.0], (4, 9, 17))
+    expected = np.argsort(values, kind="stable")
+    source = blosc2.asarray(values, chunks=(2, 7, 9), blocks=(1, 3, 5))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Last-axis argsort used NumPy")
+
+    monkeypatch.setattr(np, "argsort", forbidden)
+    path = tmp_path / "indices.b2nd"
+    result = source.argsort(chunks=(1, 5, 6), blocks=(1, 2, 3), urlpath=path)
+    assert result.dtype == np.dtype("int64")
+    np.testing.assert_array_equal(blosc2.open(path)[:], expected)
 
 
 @pytest.mark.parametrize(

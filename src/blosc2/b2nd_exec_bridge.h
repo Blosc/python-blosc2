@@ -121,10 +121,12 @@ typedef struct {
 } b2_exec_output_view;
 
 #if defined(B2ND_AFFINE_API) && B2ND_AFFINE_API >= 2
+#define b2_extended_eye_available() (B2ND_AFFINE_API >= 3)
 #define b2_integer_affine_available() 1
 #define b2_integer_affine b2nd_integer_affine
 #define b2_eye b2nd_eye
 #else
+#define b2_extended_eye_available() 0
 #define b2_integer_affine_available() 0
 static int b2_integer_affine(b2nd_context_t *ctx, b2nd_array_t **a, int64_t start, int64_t step) { return -1; }
 static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1; }
@@ -135,6 +137,30 @@ static int b2_eye(b2nd_context_t *ctx, b2nd_array_t **a, int64_t k) { return -1;
 #else
 #define b2_repeat_available() 0
 #define b2_repeat_bytes(ctx, a, p, n) (-1)
+#endif
+
+#ifdef B2ND_MATMUL_INTEGER_API
+#define b2_matmul_integer_available() 1
+#define b2_matmul_integer b2nd_matmul_integer
+#else
+#define b2_matmul_integer_available() 0
+#define b2_matmul_integer(a, b, out) (-1)
+#endif
+
+#ifdef B2ND_RANDOM_PCG64_API
+#define b2_random_pcg64_available() 1
+#define b2_random_pcg64 b2nd_random_pcg64
+#else
+#define b2_random_pcg64_available() 0
+#define b2_random_pcg64(out, states, n) (-1)
+#endif
+
+#ifdef B2ND_GROUP_COUNTS_API
+#define b2_group_counts_available() 1
+#define b2_group_counts b2nd_group_counts
+#else
+#define b2_group_counts_available() 0
+#define b2_group_counts(k, v, live, g, c, cap, n, budget) (-1)
 #endif
 
 #ifdef B2ND_AFFINE_API
@@ -236,6 +262,13 @@ static int b2_sort_indices(b2nd_array_t *array, const size_t *offsets, const b2_
 #define b2_sort_text_available() b2nd_exec_available()
 #else
 #define b2_sort_text_available() 0
+#endif
+#ifdef B2ND_ARGSORT_ROWS_API
+#define b2_sort_rows_available() b2nd_exec_available()
+#define b2_sort_rows b2nd_argsort_rows
+#else
+#define b2_sort_rows_available() 0
+#define b2_sort_rows(array, dtype, out, budget) (-1)
 #endif
 #if B2ND_ARGSORT_API >= 4
 #define b2_sort_extended_available() b2nd_argsort_extended_available()

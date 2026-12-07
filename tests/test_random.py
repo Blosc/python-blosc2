@@ -116,13 +116,35 @@ def test_falls_back_to_serial_when_threads_unavailable(monkeypatch):
 
     monkeypatch.setattr(blosc2.random, "ThreadPoolExecutor", _NoThreadsExecutor)
     monkeypatch.setattr(blosc2, "nthreads", 8)
-    fallback = blosc2.random.default_rng(7).random((300, 300), chunks=(17, 23))[:]
+    fallback = blosc2.random.default_rng(7).normal(shape=(300, 300), chunks=(17, 23))[:]
 
     # nthreads=1 takes the serial fast path directly, never touching
     # ThreadPoolExecutor, so this is a trustworthy baseline despite the patch above.
     monkeypatch.setattr(blosc2, "nthreads", 1)
-    serial = blosc2.random.default_rng(7).random((300, 300), chunks=(17, 23))[:]
+    serial = blosc2.random.default_rng(7).normal(shape=(300, 300), chunks=(17, 23))[:]
     np.testing.assert_array_equal(fallback, serial)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_random_matches_seeded_chunk_streams(dtype, tmp_path, monkeypatch):
+    if not getattr(blosc2.blosc2_ext, "_random_pcg64_available", lambda: False)():
+        pytest.skip("Requires the C PCG64 writer")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("PCG64 draw used the Python worker pool")
+
+    monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    monkeypatch.setattr(blosc2, "nthreads", 4)
+    rng = blosc2.random.default_rng(12345)
+    seeds = np.random.SeedSequence(12345)
+    for call, chunks in enumerate(((3, 5), (4, 3))):
+        path = tmp_path / f"random-{call}.b2nd"
+        result = rng.random((7, 9), dtype=dtype, chunks=chunks, urlpath=path)
+        expected = np.empty(result.shape, dtype=dtype)
+        child_seeds = seeds.spawn(1)[0].spawn(result.schunk.nchunks)
+        for key, child in zip(blosc2.random._chunk_slices(result), child_seeds, strict=True):
+            expected[key] = np.random.default_rng(child).random(expected[key].shape, dtype=dtype)
+        np.testing.assert_array_equal(blosc2.open(path)[:], expected)
 
 
 _DIST_CASES = {

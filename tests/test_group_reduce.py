@@ -18,6 +18,28 @@ def test_group_reduce_size_and_sum_integer_keys():
     np.testing.assert_array_equal(sums, np.array([4, 90]))
 
 
+def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tmp_path):
+    if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
+        pytest.skip("Requires the C grouped-count executor")
+    keys = blosc2.asarray(
+        np.resize(np.array([65535, 3, 65535, 7, 3], dtype=np.uint16), 5000),
+        chunks=(71,),
+        urlpath=tmp_path / "keys.b2nd",
+    )
+    values = blosc2.asarray(np.resize([4.0, np.nan, np.nan, 5.0, np.nan], 5000), chunks=(59,))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Grouped count materialized its input")
+
+    monkeypatch.setattr(blosc2.NDArray, "__array__", forbidden, raising=False)
+    for op, expected in (("size", [2000, 1000, 2000]), ("count", [0, 1000, 1000])):
+        groups, counts = blosc2.group_reduce(keys, values, op=op)
+        assert groups.dtype == np.dtype("uint16")
+        assert counts.dtype == np.dtype("int64")
+        np.testing.assert_array_equal(groups, [3, 7, 65535])
+        np.testing.assert_array_equal(counts, expected)
+
+
 def test_int_keys_float_aggs_with_nan_values():
     keys = np.array([0, 1, 0, 1, 2], dtype=np.uint16)
     values = np.array([1.0, np.nan, 3.0, np.nan, 10.0])

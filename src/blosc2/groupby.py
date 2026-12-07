@@ -22,6 +22,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
+import blosc2
+
 from blosc2.ctable_nulls import is_nan_sentinel, sentinel_mask
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
 from blosc2.schema import DictionarySpec, NDArraySpec, SchemaSpec, float64, int64
@@ -539,6 +541,7 @@ class CTableGroupBy:
         mask_null = self._mask_null_columns(specs)
         if not use_arg_positions and not mask_null:
             for attempt in (
+                self._try_native_size,
                 self._try_execute_cython_dense_int_key,
                 self._try_execute_cython_two_int_key_hash,
                 self._try_execute_cython_i32_f64_sum,
@@ -559,6 +562,31 @@ class CTableGroupBy:
         if not use_arg_positions and not mask_null:
             return self._try_execute_cython_float_hash(specs)
         return None
+
+    def _try_native_size(self, specs):
+        if len(self.keys) != 1 or len(specs) != 1 or specs[0].op != "size" or self.sort is False:
+            return None
+        native = getattr(blosc2.blosc2_ext, "_group_counts", None)
+        if native is None:
+            return None
+        name = self.keys[0]
+        keys = self.table._cols[name]
+        if (
+            type(keys) is not blosc2.NDArray
+            or keys.dtype not in (np.dtype("uint8"), np.dtype("uint16"))
+            or getattr(self.table._schema.columns_by_name[name].spec, "null_value", None) is not None
+        ):
+            return None
+        live = self.table._valid_rows
+        if type(live) is not blosc2.NDArray or live.shape != keys.shape or live.dtype != np.dtype("bool"):
+            return None
+        grouped = native(keys, live=live)
+        if grouped is None:
+            return None
+        groups, counts = grouped
+        output = specs[0].output_col
+        rows = [{name: int(key), output: int(count)} for key, count in zip(groups, counts, strict=True)]
+        return self._build_result(rows, specs)
 
     def _execute_with_result_target(self, specs: list[_AggSpec]):
         use_arg_positions = any(s.op in {"argmin", "argmax"} for s in specs)
@@ -2457,6 +2485,24 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
     """
     if op not in {"size", "count", "sum", "mean", "min", "max"}:
         raise ValueError(f"unsupported group_reduce operation {op!r}")
+
+    if (
+        type(keys) is blosc2.NDArray
+        and keys.ndim == 1
+        and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
+        and (keys.urlpath is not None or keys.nbytes > 32 * 1024**2)
+        and (
+            op == "size"
+            or op == "count"
+            and type(values) is blosc2.NDArray
+            and values.shape == keys.shape
+            and values.dtype in (np.dtype("float32"), np.dtype("float64"))
+        )
+        and (native := getattr(blosc2.blosc2_ext, "_group_counts", None)) is not None
+    ):
+        grouped = native(keys, None if op == "size" else values)
+        if grouped is not None:
+            return grouped
 
     keys_arr = np.asarray(keys)
     if keys_arr.ndim != 1:

@@ -7005,6 +7005,86 @@ def reads_need_python(NDArray array):
     """_reads_need_python() for the routing gates in Python (matmul, native graphs)."""
     return _reads_need_python(array.array.sc)
 
+
+def _matmul_integer_available():
+    return bool(b2_matmul_integer_available())
+
+
+def _matmul_integer(NDArray left, NDArray right, NDArray out):
+    cdef int rc
+    with HandleLocks((left, right, out)):
+        if (not b2_matmul_integer_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or any(array.schunk._has_postfilter for array in (left, right, out))
+                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
+            return False
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2_matmul_integer(left.array, right.array, out.array)
+            _nogil_exit()
+        else:
+            rc = b2_matmul_integer(left.array, right.array, out.array)
+        _check_rc(rc, "Could not compute integer matrix product")
+        return True
+
+
+def _random_pcg64_available():
+    return bool(b2_random_pcg64_available())
+
+
+def _random_pcg64(NDArray out, np.ndarray states):
+    if states.dtype != np.dtype("uint64") or states.ndim != 2 or states.shape[1] != 4 or not (
+        states.flags.c_contiguous and states.flags.aligned
+    ):
+        raise ValueError("PCG64 state must contain four uint64 words per chunk")
+    cdef const uint64_t *words = <const uint64_t *>states.data
+    cdef size_t count = states.shape[0]
+    cdef int rc
+    with out._handle_lock:
+        if (not b2_random_pcg64_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or out.schunk._has_postfilter or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
+            return False
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2_random_pcg64(out.array, words, count)
+            _nogil_exit()
+        else:
+            rc = b2_random_pcg64(out.array, words, count)
+        _check_rc(rc, "Could not generate PCG64 samples")
+        return True
+
+
+def _group_counts_available():
+    return bool(b2_group_counts_available())
+
+
+def _group_counts(NDArray keys, NDArray values=None, NDArray live=None):
+    cdef size_t budget = 64 * 1024**2
+    cdef size_t capacity, n = 0
+    cdef b2nd_array_t *data = NULL if values is None else values.array
+    cdef b2nd_array_t *mask = NULL if live is None else live.array
+    cdef np.ndarray groups, counts
+    cdef int rc
+    arrays = tuple(array for array in (keys, values, live) if array is not None)
+    with HandleLocks(arrays):
+        if (not b2_group_counts_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or any(array.schunk._has_postfilter for array in arrays)
+                or sum(array.schunk.chunksize for array in arrays) > budget):
+            return None
+        capacity = min(keys.shape[0], 1 << (keys.dtype.itemsize * 8))
+        groups = np.empty(capacity, dtype=np.uint16)
+        counts = np.empty(capacity, dtype=np.int64)
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
+                                     capacity, &n, budget)
+            _nogil_exit()
+        else:
+            rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
+                                 capacity, &n, budget)
+        _check_rc(rc, "Could not compute grouped counts")
+        return groups[:n].astype(keys.dtype), counts[:n].copy()
+
+
 cdef _raise_miniexpr_error(blosc2_cparams *cparams):
     """Raise the first error that aux_miniexpr() recorded in a worker slot, if any, and clear them.
     Call it after each compression with miniexpr_prefilter: C-Blosc2 ignores the prefilter's return
@@ -9507,6 +9587,10 @@ def _affine_available():
 
 def _integer_affine_available():
     return bool(b2_integer_affine_available())
+
+
+def _extended_eye_available():
+    return bool(b2_extended_eye_available())
 
 
 def _affine(shape, chunks, blocks, dtype, start, step, *, diagonal=False, **kwargs):

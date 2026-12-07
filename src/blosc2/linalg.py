@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import builtins
 import math
+import os
 import sys
 import warnings
 from contextlib import nullcontext
@@ -30,6 +31,15 @@ except ImportError:
     threadpool_limits = None
 
 _MATMUL_CBLAS_THREAD_LIMIT_BLOCK_THRESHOLD = 192
+
+
+def _same_native_integer_inputs(x1, x2):
+    return (
+        type(x1) is type(x2) is blosc2.NDArray
+        and x1.dtype == x2.dtype
+        and x1.dtype.kind in "iu"
+        and x1.dtype.isnative
+    )
 
 
 def _matmul_chunked(
@@ -203,8 +213,21 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
     x1, x2 = blosc2.as_simpleproxy(x1, x2)
 
     # Validate matrix multiplication compatibility
+    if not x1.ndim or not x2.ndim:
+        raise ValueError("Arguments can't be scalars.")
     if x1.shape[builtins.max(-1, -len(x2.shape))] != x2.shape[builtins.max(-2, -len(x2.shape))]:
         raise ValueError("Shapes are not aligned for matrix multiplication.")
+
+    urlpath = kwargs.get("urlpath")
+    if urlpath is not None and os.path.exists(urlpath):
+        for operand in (x1, x2):
+            if (
+                isinstance(operand, blosc2.NDArray)
+                and operand.urlpath is not None
+                and os.path.exists(operand.urlpath)
+                and os.path.samefile(operand.urlpath, urlpath)
+            ):
+                raise ValueError("Matrix product destination aliases an input file.")
 
     # Promote 1D arrays to 2D if necessary
     x1_is_vector = False
@@ -245,7 +268,10 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
             finally:
                 if prefilter_set:
                     result.schunk.remove_prefilter("miniexpr")
-        else:
+        elif not (
+            _same_native_integer_inputs(x1, x2)
+            and getattr(blosc2.blosc2_ext, "_matmul_integer", lambda *args: False)(x1, x2, result)
+        ):
             _matmul_chunked(x1, x2, result, n, m, k)
 
     if x1_is_vector:
@@ -344,6 +370,15 @@ def tensordot(
 
     if np.any(x1shape[a_axes] != x2shape[b_axes]):
         raise ValueError("x1 and x2 must have same shapes along reduction dimensions")
+
+    if (
+        fast_path is None
+        and _same_native_integer_inputs(x1, x2)
+        and x1.ndim == x2.ndim == 2
+        and a_axes in ([1], [-1])
+        and b_axes in ([0], [-2])
+    ):
+        return matmul(x1, x2, **kwargs)
 
     result_shape = tuple(x1shape[a_keep]) + tuple(x2shape[b_keep])
     result = blosc2.zeros(result_shape, dtype=blosc2.result_type(x1, x2), **kwargs)
@@ -470,6 +505,9 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
 
     result_shape = np.broadcast_shapes(x1shape[a_keep], x2shape[b_keep])
     result = blosc2.zeros(result_shape, dtype=blosc2.result_type(x1, x2), **kwargs)
+    if fast_path is None and _same_native_integer_inputs(x1, x2):
+        # Multiplication and summation in the same integer width preserve the modular dot product.
+        return (x1 * x2).sum(axis=axis, dtype=result.dtype, out=result)
 
     res_chunks = [
         slice_to_chunktuple(s, c)

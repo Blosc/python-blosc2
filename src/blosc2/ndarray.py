@@ -7448,7 +7448,6 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         shapes localize the diagonal. Zero-only chunks retain their special
         zero representation; within diagonal chunks, zero-only blocks skip
         kernel evaluation on the native prefilter path.
-        WebAssembly uses the chunkwise NumPy callback.
 
     Returns
     -------
@@ -7485,7 +7484,25 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         return blosc2.empty(shape, dtype=dtype, **kwargs)
     if k >= shape[1] or k <= -shape[0]:
         return blosc2.zeros(shape, dtype=dtype, **kwargs)
+    direct_eye = (
+        _native_constructor_policy(execution)
+        and (dtype.kind in "biu" or dtype.kind == "f" and dtype.itemsize in (4, 8))
+        and dtype.isnative
+        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
+    )
     if (
+        not direct_eye
+        and _native_constructor_policy(execution)
+        and getattr(blosc2_ext, "_extended_eye_available", lambda: False)()
+    ):
+        direct_eye = (
+            dtype.kind in "biu"
+            or dtype.kind == "f"
+            and dtype.itemsize in (2, 4, 8)
+            or dtype.kind == "c"
+            and dtype.itemsize in (8, 16)
+        )
+    if not direct_eye and (
         dtype.kind not in "biufc"
         or (dtype.kind == "c" and dtype.itemsize not in (8, 16))
         or not dtype.isnative
@@ -7501,11 +7518,7 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         kwargs["chunks"] = tuple(builtins.min(1024, builtins.max(1, n)) for n in shape)
     if kwargs.get("blocks") is None:
         kwargs["blocks"] = tuple(builtins.min(128, c) for c in kwargs["chunks"])
-    if (
-        dtype.kind in "biuf"
-        and _native_constructor_policy(execution)
-        and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
-    ):
+    if direct_eye:
         storage = _check_ndarray_kwargs(**kwargs)
         chunks, blocks = compute_chunks_blocks(
             shape, storage.pop("chunks"), storage.pop("blocks"), dtype, **storage
@@ -8334,7 +8347,8 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
     index, the permutation is returned directly from that index in ascending
     stable order. Secondary keys refine ties after the primary indexed order.
     Without a matching ``full`` index, eligible numeric keys use a bounded
-    native stable sort. Other inputs use :func:`numpy.argsort`.
+    native stable sort. Plain multidimensional numeric arrays can use a native
+    last-axis sort. Other inputs use :func:`numpy.argsort`.
 
     The result is always a new array materialization. For persistent inputs,
     the returned permutation is in memory by default; pass storage kwargs such
@@ -8349,6 +8363,20 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
             return blosc2.asarray(ordered, **kwargs)
         if indexing.is_expression_order(array, order):
             raise ValueError("expression order requires a matching full expression index")
+
+        rows = getattr(blosc2_ext, "_native_order_rows", None)
+        path = kwargs.get("urlpath")
+        if (
+            rows is not None
+            and array.ndim > 1
+            and order is None
+            and "dtype" not in kwargs
+            and (path is not None or array.size * np.dtype("int64").itemsize > _CHUNKWISE_MAX_NBYTES)
+            and (path is None or not os.path.exists(path))
+        ):
+            ordered = rows(array, kwargs)
+            if ordered is not None:
+                return ordered
 
         native = getattr(blosc2_ext, "_native_order_indices", None)
         if native is not None:

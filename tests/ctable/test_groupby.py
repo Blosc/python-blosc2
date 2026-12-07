@@ -14,6 +14,27 @@ import pytest
 import blosc2
 from blosc2 import CTable
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
+from blosc2.groupby import CTableGroupBy
+
+
+def test_native_group_size_uses_live_rows(monkeypatch, tmp_path):
+    if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
+        pytest.skip("Requires the C grouped-count executor")
+
+    @dataclass
+    class Row:
+        key: int = blosc2.field(blosc2.uint16())
+
+    table = CTable(Row, new_data={"key": [1, 3, 5, 3, 65535]}, expected_size=12)
+    table.delete(0)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Group size used the compatibility dense-key loop")
+
+    monkeypatch.setattr(CTableGroupBy, "_try_execute_cython_dense_int_key", forbidden)
+    result = table.group_by("key").size(urlpath=tmp_path / "counts.b2d")
+    np.testing.assert_array_equal(result["key"][:], [3, 5, 65535])
+    np.testing.assert_array_equal(result["size"][:], [2, 1, 1])
 
 
 @dataclass

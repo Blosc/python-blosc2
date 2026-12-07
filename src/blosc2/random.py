@@ -73,9 +73,29 @@ class Generator:
         self._root = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
 
     def _fill_chunks(self, dst, method, args, kwargs, chunk_shape_of) -> blosc2.NDArray:
-        slices = list(_chunk_slices(dst))
         call_ss = self._root.spawn(1)[0]
-        chunk_streams = call_ss.spawn(len(slices))
+        chunk_streams = call_ss.spawn(dst.schunk.nchunks)
+        if (
+            method == "random"
+            and dst.ndim
+            and dst.schunk.chunksize <= 64 * 1024**2
+            and not (blosc2.ucodecs_registry or blosc2.ufilters_registry)
+            and getattr(blosc2.blosc2_ext, "_random_pcg64_available", lambda: False)()
+        ):
+            words = np.empty((len(chunk_streams), 4), dtype=np.uint64)
+            mask = (1 << 64) - 1
+            for i, seed in enumerate(chunk_streams):
+                generator = np.random.default_rng(seed).bit_generator
+                if type(generator) is not np.random.PCG64:
+                    break
+                state = generator.state["state"]
+                word, inc = state["state"], state["inc"]
+                words[i] = word & mask, word >> 64, inc & mask, inc >> 64
+            else:
+                if blosc2.blosc2_ext._random_pcg64(dst, words):
+                    return dst
+
+        slices = list(_chunk_slices(dst))
 
         def gen(i):
             rng = np.random.default_rng(chunk_streams[i])
