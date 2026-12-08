@@ -16,7 +16,7 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real and text keys, including filtered positions and temporary-file runs above the scratch budget | The measured single-key spill case is accepted. Adjacent byte and Unicode keys can be gathered in one bounded read, including fields wider than 128 code units. Half, temporal and complex keys use native stable projections, including opposite-endian fields and disk-backed runs. In-memory ordering can keep the GIL for WASM and Python-backed codecs or filters. Performance qualification remains open |
 | `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Fixed-width empty, uninit, zeros, ones, full, nans and their public like variants already delegate to C. Variable-length repeated UTF-8 fills build offsets and bytes in C. Prepared lazy ramps, configured eager ramps and numeric diagonals can materialize with the C generator writer. The native generator writer keeps the GIL for Python-backed codecs and filters and on WASM |
 | `blosc2.random.default_rng` and `Generator` methods | C produces and compresses eligible uniform PCG64 draws using the existing child seed states. Other methods draw values with NumPy. | Migrate other distributions and stateful operations with the existing stream compatibility contract. |
-| `matmul`, `tensordot`, `vecdot` and related linalg operations | C owns eligible compressed integer matrix products. Integer contractions can reuse matmul and mapped sum. | Complete C-owned planning, bounded storage, kernel dispatch and merging across the other supported contracts. |
+| `matmul`, `tensordot`, `vecdot` and related linalg operations | C owns eligible compressed integer matrix products and equal-dtype 2-D float32/64 products, including promoted vectors and resident/compressed combinations. Integer contractions can reuse matmul and mapped sum. | Batched floating, complex and mixed-dtype products, strided resident views, general contractions and wider qualification remain open. |
 | FFT family | `fft.py` functions currently raise `NotImplementedError` | Record as unsupported baseline API; no existing successful operation to migrate |
 | Menudet/DSL, LazyUDF | The C scheduler sizes eligible borrowed maps. Other typed and legacy paths still use Python partitioning or the optional JS backend. | Complete scheduling and settle the remaining backend contracts. |
 | CTable computed/nullable columns and containers | Feed expression routes and specialized container implementations | Follow nested callers, null masks, query/index pushdown and output ownership; family audit remains open |
@@ -372,7 +372,7 @@ compatibility execution.
 | Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes. Stripes larger than the budget can still require repeated decoding. |
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
-| Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | Floating, complex, mixed dtype and resident matmul, and general contractions and packing. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
+| Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | The later float32/64 batch covers equal-dtype 2-D resident/compressed products and promoted vectors. Batched floating, complex and mixed dtype matmul, strided resident inputs, and general contractions remain open. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
 | Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in N-D, including clevel zero, padded blocks and partial edge chunks. Unsupported prefilter configurations and other native samplers generate independent chunks concurrently, packing valid logical samples into blocked storage. Their two worker buffers share a 64 MiB limit. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, scalar outputs, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
 | Group reductions and tables | Native uint8/uint16 grouped size/count and float64 sum/mean use bounded compressed reads for eligible persistent or large inputs. Sum/mean reads can run concurrently before an ordered fold. Small resident `group_reduce` calls use resident kernels. Eligible single-key CTable size/sum/mean passes its live-row mask and preserves value NaN policy. | Generic keys and aggregation states, nullable key or value sidecars, unsorted sum/mean dispatch, and broader performance qualification. |
@@ -676,3 +676,59 @@ passed 214 tests, including all random tests, installed-package doctests and
 the multiprocessing store case, with two skips. No product fix was needed.
 The reproducible [benchmark summary](../bench/compute-migration/README.md)
 retains the performance observations and macOS calibration limitations.
+
+
+## Float32/64 GEMM and GEMV batch
+
+Tasks 1–5 of the scoped linear algebra batch now cover both precisions.
+C-Blosc2 `93bac60d1ebd6403ac1df903990cdbd9d9feea2d` adds the installed
+`b2nd_matmul.h` API. Eligible equal-dtype 2-D products, promoted matrix-vector,
+vector-matrix and vector dot products submit one C-owned request. Resident,
+compressed and mixed operands use bounded native panel reads. Independent
+chunk/block grids and padded output chunks are supported. C owns job sizing,
+accumulation and complete chunk compression/publication. Both vector directions
+use GEMV kernels. Execution reports expose effective backend, workers, kernel
+calls, decode/gather volume and accounted scratch.
+
+The existing Accelerate/LP64 CBLAS backend code moved into C-Blosc2. Standalone
+clients can initialize it without NumPy discovery. A portable C kernel remains
+available. Accelerate/MKL thread-local limits are restored on return. OpenBLAS
+without a local limiter uses one outer job when its configured pool fits the
+allowance; unknown or oversized pools use the portable kernel. The combined
+64 MiB executor budget excludes codec internals. No full-size operand temporary
+is required. Source contexts are preserved and Python holds the input/output
+handle locks. Registered Python codec/filter operands retain compatibility
+execution. Native read/execution errors propagate without Python replay.
+
+Accumulation stays in the input precision; changed panel boundaries or BLAS
+kernels can change low-order bits. The C API does not promise bitwise NumPy
+agreement or NumPy-specific floating exception warning parity. Batched/mixed
+dtype products, strided resident inputs, general contractions and the wider
+family cleanup remain open. MiniExpr remains at `fee26deb`; this batch needs no
+new numerical primitives there.
+
+The standalone installed-header client and ASan/UBSan client pass on macOS
+arm64, including a 300000-byte scratch budget that forces streaming vector
+reads. Sanitizer qualification exposed unaligned repeated-value source loads
+in the existing decoder; those loads now use memcpy. Representative public
+bindings cover all resident/compressed combinations, both precisions, vector
+shapes, `@` and NumPy dispatch, rebinding, shared frame reads and errors without
+replay. Platform-wide and formal performance-gate qualification remain open.
+
+Local performance observations use baseline Python `025d5a05` and native
+`2adac0d7`, 12 randomized paired process blocks per case, three warmups and
+nine public calls per observation. Both arms use eight workers, LZ4 level 1
+with shuffle, and seeded normally distributed inputs. All ten observed median
+latencies improve. These are scoped macOS observations, not the calibrated
+32-block release gates or measurements against standalone NumPy. Reproduce
+with `bench/compute-migration/linalg.py`; raw samples stay outside the repo.
+
+
+Final local qualification uses native `3bc47867` (the implementation above plus
+portable BLAS initialization mutexes) and unchanged MiniExpr `fee26deb`.
+The rebuilt Codeberg editable installation passes 13,625 default tests with
+165 skips. Installed-header C and ASan/UBSan clients pass. The Python build now
+fetches its new native pin from Codeberg, where it is published. Codeberg HTTPS
+negotiation timed out from this host; local builds used the exact local source
+overrides. The GitHub mirror was not updated. Windows, Linux, WASM and formal
+release-gate qualification were not rerun for this batch.

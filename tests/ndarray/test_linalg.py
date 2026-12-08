@@ -155,7 +155,8 @@ def test_matmul_uses_fast_path_for_supported_2d(monkeypatch, dtype):
             c = blosc2.matmul(a, b, chunks=(200, 200), blocks=(100, 100))
             expected = np.matmul(a[:], b[:])
 
-        assert calls == [((400, 400), (400, 400), (400, 400), np.dtype(dtype))]
+        assert calls == []
+        assert c._native_execution_report["route"] == "native-gemm"
         np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
     finally:
         _toggle_miniexpr(old_flag)
@@ -175,7 +176,8 @@ def test_matmul_fast_path_many_inner_blocks(monkeypatch, dtype):
             c = blosc2.matmul(a, b, chunks=(128, 128), blocks=(64, 64))
             expected = np.matmul(a[:], b[:])
 
-        assert calls == [((256, 256), (256, 384), (384, 256), np.dtype(dtype))]
+        assert calls == []
+        assert c._native_execution_report["route"] == "native-gemm"
         np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
     finally:
         _toggle_miniexpr(old_flag)
@@ -311,6 +313,7 @@ def test_matmul_falls_back_for_dtype_mismatch(monkeypatch):
 
 
 def test_matmul_limits_blas_threads_for_cblas(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     old_flag = utils_mod.try_miniexpr
     calls = []
 
@@ -348,6 +351,7 @@ def test_matmul_limits_blas_threads_for_cblas(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_over_limit(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -375,6 +379,7 @@ def test_matmul_keeps_blas_threads_over_limit(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_on_darwin(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -401,6 +406,7 @@ def test_matmul_keeps_blas_threads_on_darwin(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_non_cblas(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -426,6 +432,7 @@ def test_matmul_keeps_blas_threads_non_cblas(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_no_tpctl(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     """Without threadpoolctl installed, the BLAS thread limit is left alone."""
     old_flag = utils_mod.try_miniexpr
     monkeypatch.setattr(blosc2_linalg, "threadpool_limits", None)
@@ -468,6 +475,7 @@ def test_matmul_complex_falls_back_to_chunked(monkeypatch, dtype):
 
 
 def test_matmul_fast_path_failure_falls_back(monkeypatch):
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
     old_flag = utils_mod.try_miniexpr
 
     def failing_set_pref_matmul(self, inputs, fp_accuracy):
@@ -610,7 +618,8 @@ def test_matmul_fast_path_multichunk(monkeypatch, mkn, achunks, bchunks, dtype, 
             c = blosc2.matmul(x1, x2, chunks=(achunks[0], bchunks[1]), blocks=(50, 50), cparams=cparams)
             expected = a @ b
 
-        assert calls == [(expected.shape, a.shape, b.shape, np.dtype(dtype))]
+        assert calls == []
+        assert c._native_execution_report["route"] == "native-gemm"
         np.testing.assert_array_equal(c[:], expected)
     finally:
         _toggle_miniexpr(old_flag)
@@ -653,7 +662,8 @@ def test_matmul_fast_path_ignores_padding(monkeypatch, mkn, chunks, dtype, nthre
             c = blosc2.matmul(x1, x2, chunks=chunks, blocks=(50, 50), cparams=cparams)
             expected = a @ b
 
-        assert calls == [(expected.shape, a.shape, b.shape, np.dtype(dtype))]
+        assert calls == []
+        assert c._native_execution_report["route"] == "native-gemm"
         np.testing.assert_array_equal(c[:], expected)
     finally:
         _toggle_miniexpr(old_flag)

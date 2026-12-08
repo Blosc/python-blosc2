@@ -236,3 +236,27 @@ normal or integer distributions. Windows was not requalified. Integrated
 wheel and local Pyodide checks are recorded in the
 [migration ledger](../../plans/compute-operation-ledger.md#n-d-pcg64-prefilters-enabled).
 Raw observations and test/build logs stay in temporary storage.
+
+
+### Float32/64 matrix products
+
+`linalg.py` measures public matmul latency, including allocation and compressed
+output writes. It supports `gemm`, `gemm-independent`, `gemm-resident`, `gemv`
+and `vecmat`, with `--dtype float32|float64`, `--threads`, `--repeat`, and
+`--data normal|quantized`. For example:
+
+```sh
+conda run -n blosc2 python bench/compute-migration/linalg.py --case gemv --dtype float64 --threads 8
+```
+
+GEMM uses 1024-square operands, 256-square output chunks and 64-square blocks.
+The independent-grid case uses left chunks `(192, 256)` and right chunks
+`(128, 224)`; the aligned case uses 256-square input chunks. GEMV uses a
+`(4096, 2048)` matrix and a 2048-vector; vecmat uses the transposed geometry.
+Matrix chunks are 512-square with 128-square blocks. Vector chunks/blocks are
+512/128 and output chunks/blocks are `(512, 1)/(128, 1)` or their transpose.
+The default data is seeded normal draws, codec LZ4 level 1 with shuffle.
+Run baseline and candidate in separate packages/processes, randomize arm order,
+and retain raw JSON outside the repository. The native execution report is
+included when available. Timings do not include initial input compression or
+result retrieval; correctness is checked after warmup.

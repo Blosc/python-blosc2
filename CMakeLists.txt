@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired native execution revision; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 2adac0d71244b797ff17bc0227f024308dc953c0)
+set(BLOSC2_BUNDLED_VERSION 3bc47867e0b9a7da869a7cb6ae76399c336e35d6)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -98,7 +98,6 @@ add_custom_command(
 
 # ...and add it to the target
 Python_add_library(blosc2_ext MODULE ${B2_SABI} WITH_SOABI blosc2_ext.c)
-target_sources(blosc2_ext PRIVATE src/blosc2/matmul_kernels.c)
 target_include_directories(blosc2_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2)
 if(UNIX)
   target_link_libraries(blosc2_ext PRIVATE ${CMAKE_DL_LIBS})
@@ -135,7 +134,7 @@ if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
   else()
     set(MINIEXPR_INSTALL_CORE ON)
   endif()
-  set(BLOSC2_BUNDLED_VERSION 2adac0d71244b797ff17bc0227f024308dc953c0)
+  set(BLOSC2_BUNDLED_VERSION 3bc47867e0b9a7da869a7cb6ae76399c336e35d6)
   set(B2_MINIEXPR_REVISION fee26debc86c143dd6671ada9fbdee95ea35eb57)
 else()
   message(FATAL_ERROR "Python-Blosc2 5.0 requires the shared C-Blosc2 core executor (B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON)")
@@ -278,15 +277,16 @@ else()
     set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
     include(FetchContent)
     FetchContent_Declare(blosc2
-        GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
+        GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
         GIT_TAG ${BLOSC2_BUNDLED_VERSION}
         # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../c-blosc2
     )
     FetchContent_MakeAvailable(blosc2)
     if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
-        if(NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h"
+        if(NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_matmul.h"
+           OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h"
            OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec_kernel.h")
-            message(FATAL_ERROR "Update C-Blosc2: public b2nd_exec.h and b2nd_exec_kernel.h are required when B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE is enabled")
+            message(FATAL_ERROR "Update C-Blosc2: public b2nd_matmul.h, b2nd_exec.h and b2nd_exec_kernel.h are required when B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE is enabled")
         endif()
         file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h" B2_PUBLIC_EXEC_API
             REGEX "^#define B2ND_EXEC_API_VERSION 1$")

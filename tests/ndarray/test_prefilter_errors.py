@@ -193,10 +193,9 @@ def _run_in_child(case, *args):
 def test_prefilter_error_raises(nthreads, releasegil):
     outcome = _run_in_child(broken_operand_case, "matmul", nthreads, releasegil)
     assert outcome["raised"] == "RuntimeError", outcome
-    # Matmul falls back to its chunked path, which then reads the broken chunk.
-    assert len(outcome["warnings"]) == 1, outcome
-    assert outcome["warnings"][0].startswith("RuntimeWarning: "), outcome
-    assert "falling back to chunked path" in outcome["warnings"][0], outcome
+    # The native executor propagates a read error without replaying the operation.
+    assert outcome["warnings"] == [], outcome
+    assert "Could not compute floating matrix product" in outcome["message"], outcome
 
 
 @pytest.mark.parametrize("nthreads", NTHREADS)

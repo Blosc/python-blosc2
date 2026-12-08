@@ -122,6 +122,11 @@ Use the inventory to set the exact public surface before implementing a family. 
 4. **Group reductions and tables.** Follow `group_reduce` and `CTable.group_by` through [groupby.py](../src/blosc2/groupby.py) and [groupby_ext.pyx](../src/blosc2/groupby_ext.pyx). Move strategy selection, key grouping, partial aggregation and merging behind the standalone C API. Trace computed and nullable columns, field expressions, filters and other container calls to their underlying executor. Reuse completed array paths. Validate null keys and values, group order, key dtypes, index pushdown and output ownership with direct C and public table cases.
 5. **FFT and remaining inventory entries.** Verify which [FFT entry points](../src/blosc2/fft.py) already succeed at the checkpoint. The ledger currently records stubs raising `NotImplementedError`; record those as unsupported baseline API. Implement delegation for any successful operation uncovered by the audit. Classify retrieval, Python iterator consumption such as `fromiter`, and object conversion separately. Trace any built-in numerical work invoked by those paths before closing them.
 
+The scoped float32/64 GEMM/GEMV tasks 1–5 are implemented for eligible 2-D
+products and promoted vectors, with resident, compressed and mixed operands.
+See the [float matrix batch](compute-operation-ledger.md#float3264-gemm-and-gemv-batch)
+for the exact API, thread/memory contracts and remaining linear algebra scope.
+
 ## 6. Remove superseded execution and qualify the cleaned wheel
 
 **Source audit.** Work backwards from every remaining Python worker pool, chunk loop, NumPy/NumExpr numerical fallback, Cython numerical helper, optional backend and feature switch. List its callers and cross-check them against the public-entry inventory from section 0. A shared helper can be removed once its last supported caller has moved or the helper has been narrowed to an agreed exception. Remove dead imports, switches, dependencies and build targets after this check. Repeat the search on the cleaned tree, including disabled and opt-in paths.

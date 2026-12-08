@@ -270,7 +270,8 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
 
     global try_miniexpr
 
-    if 0 not in result.shape + x1.shape + x2.shape:  # if any array is empty, return array of 0s
+    native_report = getattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)(x1, x2, result)
+    if native_report is None and 0 not in result.shape + x1.shape + x2.shape:
         if _matmul_can_use_fast_path(x1, x2, result, try_miniexpr):
             _matmul_prefilter(x1, x2, result, n, m, k)
         elif not (
@@ -283,6 +284,9 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
         result = result.squeeze(axis=-2)
     if x2_is_vector:
         result = result.squeeze(axis=-1)
+
+    if native_report is not None:
+        result._native_execution_report = native_report
 
     return result
 

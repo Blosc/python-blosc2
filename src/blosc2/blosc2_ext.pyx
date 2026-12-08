@@ -7006,6 +7006,78 @@ def reads_need_python(NDArray array):
     return _reads_need_python(array.array.sc)
 
 
+cdef extern from "b2nd_matmul.h":
+    ctypedef struct b2nd_matmul_source:
+        b2nd_array_t *array
+        const void *data
+        size_t nbytes
+        int64_t shape[2]
+        int32_t typesize
+    ctypedef struct b2nd_matmul_options:
+        size_t max_scratch_bytes
+        int16_t nthreads
+    ctypedef struct b2nd_matmul_report:
+        size_t tasks, workers, kernel_calls, decodes, decoded_bytes
+        size_t scratch_bytes, cache_bytes, gathered_bytes
+        int backend
+        c_bool gemv
+    int b2nd_matmul_float(const b2nd_matmul_source *, const b2nd_matmul_source *,
+                          b2nd_array_t *, const b2nd_matmul_options *, b2nd_matmul_report *) nogil
+
+
+def _matmul_float(left, right, NDArray out):
+    """One native request; None is a metadata-only admission decline."""
+    cdef b2nd_matmul_source sources[2]
+    cdef b2nd_matmul_report report
+    cdef b2nd_matmul_options options
+    cdef np.ndarray resident
+    cdef NDArray array
+    cdef int i, rc
+    memset(sources, 0, sizeof(sources))
+    memset(&options, 0, sizeof(options))
+    operands = tuple(op.src if type(op) is blosc2.SimpleProxy else op for op in (left, right))
+    arrays = tuple(op for op in operands if isinstance(op, NDArray)) + (out,)
+    with HandleLocks(arrays):
+        if (out.ndim != 2 or out.dtype not in (np.dtype("float32"), np.dtype("float64"))
+                or _reads_need_python(out.array.sc)
+                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
+            return None
+        for i, op in enumerate(operands):
+            if not isinstance(op, NDArray) and type(op) is not np.ndarray:
+                return None
+            if op.ndim != 2 or op.dtype != out.dtype:
+                return None
+            if isinstance(op, NDArray):
+                array = op
+                if _reads_need_python(array.array.sc) or array.schunk._has_postfilter:
+                    return None
+                sources[i].array = array.array
+            elif type(op) is np.ndarray and op.flags.c_contiguous and op.flags.aligned:
+                resident = op
+                sources[i].data = np.PyArray_DATA(resident)
+                sources[i].nbytes = resident.nbytes
+                sources[i].shape[0] = resident.shape[0]
+                sources[i].shape[1] = resident.shape[1]
+                sources[i].typesize = resident.itemsize
+            else:
+                return None
+        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2nd_matmul_float(&sources[0], &sources[1], out.array, &options, &report)
+            _nogil_exit()
+        else:
+            rc = b2nd_matmul_float(&sources[0], &sources[1], out.array, &options, &report)
+        if rc == 1:
+            return None
+        _check_rc(rc, "Could not compute floating matrix product")
+        return {"route": "native-gemv" if report.gemv else "native-gemm",
+                "tasks": report.tasks, "workers": report.workers,
+                "kernel_calls": report.kernel_calls, "decodes": report.decodes,
+                "decoded_bytes": report.decoded_bytes, "scratch_bytes": report.scratch_bytes,
+                "cache_bytes": report.cache_bytes, "gathered_bytes": report.gathered_bytes,
+                "backend": ("auto", "naive", "accelerate", "cblas")[report.backend]}
+
+
 def _matmul_integer_available():
     return bool(b2_matmul_integer_available())
 
