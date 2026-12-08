@@ -221,7 +221,7 @@ def test_native_integer_batched_matmul(dtype, tmp_path, monkeypatch):
     np.testing.assert_array_equal(a[:], left)
 
 
-def test_integer_contractions_reuse_native_routes(monkeypatch):
+def test_integer_contractions_reuse_native_routes(monkeypatch, automatic_native_runtime):
     if not getattr(blosc2_ext, "_matmul_integer_available", lambda: False)():
         pytest.skip("Requires the C integer contraction")
     left = np.arange(60, dtype=np.int8).reshape(5, 12)

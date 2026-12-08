@@ -7013,7 +7013,9 @@ def _matmul_integer_available():
 def _matmul_integer(NDArray left, NDArray right, NDArray out):
     cdef int rc
     with HandleLocks((left, right, out)):
-        if (not b2_matmul_integer_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+        if (not b2_matmul_integer_available()
+                or _reads_need_python(left.array.sc) or _reads_need_python(right.array.sc)
+                or _reads_need_python(out.array.sc)
                 or any(array.schunk._has_postfilter for array in (left, right, out))
                 or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
             return False
@@ -7049,7 +7051,7 @@ def _random_sample(NDArray out, np.ndarray states, int kind, double location, do
     cdef size_t count = states.shape[0]
     cdef int rc
     with out._handle_lock:
-        if (not b2_random_sample_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+        if (not b2_random_sample_available() or _reads_need_python(out.array.sc)
                 or (out.ndim != 1 and b2_random_sample_available() < 3) or out.schunk._has_postfilter
                 or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
             return False
@@ -7074,7 +7076,7 @@ def _random_pcg64(NDArray out, np.ndarray states):
     cdef size_t count = states.shape[0]
     cdef int rc
     with out._handle_lock:
-        if (not b2_random_pcg64_available() or blosc2.ucodecs_registry or blosc2.ufilters_registry
+        if (not b2_random_pcg64_available() or _reads_need_python(out.array.sc)
                 or out.schunk._has_postfilter or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
             return False
         if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
@@ -7118,7 +7120,9 @@ cdef _group_reduce_native(NDArray keys, NDArray values, NDArray live, int operat
                 or (values is not None and (values.shape != keys.shape or
                     values.dtype not in (np.dtype("float32"), np.dtype("float64"))))
                 or (live is not None and (live.shape != keys.shape or live.dtype != np.dtype("bool")))
-                or blosc2.ucodecs_registry or blosc2.ufilters_registry
+                or _reads_need_python(keys.array.sc)
+                or (values is not None and _reads_need_python(values.array.sc))
+                or (live is not None and _reads_need_python(live.array.sc))
                 or any(array.schunk._has_postfilter for array in arrays)
                 or sum(array.schunk.chunksize for array in arrays) > budget):
             return None

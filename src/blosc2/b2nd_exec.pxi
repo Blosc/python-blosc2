@@ -755,8 +755,7 @@ def _select_available():
 
 
 def _field_source_available():
-    return bool(b2_field_available() and b2_exec_available() and not blosc2.IS_WASM
-                and not blosc2.ucodecs_registry and not blosc2.ufilters_registry)
+    return bool(b2_field_available() and b2_exec_available() and not blosc2.IS_WASM)
 
 
 def _field_cache_available():
@@ -785,7 +784,8 @@ def _execute_selected_schedule(schedule, owners, selections, field=None):
                 continue
             owner = binding
             dtype, offset = (owner.dtype, 0) if field is None else owner.dtype.fields[field][:2]
-            if (not b2_field_available() or not _can_release_gil(owner.array.sc)
+            if (not b2_field_available() or blosc2.IS_WASM or owner.schunk._has_postfilter
+                    or _reads_need_python(owner.array.sc)
                     or owner.array.sc.chunksize > remaining or not dtype.isnative):
                 return None
             source = _TypedFieldSource()

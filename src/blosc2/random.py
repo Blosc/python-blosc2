@@ -121,7 +121,6 @@ class Generator:
             parameters is not None
             and dst.ndim
             and dst.schunk.chunksize <= 64 * 1024**2
-            and not (blosc2.ucodecs_registry or blosc2.ufilters_registry)
             and getattr(blosc2.blosc2_ext, "_random_pcg64_available", lambda: False)()
         ):
             words = np.empty((len(chunk_streams), 4), dtype=np.uint64)

@@ -63,7 +63,7 @@ def test_native_group_sum_mean_preserves_nulls_and_live_rows(monkeypatch, nullab
     for op in ("sum", "mean"):
         result = table.group_by("key").agg({"value": op})
         np.testing.assert_array_equal(result["key"][:], [3, 5, 65535])
-        expected = [4.0, 0.0 if op == "sum" else np.nan, 8.0] if nullable else [np.nan, np.nan, 8.0]
+        expected = [4.0, np.nan, 8.0] if nullable else [np.nan, np.nan, 8.0]
         np.testing.assert_array_equal(result[f"value_{op}"][:], expected)
 
 

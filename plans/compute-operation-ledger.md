@@ -549,7 +549,7 @@ unsupported ndindex compatibility path and have correctness coverage instead.
 
 The standalone C API aggregates float64 values by uint8/uint16 key, skipping
 or propagating NaNs as requested and excluding dead rows. All-NaN groups have
-sum zero and mean NaN when NaNs are null sentinels. Persistent or large public
+sum and mean NaN when NaNs are null sentinels. Persistent or large public
 arrays and eligible single-key CTable aggregations delegate to it. Small
 resident arrays, explicit unsorted requests, custom sentinels and null
 sidecars retain compatibility.

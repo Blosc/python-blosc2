@@ -179,6 +179,8 @@ def test_native_random_matches_seeded_chunk_streams(dtype, tmp_path, monkeypatch
         pytest.fail("PCG64 draw used the Python worker pool")
 
     monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
+    monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
     monkeypatch.setattr(blosc2, "nthreads", 4)
     rng = blosc2.random.default_rng(12345)
     seeds = np.random.SeedSequence(12345)
@@ -222,6 +224,8 @@ def test_native_distribution_matches_numpy_chunks(method, args, options, monkeyp
         pytest.fail("Native distribution used Python chunk scheduling")
 
     monkeypatch.setattr(blosc2.random, "_bounded_map", forbidden)
+    monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
+    monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
     monkeypatch.setattr(blosc2, "nthreads", 4)
     rng, reference = blosc2.random.default_rng(42), np.random.SeedSequence(42)
     for call in range(2):

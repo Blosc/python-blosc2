@@ -1238,7 +1238,9 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
     reason="requires current C scheduler",
 )
 @pytest.mark.parametrize("mixed", [False, True])
-def test_compressed_slice_skips_chunks_on_both_grids(mixed):
+def test_compressed_slice_skips_chunks_on_both_grids(mixed, monkeypatch):
+    monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
+    monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
     x = np.arange(360).reshape(18, 20)
     y = np.arange(20)
     a = blosc2.asarray(x, chunks=(5, 7), blocks=(3, 4))
@@ -1371,7 +1373,7 @@ def test_selected_mean_diagnostics_precede_output():
 
 
 @pytest.mark.parametrize("mask_kind", ["resident", "compressed", "expression"])
-def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch):
+def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch, automatic_native_runtime):
     import importlib
 
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
@@ -1401,7 +1403,7 @@ def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch):
     assert "source_chunk_decodes" in expr._native_execution_report
 
 
-def test_masked_selected_integer_mean_saturates_only_selected_lanes():
+def test_masked_selected_integer_mean_saturates_only_selected_lanes(automatic_native_runtime):
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
         pytest.skip("Requires reader-backed masks")
     values = np.array([[300.0, np.nan, 1.0, 1e30, -1e30], [np.inf, -np.inf, 127.0, 1.0, np.nan]])
@@ -1420,7 +1422,7 @@ def test_masked_selected_integer_mean_saturates_only_selected_lanes():
         np.testing.assert_array_equal(expr.mean(item=key, axis=1, dtype="int8", where=mask), [1.0, -64.0])
 
 
-def test_masked_selected_empty_group_diagnostics_precede_output():
+def test_masked_selected_empty_group_diagnostics_precede_output(automatic_native_runtime):
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
         pytest.skip("Requires reader-backed masks")
     values = np.arange(8, dtype=np.float64).reshape(2, 4)
@@ -1438,7 +1440,9 @@ def test_masked_selected_empty_group_diagnostics_precede_output():
 
 
 @pytest.mark.parametrize(("operation", "dtype"), [("var", "float32"), ("std", "float64")])
-def test_selected_moments_stage_masked_alias_outputs(operation, dtype, monkeypatch):
+def test_selected_moments_stage_masked_alias_outputs(
+    operation, dtype, monkeypatch, automatic_native_runtime
+):
     import importlib
 
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():

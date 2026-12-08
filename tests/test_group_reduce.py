@@ -19,6 +19,8 @@ def test_group_reduce_size_and_sum_integer_keys():
 
 
 def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tmp_path):
+    monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
+    monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
     monkeypatch.setattr("blosc2.groupby._MAX_RESIDENT_GROUP_BYTES", 0)
     if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
         pytest.skip("Requires the C grouped-count executor")
@@ -54,6 +56,8 @@ def test_small_resident_group_count_uses_resident_path(monkeypatch):
 
 
 def test_native_group_sum_mean_reads_independent_columns(monkeypatch, tmp_path):
+    monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
+    monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
     if not getattr(blosc2.blosc2_ext, "_group_sum_mean_available", lambda: False)():
         pytest.skip("Requires native grouped sums and means")
     keys = blosc2.asarray(
@@ -67,7 +71,7 @@ def test_native_group_sum_mean_reads_independent_columns(monkeypatch, tmp_path):
         pytest.fail("Grouped sum/mean materialized an input")
 
     monkeypatch.setattr(blosc2.NDArray, "__array__", forbidden, raising=False)
-    for op, expected in (("sum", [0.0, 100000.0, 80000.0]), ("mean", [np.nan, 5.0, 4.0])):
+    for op, expected in (("sum", [np.nan, 100000.0, 80000.0]), ("mean", [np.nan, 5.0, 4.0])):
         groups, result = blosc2.group_reduce(keys, values, op=op)
         np.testing.assert_array_equal(groups, np.array([3, 7, 255], dtype=np.uint8))
         assert result.dtype == np.dtype("float64")
