@@ -17,6 +17,7 @@ import json
 import math
 import pprint
 import sys
+import zipfile
 
 import numpy as np
 
@@ -161,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
         obj = blosc2.open(args.path)
     except OSError as exc:
         return _error(str(exc))
-    except RuntimeError:
+    except (RuntimeError, zipfile.BadZipFile):  # BadZipFile: a non-container .b2z/.b2d file
         return _error(f"cannot open {args.path!r}: not a valid Blosc2 container or not readable")
 
     try:

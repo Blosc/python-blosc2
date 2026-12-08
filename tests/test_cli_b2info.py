@@ -439,6 +439,19 @@ def test_error_not_a_container(capsys, tmp_path, kind):
     )
 
 
+@pytest.mark.parametrize("name", ["bad.b2z", "bad.b2d"])
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_error_non_container_store_file(capsys, tmp_path, name, extra):
+    path = tmp_path / name
+    path.write_bytes(b"not a container")
+    code, out, err = run(capsys, *extra, str(path))
+    assert code == 1
+    assert out == ""
+    assert err == (
+        f"b2info: error: cannot open {str(path)!r}: not a valid Blosc2 container or not readable\n"
+    )
+
+
 @dataclass
 class Row:
     id: int = blosc2.field(blosc2.int64())
