@@ -16,7 +16,7 @@ performance gates in [the migration plan](compute-migration.md) remain open.
 | `sort`, `argsort`, LazyExpr ordering | Index-assisted ordering, then stable C ordering for fixed-width real and text keys, including filtered positions and temporary-file runs above the scratch budget | The measured single-key spill case is accepted. Adjacent byte and Unicode keys can be gathered in one bounded read, including fields wider than 128 code units. Half, temporal and complex keys use native stable projections, including opposite-endian fields and disk-backed runs. In-memory ordering can keep the GIL for WASM and Python-backed codecs or filters. Performance qualification remains open |
 | `empty`, `zeros`, `ones`, `full`, `eye`, `arange`, `linspace`, like variants | Eager interpreter float and integer ramps use C affine construction. Native eye visits intersecting diagonal chunks and preserves special zeros elsewhere | Fixed-width empty, uninit, zeros, ones, full, nans and their public like variants already delegate to C. Variable-length repeated UTF-8 fills build offsets and bytes in C. Prepared lazy ramps, configured eager ramps and numeric diagonals can materialize with the C generator writer. The native generator writer keeps the GIL for Python-backed codecs and filters and on WASM |
 | `blosc2.random.default_rng` and `Generator` methods | C produces and compresses eligible uniform PCG64 draws using the existing child seed states. Other methods draw values with NumPy. | Migrate other distributions and stateful operations with the existing stream compatibility contract. |
-| `matmul`, `tensordot`, `vecdot` and related linalg operations | C owns eligible compressed integer matrix products and equal-dtype 2-D float32/64 products, including promoted vectors and resident/compressed combinations. Integer contractions can reuse matmul and mapped sum. | Batched floating, complex and mixed-dtype products, strided resident views, general contractions and wider qualification remain open. |
+| `matmul`, `tensordot`, `vecdot` and related linalg operations | C owns eligible compressed integer products and equal-dtype float32/64 matmul views, including leading batch broadcasting, strided resident inputs, promoted vectors and resident/compressed combinations. Floating vecdot and rank-2 one-axis tensordot reuse the view executor. | Complex/mixed dtypes, general contractions, custom storage/callback contracts and wider family closure remain open; see the second floating linalg batch below. |
 | FFT family | `fft.py` functions currently raise `NotImplementedError` | Record as unsupported baseline API; no existing successful operation to migrate |
 | Menudet/DSL, LazyUDF | The C scheduler sizes eligible borrowed maps. Other typed and legacy paths still use Python partitioning or the optional JS backend. | Complete scheduling and settle the remaining backend contracts. |
 | CTable computed/nullable columns and containers | Feed expression routes and specialized container implementations | Follow nested callers, null masks, query/index pushdown and output ownership; family audit remains open |
@@ -372,7 +372,7 @@ compatibility execution.
 | Elementwise evaluation and selection | Mixed compressed inputs and resident basic views can run in one C request. An inner chunk stripe is cached within the combined 64 MiB decoded-cache budget, including wide and reverse basic slices. | Remaining elementwise and WHERE fallback routes. Stripes larger than the budget can still require repeated decoding. |
 | Ordering | Plain real numeric NDArray argsort can write stable last-axis positions in bounded slabs for large outputs. Small results use resident ordering, including persistent destinations. The radix implementation skips invariant bytes before histogramming. Existing indexed, filtered, text and spill routes retain their policies. | Other multidimensional key contracts and broader large-output performance qualification. |
 | Constructors | Native C diagonals cover float16, complex64/128 and explicit byte order for eligible default or interpreter policy. | Remaining ramp and diagonal fallback routes for unsupported dtypes, insertion order, and compiler and storage policies. |
-| Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | The later float32/64 batch covers equal-dtype 2-D resident/compressed products and promoted vectors. Batched floating, complex and mixed dtype matmul, strided resident inputs, and general contractions remain open. Other successful linalg paths such as outer, diagonal and permute remain covered by their existing expression or layout adapters. |
+| Linear algebra | C owns batched equal-dtype compressed integer matmul, including broadcast batches, frame-backed inputs and independent grids. Compatible 2-D tensordot calls reuse matmul. Equal-width integer vecdot tries the mapped sum and retains its reduction fallback when native admission declines. | The second floating batch adds strided resident inputs, broadcast batches, promoted vectors, vecdot and compatible rank-2 contractions. Complex/mixed dtypes, general contractions and custom storage/callback paths remain open. Outer still uses the general tensordot loop; diagonal uses indexed retrieval, and permutation adapters still traverse layout chunks in Python. These adapters do not close the whole linalg family. |
 | Random generation | C owns eligible PCG64 draws for `random`, scalar-parameter `uniform`, 32/64-bit signed and unsigned `integers`, `normal`, and float32/64 `standard_normal`. Uniform `random` uses parallel block prefilters in N-D, including clevel zero, padded blocks and partial edge chunks. Unsupported prefilter configurations and other native samplers generate independent chunks concurrently, packing valid logical samples into blocked storage. Their two worker buffers share a 64 MiB limit. Python supplies NumPy SeedSequence child states and matches the installed NumPy's affine contraction policy. Seed, call order and chunk grid reproduce the previous samples independently of worker count. | Native seed derivation, scalar outputs, smaller integer dtypes, array-valued distribution parameters, unsupported compression settings, other distributions including binomial, permutations and mutating RNG calls. Float32 standard-normal draws with fewer chunks than compression workers retain the faster NumPy route. |
 | Menudet/DSL and LazyUDF | Eligible full-domain borrowed maps use C automatic tile sizing and a worker limit. The binding reuses specialization across worker limits and changed operand values. | Other logical partition, backend and artifact routes. Explicit Python UDF callbacks retain their callback contract. |
 | Group reductions and tables | Native uint8/uint16 grouped size/count and float64 sum/mean use bounded compressed reads for eligible persistent or large inputs. Sum/mean reads can run concurrently before an ordered fold. Small resident `group_reduce` calls use resident kernels. Eligible single-key CTable size/sum/mean passes its live-row mask and preserves value NaN policy. | Generic keys and aggregation states, nullable key or value sidecars, unsorted sum/mean dispatch, and broader performance qualification. |
@@ -732,3 +732,159 @@ published on Codeberg and GitHub. Python fetches it from GitHub because Codeberg
 HTTPS negotiation timed out from this host; local qualification builds used
 the exact local source overrides. Windows, Linux, WASM and formal release-gate
 qualification were not rerun for this batch.
+
+
+### Strided and batched float32/64 linalg batch
+
+The second scoped batch implements the execution and audit scope of tasks 1–6 for both precisions.
+Performance qualification has open gates below. C-Blosc2 `094a46e61158c850f2a64485b3cfcb366a40795d`
+adds the view API while preserving all original `B2ND_MATMUL_FLOAT_API` revision-1 structs and entry
+points. Python requires `B2ND_MATMUL_VIEWS_API` revision 1. MiniExpr remains unchanged at
+`fee26deb`.
+
+| Task | Implemented scope |
+|---|---|
+| Linux dispatch/thread ownership | On glibc Linux, a compatible shared OpenBLAS instance is loaded in a private linker namespace and fixed to one BLAS thread per native job. The existing NumPy provider is unchanged. Accelerate/MKL local policies still restore previous settings. Thread-control symbols are cached at initialization. The existing conservative portable fallback remains when thread ownership cannot be established. |
+| Resident views | Transposed/Fortran, reverse, gapped and broadcast byte strides are bounded by the actual owning allocation. Dense GEMM and contiguous vector dots use source buffers directly; other views use bounded panels. Long resident scalar dots partition the contraction across the allowed C workers, with an ordered input-precision fold and one BLAS thread per job. Unknown allocation extents decline before writes. Forged out-of-bounds views fail before reads. |
+| Batches | C broadcasts leading dimensions and owns all traversal, panel/job sizing, accumulation and complete chunk publication for equal-dtype floating matmul. Both vector directions use metadata-only promotion. Resident/compressed/mixed operands and independent grids are supported. |
+| Contractions | Floating vecdot submits one C request for broadcast groups and non-final contraction axes. Rank-2, one-axis tensordot uses view permutations rather than materialized transposes. Two NumPy vecdot operands preserve NumPy's result type, positive axes and the NumPy 1.26 compatibility helper's scalar contract. |
+| Qualification | Reproducible paired profiles, standalone installed-header requests, allocation-matched fixture replay, cold/warm timing and whole-process peak RSS are provided in `bench/compute-migration/linalg_views.py` and `.c`. Results and limits are recorded below. |
+| Compatibility audit | Surviving numerical helpers have live callers and are retained for the explicit contracts below. Route reports distinguish native execution from compatibility loops/prefilters. The wider linalg family is not marked migrated. |
+
+Persistent vector and scalar products now store the natural public shape; reopening no longer
+reveals temporary matrix axes. A destination that aliases an input file (including another
+filesystem name for it) is rejected before constructing/truncating output. Native errors propagate
+without compatibility replay. Input handles, decoder settings and registered callback contracts are
+preserved. The 64 MiB executor allowance bounds panels, output buffers, reader caches and executor
+metadata. Codec/backend allocations and runtime imports are represented by whole-process RSS rather
+than that scratch counter.
+
+Remaining compatibility calls are explicit:
+
+| Path | Live callers / remaining contract |
+|---|---|
+| `_matmul_chunked` | Matmul after native admission declines, and prefilter dispatch. Complex/mixed dtypes, unsupported owners/ranks and custom storage retain their supported route. |
+| `_matmul_can_use_fast_path`, `_matmul_prefilter`, `_matmul_fast_path_context` | Float compatibility requests with admitted legacy storage/grids; existing test overrides intentionally exercise these callers. Deleting these would break supported admission-decline paths. |
+| General tensordot loop | Higher-rank/multi-axis/zero-axis contractions, including outer, complex/mixed-dtype work, explicit compatibility overrides and unsupported storage. |
+| Vecdot loop / NumPy compatibility helper | Complex, mixed dtype, unsupported custom storage/owners and explicit `fast_path` overrides. Same-width integer mapped reductions retain their established route. |
+| Permutation/diagonal adapters | Permute/matrix-transpose still traverse layout chunks in Python; diagonal uses indexed retrieval. They remain outside this matrix executor cutover. |
+| Other linalg names | Cholesky, cross, det/eigen/solve/SVD, norms, powers/rank, inverse/pseudoinverse, QR/slogdet and trace still raise the baseline `NotImplementedError`. No new support is claimed. |
+
+Accumulation remains in the input precision. BLAS/layout/panel changes can change low bits; the API
+does not promise NumPy's exact reduction order or floating-warning diagnostics. Real MKL timing is
+unqualified on this arm64 host; the existing local-thread-control code is retained. The Linux
+OpenBLAS fixture verifies a shared four-thread pool is unchanged while the private provider runs one
+thread. A public NumPy process configured with twelve BLAS threads likewise keeps that configuration
+for one/eight-worker native calls.
+
+ The final matched editable macOS installation passes 13,681 tests with 165 skips. The independent
+Linux wheel passes 12,850 tests with 520 skips. Focused binding checks, installed new/old-header C
+clients and native ASan/UBSan checks cover both precisions, views, batched products, repeated long
+dots, empty reductions, persistent outputs and error propagation. Sanitizers also checked fixture
+ownership and overlapping/unaligned decoder copies. The latter use scalar-temporary memcpy rather
+than unaligned typed loads.
+
+Qualification compares baseline Python `791f7487` / C-Blosc2 `3bc47867` with Python `2bca5847` /
+C-Blosc2 `094a46e6`, with unchanged MiniExpr `fee26deb`. Both isolated wheels use the same local
+compiler, NumPy and provider per OS. The host is an Apple M4 Pro (12 cores), macOS 27.2, Apple clang
+21, Python 3.14.4 and NumPy 2.5.4. Linux uses the same machine's 12-vCPU Ubuntu 26.10 arm64 Lima
+guest, GCC 14.3 and LP64 pthread OpenBLAS 0.3.34. Host and guest measurements run sequentially
+without concurrent builds or tests.
+
+Each allowance (one/eight workers) starts in a separate process with provider limits set before
+NumPy import. The one-worker Accelerate path also sets its thread-local single-thread policy. This
+prevents a baseline NumPy pool from using more threads than the native allowance. Earlier
+default-pool observations remain in the external archive but are excluded from matched release
+gates. There are 32 randomized balanced paired process blocks, nine warm batches per observation, a
+separate baseline A/A control and 4,000 paired-median bootstrap samples. An upper 95% bound must fit
+5% for baseline medians at least 1 ms, or 25 microseconds below 1 ms. A noisy A/A control leaves
+that gate open even when candidate latency improves. Fresh-output allocation and publication are
+timed; imports, input preparation, reference checks and retrieval are excluded.
+
+ Implementation CI for Python `2bca5847` is green across all six desktop jobs (Linux x86/arm64,
+macOS, Windows, Python 3.12/3.14 and NumPy 1.26), plus
+[WebAssembly](https://github.com/Blosc/python-blosc2/actions/runs/48073291240). The [desktop
+matrix](https://github.com/Blosc/python-blosc2/actions/runs/48073291598) uses the pinned published
+native revision. Native `094a46e6` passes [CMake
+CI](https://github.com/Blosc/c-blosc2/actions/runs/48071688512) and [fuzz
+CI](https://github.com/Blosc/c-blosc2/actions/runs/48071688567). The subsequent qualification
+write-up changes documentation only.
+
+ Matched eight-worker public-call speedups below are the reciprocal of the median paired
+candidate/baseline ratio. They compare with the previous migration checkpoint, not standalone NumPy.
+Both precisions use the same element grids; float64 therefore uses twice the bytes. The eight-worker
+macOS GEMM estimates pool the original 32 blocks and a prespecified 32-block extension (64 pairs for
+A/A and A/B); other cases use 32 pairs.
+
+| Profile | macOS f32 | macOS f64 | Linux f32 | Linux f64 |
+|---|---:|---:|---:|---:|
+| Stored GEMM, 1024² | 1.22× | 0.96× | 2.17× | 2.22× |
+| Resident transposed GEMM, 512² | 3.83× | 1.68× | 0.94× | 0.87× |
+| Resident gapped GEMM, 512² | 2.21× | 1.38× | 1.10× | 0.92× |
+| Broadcast GEMM, 4 × 128² | 7.91× | 5.62× | 2.67× | 2.00× |
+| Broadcast GEMV, 4 × 64 × 128 | 166.42× | 155.87× | 501.18× | 431.50× |
+| Stored GEMV, 4096 × 2048 | 1.19× | 1.11× | 3.90× | 5.06× |
+| Stored vector-matrix, 2048 × 4096 | 1.20× | 1.08× | 5.48× | 6.29× |
+| Resident scalar dot, 1M | 3.09× | 2.77× | 0.64× | 0.76× |
+| Stored scalar dot, 1M | 1.37× | 1.56× | 0.92× | 0.83× |
+| Resident grouped dot, 128 × 2048 | 1.42× | 2.46× | 1.14× | 1.47× |
+| Stored rank-2 contraction, 512² | 2.15× | 1.78× | 1.16× | 0.97× |
+| Persistent GEMV | 1.13× | 1.11× | 3.76× | 4.83× |
+
+macOS: **51/60 gates pass both A/A and A/B**. A/A controls outside the budget:
+`batched-gemm/float64/1`, `batched-gemm/float32/8`, `gemv-reversed/float32/8`,
+`vecdot-stored/float32/8`, `gemm-transposed/float64/8`, `gemm-gapped/float64/8`,
+`batched-gemm/float64/8`, `batched-gemv/float64/8`, `gemv-reversed/float64/8`. A/B bounds outside
+the budget: none. Eight-worker float64 GEMM remains about 4% slower; its pooled upper ratio is
+1.0465, inside the 5% budget.
+
+Linux arm64: **40/60 gates pass both A/A and A/B**. A/A controls outside the budget:
+`batched-gemv/float32/8`, `gemv-reversed/float32/8`, `vecdot-stored/float32/8`,
+`gemv-reversed/float64/8`. A/B bounds outside the budget: `gemm/float32/1`,
+`gemm-independent/float32/1`, `gemm-transposed/float32/1`, `gemm-gapped/float32/1`,
+`vecdot-stored/float32/1`, `tensordot/float32/1`, `gemm/float64/1`, `gemm-independent/float64/1`,
+`gemm-transposed/float64/1`, `gemm-gapped/float64/1`, `vecdot-stored/float64/1`,
+`tensordot/float64/1`, `gemm-transposed/float32/8`, `vecdot-stored/float32/8`,
+`gemm-transposed/float64/8`, `gemm-gapped/float64/8`, `vecdot-stored/float64/8`.
+
+The main Linux one-worker regressions are square GEMM: float32: 24.064 → 29.704 ms (upper ratio
+1.2366); float64: 48.317 → 54.468 ms (upper ratio 1.1282). These are established-path regressions,
+not noisy-control exclusions. Performance qualification remains open; investigate provider/dispatch
+and view-reader overhead before closing the non-regression gate.
+
+The short Linux resident scalar dots are proportionally slower but stay within the 25-microsecond
+absolute budget. Passing a gate does not imply a speedup.
+
+Allocation-matched fixture replays below use three fresh processes per arm with randomized arm
+order. Each cell lists **baseline Python / current Python / standalone C**, except cold latency
+which lists current Python / C. These are resource observations, separate from the 32-pair gate.
+
+| Platform / float64 case, 8 workers | Warm ms | Cold ms, Python / C | Peak RSS MiB |
+|---|---:|---:|---:|
+| macOS / gemm | 7.687 / 8.155 / 5.507 | 6.837 / 5.157 | 401.7 / 444.3 / 152.8 |
+| macOS / gemv | 2.771 / 2.323 / 1.456 | 3.639 / 1.903 | 428.0 / 333.2 / 168.9 |
+| macOS / vecdot | 0.059 / 0.023 / 0.015 | 0.300 / 0.166 | 90.4 / 90.3 / 22.1 |
+| Linux arm64 / gemm | 17.774 / 8.079 / 7.966 | 9.156 / 26.809 | 154.8 / 180.1 / 130.5 |
+| Linux arm64 / gemv | 9.834 / 2.026 / 5.798 | 2.763 / 6.663 | 203.2 / 205.9 / 145.0 |
+| Linux arm64 / vecdot | 0.023 / 0.031 / 0.131 | 0.505 / 0.306 | 83.4 / 102.5 / 21.6 |
+
+macOS standalone C maximum reported scratch across all 60 fixtures: 58,775,936 bytes (64 MiB limit).
+Linux arm64 standalone C maximum reported scratch across all 60 fixtures: 58,775,904 bytes (64 MiB
+limit).
+
+All fixture replayers check numerical results before timing. Resident dense GEMM and contiguous
+scalar dots report no gathered operand bytes. Peak RSS includes imports, input construction,
+expected outputs, provider/codec workspaces and allocator retention; it is not the executor scratch
+limit. Raw paired blocks, controls, resource observations, wheel builds and logs remain outside the
+repository in `/private/tmp/b2-linalg-next` and the corresponding Lima workspace. Performance gates
+listed above remain open; the complete linalg family and real MKL timing remain unqualified.
+
+All 60 fixture reports per OS respect worker/BLAS thread allowances and the 64 MiB executor scratch
+limit. Native-route reports are present for admitted NDArray results. The Linux standalone C fixture
+is slower than the public candidate for GEMV and scalar dot despite matching reported work. These
+are whole-request process observations, not an isolated measurement of binding overhead; that
+difference remains to be investigated.
+
+Square GEMM increases whole-process peak RSS on both platforms despite staying within the executor
+scratch budget. This is included in the resource table and remains part of the performance
+follow-up.

@@ -122,10 +122,15 @@ Use the inventory to set the exact public surface before implementing a family. 
 4. **Group reductions and tables.** Follow `group_reduce` and `CTable.group_by` through [groupby.py](../src/blosc2/groupby.py) and [groupby_ext.pyx](../src/blosc2/groupby_ext.pyx). Move strategy selection, key grouping, partial aggregation and merging behind the standalone C API. Trace computed and nullable columns, field expressions, filters and other container calls to their underlying executor. Reuse completed array paths. Validate null keys and values, group order, key dtypes, index pushdown and output ownership with direct C and public table cases.
 5. **FFT and remaining inventory entries.** Verify which [FFT entry points](../src/blosc2/fft.py) already succeed at the checkpoint. The ledger currently records stubs raising `NotImplementedError`; record those as unsupported baseline API. Implement delegation for any successful operation uncovered by the audit. Classify retrieval, Python iterator consumption such as `fromiter`, and object conversion separately. Trace any built-in numerical work invoked by those paths before closing them.
 
-The scoped float32/64 GEMM/GEMV tasks 1–5 are implemented for eligible 2-D
-products and promoted vectors, with resident, compressed and mixed operands.
-See the [float matrix batch](compute-operation-ledger.md#float3264-gemm-and-gemv-batch)
-for the exact API, thread/memory contracts and remaining linear algebra scope.
+The second scoped float32/64 GEMM/GEMV batch implements tasks 1–6: strided
+resident views, leading batch broadcasting, metadata-only vector promotion,
+compatible vecdot/tensordot routes, Linux OpenBLAS thread ownership, qualification
+and compatibility audit. Resident, compressed and mixed storage are supported.
+See the [view and batch ledger](compute-operation-ledger.md#strided-and-batched-float3264-linalg-batch)
+for exact contracts, measured qualification limits and the remaining linalg
+scope. Performance qualification remains open for measured regressions and
+noisy controls. This does not close complex/mixed dtypes, general contractions
+or the whole family.
 
 ## 6. Remove superseded execution and qualify the cleaned wheel
 

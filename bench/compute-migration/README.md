@@ -267,9 +267,10 @@ result retrieval; correctness is checked after warmup.
 independent-grid GEMM, transposed/gapped resident GEMM, broadcast batches, both
 GEMV directions, reversed resident GEMV, scalar/grouped/stored vector dots,
 transposed compressed rank-2 contraction, small calls and persistent output.
-Inputs are seeded normal draws; storage uses LZ4 level 1, shuffle and auto split. Each
-observation includes public allocation and writes, after three warmups. Input
-preparation, correctness checks and result retrieval are outside warm timings.
+Inputs are seeded normal draws; storage uses LZ4 level 1, shuffle and auto
+split. Each observation includes public allocation and writes, after three
+warmups. Input preparation, correctness checks and result retrieval are outside
+warm timings.
 `cold_ns` records the first public call, excluding input preparation/imports.
 
 Use matched isolated installations with the same NumPy/provider, compiler and
@@ -289,9 +290,9 @@ python bench/compute-migration/linalg_views.py \
   --compare /baseline/bin/python /candidate/bin/python --output /tmp/linalg-ab.json
 ```
 
-The comparator balances arm order in 32 randomized process pairs per allowance. Each arm
-collects nine warm batches per observation by default (`--repeat` controls
-that count). It bootstraps paired median latency ratios and differences. The
+The comparator balances arm order in 32 randomized process pairs per
+allowance. Each arm collects nine warm batches per observation by default
+(`--repeat` controls that count). It bootstraps paired median latency ratios and differences. The
 predeclared budget is 5% for baseline medians of at least 1 ms, and 25 us for
 shorter calls. A candidate result only closes a gate when its A/A control also
 passes. Keep noisy controls and failed attempts in the external raw archive;
@@ -301,8 +302,10 @@ not a performance gate.
 For matching standalone C requests, export fixtures outside the repository:
 
 ```sh
-OPENBLAS_NUM_THREADS=8 VECLIB_MAXIMUM_THREADS=8 python \
-  bench/compute-migration/linalg_views.py --sample --threads 8 --export /tmp/linalg-views
+export OPENBLAS_NUM_THREADS=8 VECLIB_MAXIMUM_THREADS=8
+export OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 BLIS_NUM_THREADS=8
+python bench/compute-migration/linalg_views.py \
+  --sample --threads 8 --export /tmp/linalg-views
 cc -O2 -I/path/to/blosc2/include bench/compute-migration/linalg_views.c \
   -L/path/to/blosc2/lib -lblosc2 -Wl,-rpath,/path/to/blosc2/lib -lm -o /tmp/linalg-direct
 /tmp/linalg-direct /tmp/linalg-views/gemv-float64-8 8 9
@@ -312,11 +315,12 @@ python bench/compute-migration/linalg_views.py \
 
 The trusted local little-endian fixture format preserves exact owning bytes,
 allocation extents, offsets, byte strides, natural shapes, grids and expected
-results. Both replayers construct the same input storage and use the same codec, shuffle,
-auto-split, grid and thread settings. The C layout context is prepared once;
-both allocate a fresh output per request, and keep the previous output alive until its replacement
-is ready. Numerical checks run outside warm timings. Add `persistent` as the
-C client's final argument for a persistent fixture. On Linux set
+results. Both replayers construct the same input storage and use the same
+codec, shuffle, auto-split, grid and thread settings. The C layout context is
+prepared once; both allocate a fresh output per request and keep the previous
+output alive until its replacement is ready. Numerical checks run outside
+warm timings. Add `persistent` as the C client's final argument for a persistent
+fixture. On Linux set
 `B2ND_BENCH_BLAS` to the exact LP64 provider path used by Python. The C executable
 has no Python or numerical callbacks. Set the same provider limits before
 launching each replayer (including the baseline public installation); use a
@@ -331,3 +335,6 @@ codec internals and expected output, so it is distinct from executor-accounted
 scratch. Do not compare the full multi-case sampler's process peak with one
 C fixture. The installed-header and old-header clients additionally verify
 that the additive view API preserves the original public ABI.
+
+Recorded matched results and open performance gates are in the
+[operation ledger](../../plans/compute-operation-ledger.md#strided-and-batched-float3264-linalg-batch).
