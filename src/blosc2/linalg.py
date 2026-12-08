@@ -21,7 +21,6 @@ import numpy as np
 import blosc2
 
 from .utils import (
-    NUMPY_GE_2_0,
     get_intersecting_chunks,
     nptranspose,
     npvecdot,
@@ -537,7 +536,7 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
         result = np.empty(shape, dtype=x1.dtype)
         report = blosc2.blosc2_ext._matmul_float(x1, x2, result, vector_axis=axis)
         if report is not None:
-            return result[()] if not shape and NUMPY_GE_2_0 else result
+            return result[()] if not shape else result
         return npvecdot(x1, x2, axis=axis)
 
     # Makes a SimpleProxy if inputs are not blosc2 arrays
