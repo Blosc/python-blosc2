@@ -7007,12 +7007,16 @@ def reads_need_python(NDArray array):
 
 
 cdef extern from "b2nd_matmul.h":
-    ctypedef struct b2nd_matmul_source:
+    enum:
+        B2ND_MATMUL_MAX_DIM
+    ctypedef struct b2nd_matmul_view:
         b2nd_array_t *array
-        const void *data
-        size_t nbytes
-        int64_t shape[2]
+        void *data
+        size_t nbytes, offset
         int32_t typesize
+        int8_t ndim
+        int64_t shape[B2ND_MATMUL_MAX_DIM]
+        int64_t strides[B2ND_MATMUL_MAX_DIM]
     ctypedef struct b2nd_matmul_options:
         size_t max_scratch_bytes
         int16_t nthreads
@@ -7021,61 +7025,149 @@ cdef extern from "b2nd_matmul.h":
         size_t scratch_bytes, cache_bytes, gathered_bytes
         int backend
         c_bool gemv
-    int b2nd_matmul_float(const b2nd_matmul_source *, const b2nd_matmul_source *,
-                          b2nd_array_t *, const b2nd_matmul_options *, b2nd_matmul_report *) nogil
+    ctypedef struct b2nd_matmul_view_report:
+        b2nd_matmul_report execution
+        int blas_threads
+        c_bool isolated_blas
+    int b2nd_matmul_float_views(const b2nd_matmul_view *, const b2nd_matmul_view *,
+                               const b2nd_matmul_view *, const b2nd_matmul_options *,
+                               b2nd_matmul_view_report *) nogil
 
 
-def _matmul_float(left, right, NDArray out):
-    """One native request; None is a metadata-only admission decline."""
-    cdef b2nd_matmul_source sources[2]
-    cdef b2nd_matmul_report report
-    cdef b2nd_matmul_options options
-    cdef np.ndarray resident
+cdef object matmul_view_binding(object op, b2nd_matmul_view *view, object axes=None):
     cdef NDArray array
-    cdef int i, rc
-    memset(sources, 0, sizeof(sources))
+    cdef np.ndarray resident
+    cdef b2_exec_view bound
+    cdef int d
+    cdef object owner = op
+    memset(view, 0, sizeof(b2nd_matmul_view))
+    if isinstance(op, NDArray):
+        array = op
+        view.array = array.array
+        shape = tuple(op.shape)
+        strides = [op.dtype.itemsize] * len(shape)
+        for d in range(len(shape)-2, -1, -1):
+            strides[d] = strides[d+1] * shape[d+1]
+    else:
+        resident = op
+        owner = typed_view_binding(resident, &bound)
+        view.data = <void *>bound.base
+        view.nbytes = bound.capacity
+        view.offset = bound.offset
+        shape = tuple(op.shape)
+        strides = op.strides
+    order = range(len(shape)) if axes is None else tuple(int(a) % len(shape) for a in axes)
+    if sorted(order) != list(range(len(shape))):
+        raise ValueError("Invalid matrix view permutation")
+    view.ndim = len(shape)
+    view.typesize = op.dtype.itemsize
+    for d, axis in enumerate(order):
+        view.shape[d] = shape[axis]
+        view.strides[d] = strides[axis]
+    return owner
+
+
+def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape=None):
+    """One native request; None is a metadata-only admission decline."""
+    cdef b2nd_matmul_view sources[2], target
+    cdef b2nd_matmul_view_report report
+    cdef b2nd_matmul_options options
+    cdef NDArray array
+    cdef int i, d, rc, axis, rank
+    cdef int64_t length, stride
     memset(&options, 0, sizeof(options))
     operands = tuple(op.src if type(op) is blosc2.SimpleProxy else op for op in (left, right))
-    arrays = tuple(op for op in operands if isinstance(op, NDArray)) + (out,)
+    arrays = tuple(op for op in (*operands, out) if isinstance(op, NDArray))
+    owners = []
     with HandleLocks(arrays):
-        if (out.ndim != 2 or out.dtype not in (np.dtype("float32"), np.dtype("float64"))
-                or _reads_need_python(out.array.sc)
-                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
+        if out.dtype not in (np.dtype("float32"), np.dtype("float64")):
+            return None
+        if isinstance(out, NDArray):
+            array = out
+            if (_reads_need_python(array.array.sc)
+                    or _prefilter_runs_python(array.array.sc.storage.cparams.prefilter)):
+                return None
+        elif not isinstance(out, np.ndarray) or not out.flags.c_contiguous or not out.flags.writeable:
+            return None
+        if (out.ndim > B2ND_MAX_DIM or
+                out.ndim + (2 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM):
             return None
         for i, op in enumerate(operands):
-            if not isinstance(op, NDArray) and type(op) is not np.ndarray:
+            if not isinstance(op, (NDArray, np.ndarray)):
                 return None
-            if op.ndim != 2 or op.dtype != out.dtype:
+            if (op.dtype != out.dtype or not op.ndim or op.ndim > B2ND_MAX_DIM
+                    or op.ndim + (1 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM
+                    or (vector_axis is None and output_shape is None and op.ndim < 2)):
                 return None
             if isinstance(op, NDArray):
                 array = op
                 if _reads_need_python(array.array.sc) or array.schunk._has_postfilter:
                     return None
-                sources[i].array = array.array
-            elif type(op) is np.ndarray and op.flags.c_contiguous and op.flags.aligned:
-                resident = op
-                sources[i].data = np.PyArray_DATA(resident)
-                sources[i].nbytes = resident.nbytes
-                sources[i].shape[0] = resident.shape[0]
-                sources[i].shape[1] = resident.shape[1]
-                sources[i].typesize = resident.itemsize
-            else:
+            order = None if axes is None else axes[i]
+            try:
+                owners.append(matmul_view_binding(op, &sources[i], order))
+            except ValueError as exc:
+                if str(exc) == "Typed buffer allocation extent is unknown":
+                    return None
+                raise
+            if vector_axis is not None:
+                rank = sources[i].ndim
+                axis = vector_axis + rank if vector_axis < 0 else vector_axis
+                if axis < 0 or axis >= rank:
+                    raise ValueError("Invalid vector axis")
+                length = sources[i].shape[axis]
+                stride = sources[i].strides[axis]
+                for d in range(axis, rank-1):
+                    sources[i].shape[d] = sources[i].shape[d+1]
+                    sources[i].strides[d] = sources[i].strides[d+1]
+                sources[i].ndim = rank+1
+                sources[i].shape[rank-1] = 1 if i == 0 else length
+                sources[i].shape[rank] = length if i == 0 else 1
+                sources[i].strides[rank-1] = 0 if i == 0 else stride
+                sources[i].strides[rank] = stride if i == 0 else 0
+            elif op.ndim == 1:
+                length = sources[i].shape[0]
+                stride = sources[i].strides[0]
+                sources[i].ndim = 2
+                sources[i].shape[0] = 1 if i == 0 else length
+                sources[i].shape[1] = length if i == 0 else 1
+                sources[i].strides[0] = 0 if i == 0 else stride
+                sources[i].strides[1] = stride if i == 0 else 0
+        owners.append(matmul_view_binding(out, &target))
+        if output_shape is not None:
+            if len(output_shape) > B2ND_MATMUL_MAX_DIM:
                 return None
+            target.ndim = len(output_shape)
+            stride = target.typesize
+            for d in range(target.ndim-1, -1, -1):
+                target.shape[d] = output_shape[d]
+                target.strides[d] = stride
+                stride *= output_shape[d]
+        if vector_axis is not None:
+            target.shape[target.ndim] = 1
+            target.shape[target.ndim+1] = 1
+            target.strides[target.ndim] = target.typesize
+            target.strides[target.ndim+1] = target.typesize
+            target.ndim += 2
         if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
             with nogil:
-                rc = b2nd_matmul_float(&sources[0], &sources[1], out.array, &options, &report)
+                rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
             _nogil_exit()
         else:
-            rc = b2nd_matmul_float(&sources[0], &sources[1], out.array, &options, &report)
+            rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
         if rc == 1:
             return None
         _check_rc(rc, "Could not compute floating matrix product")
-        return {"route": "native-gemv" if report.gemv else "native-gemm",
-                "tasks": report.tasks, "workers": report.workers,
-                "kernel_calls": report.kernel_calls, "decodes": report.decodes,
-                "decoded_bytes": report.decoded_bytes, "scratch_bytes": report.scratch_bytes,
-                "cache_bytes": report.cache_bytes, "gathered_bytes": report.gathered_bytes,
-                "backend": ("auto", "naive", "accelerate", "cblas")[report.backend]}
+        return {"route": "native-vecdot" if vector_axis is not None else
+                "native-gemv" if report.execution.gemv else "native-gemm",
+                "tasks": report.execution.tasks, "workers": report.execution.workers,
+                "kernel_calls": report.execution.kernel_calls, "decodes": report.execution.decodes,
+                "decoded_bytes": report.execution.decoded_bytes,
+                "scratch_bytes": report.execution.scratch_bytes,
+                "cache_bytes": report.execution.cache_bytes,
+                "gathered_bytes": report.execution.gathered_bytes,
+                "blas_threads": report.blas_threads, "isolated_blas": bool(report.isolated_blas),
+                "backend": ("auto", "naive", "accelerate", "cblas")[report.execution.backend]}
 
 
 def _matmul_integer_available():

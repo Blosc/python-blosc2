@@ -313,7 +313,7 @@ def test_matmul_falls_back_for_dtype_mismatch(monkeypatch):
 
 
 def test_matmul_limits_blas_threads_for_cblas(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     old_flag = utils_mod.try_miniexpr
     calls = []
 
@@ -351,7 +351,7 @@ def test_matmul_limits_blas_threads_for_cblas(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_over_limit(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -379,7 +379,7 @@ def test_matmul_keeps_blas_threads_over_limit(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_on_darwin(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -406,7 +406,7 @@ def test_matmul_keeps_blas_threads_on_darwin(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_non_cblas(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     old_flag = utils_mod.try_miniexpr
 
     def unexpected_threadpool_limits(*args, **kwargs):
@@ -432,7 +432,7 @@ def test_matmul_keeps_blas_threads_non_cblas(monkeypatch):
 
 
 def test_matmul_keeps_blas_threads_no_tpctl(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     """Without threadpoolctl installed, the BLAS thread limit is left alone."""
     old_flag = utils_mod.try_miniexpr
     monkeypatch.setattr(blosc2_linalg, "threadpool_limits", None)
@@ -475,7 +475,7 @@ def test_matmul_complex_falls_back_to_chunked(monkeypatch, dtype):
 
 
 def test_matmul_fast_path_failure_falls_back(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args: None)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     old_flag = utils_mod.try_miniexpr
 
     def failing_set_pref_matmul(self, inputs, fp_accuracy):

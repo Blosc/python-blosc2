@@ -56,7 +56,7 @@ def test_native_matmul_rebinds_and_preserves_input_context(dtype):
 def test_native_matmul_error_does_not_replay(monkeypatch):
     a = blosc2.ones((3, 3), dtype=np.float64)
 
-    def failed(*args):
+    def failed(*args, **kwargs):
         raise RuntimeError("native execution failed after writing")
 
     def forbidden(*args, **kwargs):
@@ -80,7 +80,8 @@ def test_native_matmul_nonfinite(dtype):
 def test_native_matmul_declines_unsupported_sources():
     out = blosc2.zeros((3, 3), dtype=np.float64)
     a = np.ones((3, 6), dtype=np.float64)[:, ::2]
-    assert blosc2.blosc2_ext._matmul_float(a, a, out) is None
+    assert blosc2.blosc2_ext._matmul_float(a, a, out)["route"] == "native-gemm"
+    np.testing.assert_array_equal(out[:], np.full((3, 3), 3.0))
     a = blosc2.ones((3, 3), dtype=np.float32)
     assert blosc2.blosc2_ext._matmul_float(a, a, out) is None
 
@@ -111,3 +112,186 @@ def test_native_matmul_declines_custom_proxy_without_ndim():
 
     result = blosc2.matmul(Source(), blosc2.ones((3, 3), dtype=np.float64))
     np.testing.assert_array_equal(result[:], np.full((3, 3), 3.0))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("layout", ["transpose", "fortran", "reverse", "stride", "broadcast"])
+def test_native_matmul_resident_views(dtype, layout, monkeypatch):
+    rng = np.random.default_rng(42)
+    a = rng.integers(-4, 5, (19, 23)).astype(dtype)
+    b = rng.integers(-4, 5, (23, 17)).astype(dtype)
+    if layout == "transpose":
+        a, b = a.T.copy().T, b.T.copy().T
+    elif layout == "fortran":
+        a, b = np.asfortranarray(a), np.asfortranarray(b)
+    elif layout == "reverse":
+        a, b = a[::-1, ::-1], b[::-1, ::-1]
+    elif layout == "stride":
+        a = rng.integers(-4, 5, (38, 46)).astype(dtype)[::2, ::2]
+    else:
+        a = np.broadcast_to(a[:1], (19, 23))
+    expected = a @ b
+    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python matmul"))
+    result = blosc2.matmul(a, b)
+    assert result._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_array_equal(result[:], expected)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("kind", ["matrix", "left-vector", "right-vector", "dot", "empty"])
+def test_native_matmul_batch_broadcast(dtype, kind, monkeypatch, tmp_path):
+    rng = np.random.default_rng(5)
+    shapes = {
+        "matrix": ((2, 1, 7, 9), (1, 3, 9, 5)),
+        "left-vector": ((9,), (3, 9, 5)),
+        "right-vector": ((3, 7, 9), (9,)),
+        "dot": ((9,), (9,)),
+        "empty": ((2, 0, 7, 9), (1, 9, 5)),
+    }
+    a, b = [rng.integers(-4, 5, shape).astype(dtype) for shape in shapes[kind]]
+    expected = a @ b
+    arrays = [
+        blosc2.asarray(a, chunks=tuple(max(1, min(n, 3)) for n in a.shape)),
+        blosc2.asarray(b, chunks=tuple(max(1, min(n, 4)) for n in b.shape)),
+    ]
+    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python batch loop"))
+    for left, right in ((a, b), tuple(arrays), (a, arrays[1]), (arrays[0], b)):
+        result = blosc2.matmul(
+            left, right, cparams={"nthreads": 4}, urlpath=tmp_path / "product.b2nd", mode="w"
+        )
+        assert result._native_execution_report["route"] in ("native-gemm", "native-gemv")
+        np.testing.assert_array_equal(result[()], expected)
+        reopened = blosc2.open(tmp_path / "product.b2nd")
+        np.testing.assert_array_equal(reopened[()], expected)
+        del reopened, result
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("axis", [-1, -2])
+def test_native_vecdot_views_and_broadcast(dtype, axis, monkeypatch):
+    rng = np.random.default_rng(12)
+    shape = (2, 3, 19) if axis == -1 else (2, 19, 3)
+    a = rng.integers(-4, 5, shape).astype(dtype)
+    b = rng.integers(-4, 5, shape[1:]).astype(dtype)
+    expected = linalg.npvecdot(a, b, axis=axis)
+    original = blosc2.blosc2_ext._matmul_float
+    calls = []
+
+    def recorded(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append(result)
+        return result
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", recorded)
+    for left, right in (
+        (a, b),
+        (a[::-1], b),
+        (blosc2.asarray(a), blosc2.asarray(b)),
+        (blosc2.asarray(a), b),
+        (a, blosc2.asarray(b)),
+    ):
+        result = blosc2.vecdot(left, right, axis=axis)
+        oracle = linalg.npvecdot(left if isinstance(left, np.ndarray) else left[:], b, axis=axis)
+        np.testing.assert_array_equal(result if isinstance(result, np.ndarray) else result[()], oracle)
+        assert calls[-1]["route"] == "native-vecdot"
+    assert len(calls) == 5
+    assert isinstance(blosc2.vecdot(a, b, axis=axis), np.ndarray)
+    assert type(blosc2.vecdot(a.ravel(), a.ravel())) is type(linalg.npvecdot(a.ravel(), a.ravel()))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("axes", [1, ((0,), (0,)), ((1,), (1,)), ((-2,), (-1,))])
+def test_native_tensordot_matrix_spellings(dtype, axes, monkeypatch):
+    rng = np.random.default_rng(24)
+    a = rng.integers(-4, 5, (11, 13)).astype(dtype)
+    if axes == 1:
+        bshape = (13, 17)
+    elif axes == ((0,), (0,)):
+        bshape = (11, 17)
+    elif axes == ((1,), (1,)):
+        bshape = (17, 13)
+    else:
+        bshape = (17, 11)
+    b = rng.integers(-4, 5, bshape).astype(dtype)
+    expected = np.tensordot(a, b, axes=axes)
+    monkeypatch.setattr(linalg.np, "dot", lambda *a, **k: pytest.fail("Python contraction"))
+    for left, right in ((a, b), (blosc2.asarray(a), blosc2.asarray(b))):
+        result = blosc2.tensordot(left, right, axes=axes)
+        assert result._native_execution_report["route"] in ("native-gemm", "native-gemv")
+        np.testing.assert_array_equal(result[:], expected)
+
+
+def test_native_matmul_validates_owning_allocation():
+    data = np.ones(4, dtype="f8")
+    invalid = np.lib.stride_tricks.as_strided(data, shape=(5, 5), strides=(40, 8))
+    with pytest.raises(RuntimeError, match="floating matrix product"):
+        blosc2.matmul(invalid, np.ones((5, 1)))
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("axis", [0, 1, -1, -2])
+def test_numpy_vecdot_axis_contract(dtype, axis):
+    a = np.arange(60, dtype=dtype).reshape(3, 4, 5)
+    b = a[0] if axis == -1 else a
+    expected = linalg.npvecdot(a, b, axis=axis)
+    actual = blosc2.vecdot(a, b, axis=axis)
+    assert type(actual) is type(expected)
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("axis", [2, -3, 0.5])
+def test_numpy_vecdot_invalid_axis(axis):
+    a = np.ones((3, 4))
+    with pytest.raises((TypeError, ValueError)) as expected:
+        linalg.npvecdot(a, a, axis=axis)
+    with pytest.raises(type(expected.value)):
+        blosc2.vecdot(a, a, axis=axis)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_dot_avoids_resident_operand_copies(dtype):
+    a = np.arange(100003, dtype=dtype) % 13
+    out = np.empty((), dtype=dtype)
+    report = blosc2.blosc2_ext._matmul_float(a, a, out, vector_axis=-1)
+    assert report["gathered_bytes"] == report["decodes"] == 0
+    assert report["kernel_calls"] == 1
+    assert report["scratch_bytes"] < 1024
+    np.testing.assert_allclose(out, linalg.npvecdot(a, a), rtol=2e-6)
+
+
+def test_native_unknown_owner_declines_without_copy():
+    a = np.from_dlpack(np.ones((3, 4), dtype="float64"))
+    b = np.ones((4, 5), dtype="float64")
+    out = blosc2.zeros((3, 5), dtype="float64")
+    assert blosc2.blosc2_ext._matmul_float(a, b, out) is None
+    np.testing.assert_array_equal(out[:], 0)
+    np.testing.assert_array_equal(blosc2.matmul(a, b)[:], a @ b)
+
+
+def test_native_views_decline_rank_above_binding_capacity():
+    a = np.ones((1,) * 15 + (2, 2))
+    assert blosc2.blosc2_ext._matmul_float(a, a, np.empty_like(a)) is None
+
+
+@pytest.mark.parametrize("operation", ["matmul", "tensordot", "vecdot"])
+@pytest.mark.parametrize("symlink", [False, True])
+def test_linalg_rejects_persistent_source_as_destination(operation, symlink, tmp_path):
+    values = np.arange(16, dtype="float64").reshape(4, 4)
+    path = tmp_path / "source.b2nd"
+    source = blosc2.asarray(values, urlpath=path, mode="w")
+    output = tmp_path / "alias.b2nd" if symlink else path
+    if symlink:
+        output.symlink_to(path)
+    with pytest.raises(ValueError, match="destination aliases an input file"):
+        getattr(blosc2, operation)(source, source, urlpath=output, mode="w")
+    np.testing.assert_array_equal(blosc2.open(path)[:], values)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_native_matmul_keeps_resident_vectors_in_place(dtype, monkeypatch):
+    a = np.arange(600, dtype=dtype).reshape(20, 30) % 7
+    b = np.arange(30, dtype=dtype)[::-1]
+    monkeypatch.setattr(blosc2, "expand_dims", lambda *a, **k: pytest.fail("vector materialization"))
+    result = blosc2.matmul(a, b)
+    assert result._native_execution_report["decodes"] == 0
+    np.testing.assert_array_equal(result[:], a @ b)
