@@ -273,8 +273,11 @@ preparation, correctness checks and result retrieval are outside warm timings.
 `cold_ns` records the first public call, excluding input preparation/imports.
 
 Use matched isolated installations with the same NumPy/provider, compiler and
-CPU allocation. The sampler requires `threadpoolctl`; reference NumPy kernels
-run with one BLAS thread and restore the configured pool before warm timing.
+CPU allocation. The sampler requires NumPy 2 and `threadpoolctl`. The comparator
+starts a separate process for each allowance, setting OpenBLAS/MKL/BLIS/OpenMP
+and Accelerate limits before importing NumPy. Accelerate additionally uses its
+thread-local single-thread mode for one-worker calls. Reference kernels run
+with one thread and restore the measured allowance before warm timing.
 Commands accept a script argument; a Python executable from
 each environment is sufficient. First calibrate baseline against itself, then
 compare candidate against baseline:
@@ -286,7 +289,7 @@ python bench/compute-migration/linalg_views.py \
   --compare /baseline/bin/python /candidate/bin/python --output /tmp/linalg-ab.json
 ```
 
-The comparator balances arm order in 32 randomized process pairs. Each arm
+The comparator balances arm order in 32 randomized process pairs per allowance. Each arm
 collects nine warm batches per observation by default (`--repeat` controls
 that count). It bootstraps paired median latency ratios and differences. The
 predeclared budget is 5% for baseline medians of at least 1 ms, and 25 us for
@@ -298,7 +301,8 @@ not a performance gate.
 For matching standalone C requests, export fixtures outside the repository:
 
 ```sh
-python bench/compute-migration/linalg_views.py --sample --export /tmp/linalg-views
+OPENBLAS_NUM_THREADS=8 VECLIB_MAXIMUM_THREADS=8 python \
+  bench/compute-migration/linalg_views.py --sample --threads 8 --export /tmp/linalg-views
 cc -O2 -I/path/to/blosc2/include bench/compute-migration/linalg_views.c \
   -L/path/to/blosc2/lib -lblosc2 -Wl,-rpath,/path/to/blosc2/lib -lm -o /tmp/linalg-direct
 /tmp/linalg-direct /tmp/linalg-views/gemv-float64-8 8 9
@@ -314,7 +318,9 @@ both allocate a fresh output per request, and keep the previous output alive unt
 is ready. Numerical checks run outside warm timings. Add `persistent` as the
 C client's final argument for a persistent fixture. On Linux set
 `B2ND_BENCH_BLAS` to the exact LP64 provider path used by Python. The C executable
-has no Python or numerical callbacks. Reports include workers, effective BLAS
+has no Python or numerical callbacks. Set the same provider limits before
+launching each replayer (including the baseline public installation); use a
+single allowance per replay process. Reports include workers, effective BLAS
 threads, isolation, tasks, calls, decodes, gathers and scratch. A NumPy-returning
 public call preserves its return type and therefore has no attached report.
 
