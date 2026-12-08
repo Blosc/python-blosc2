@@ -170,10 +170,20 @@ def main(argv: list[str] | None = None) -> int:
             return _error(f"unsupported container type: {type(obj).__name__}")
         if args.tree and not isinstance(obj, blosc2.DictStore):
             return _error(f"--tree needs a store (.b2d or .b2z), not {type(obj).__name__}")
-        if args.json:
-            print(json.dumps(_json_summary(obj, attrs=args.attrs), indent=2, allow_nan=False))
-        else:
-            print(info_text_report(_summary_items(obj, tree=args.tree, attrs=args.attrs)), end="")
+        # Build the whole output before printing, so an error leaves stdout empty.
+        try:
+            if args.json:
+                summary = _json_summary(obj, attrs=args.attrs)
+                text = json.dumps(summary, indent=2, allow_nan=False) + "\n"
+            else:
+                text = info_text_report(_summary_items(obj, tree=args.tree, attrs=args.attrs))
+        except blosc2.UnsafeDeserializationError:
+            # Safe deserialization stays on: a stored reference (blosc2.Ref) is never resolved.
+            return _error(
+                "cannot show attrs: they contain a stored reference, "
+                "which b2info does not resolve under safe deserialization"
+            )
+        print(text, end="")
         return 0
     finally:
         close = getattr(obj, "close", None)

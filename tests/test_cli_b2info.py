@@ -452,6 +452,32 @@ def test_error_non_container_store_file(capsys, tmp_path, name, extra):
     )
 
 
+@pytest.fixture
+def ref_attrs_path(tmp_path):
+    path = tmp_path / "withref.b2nd"
+    arr = blosc2.zeros(3, dtype="i4", urlpath=str(path), mode="w")
+    arr.attrs["ref"] = blosc2.Ref.urlpath_ref(str(tmp_path / "other.b2nd"))
+    return str(path)
+
+
+@pytest.mark.parametrize("extra", [["--attrs"], ["--json", "--attrs"]])
+def test_error_attrs_with_stored_ref(capsys, ref_attrs_path, extra):
+    code, out, err = run(capsys, *extra, ref_attrs_path)
+    assert code == 1
+    assert out == ""
+    assert err == (
+        "b2info: error: cannot show attrs: they contain a stored reference, "
+        "which b2info does not resolve under safe deserialization\n"
+    )
+
+
+@pytest.mark.parametrize("extra", [[], ["--json"]])
+def test_stored_ref_without_attrs_still_works(capsys, ref_attrs_path, extra):
+    code, _, err = run(capsys, *extra, ref_attrs_path)
+    assert code == 0
+    assert err == ""
+
+
 @dataclass
 class Row:
     id: int = blosc2.field(blosc2.int64())
