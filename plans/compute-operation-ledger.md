@@ -727,8 +727,8 @@ with `bench/compute-migration/linalg.py`; raw samples stay outside the repo.
 Final local qualification uses native `3bc47867` (the implementation above plus
 portable BLAS initialization mutexes) and unchanged MiniExpr `fee26deb`.
 The rebuilt Codeberg editable installation passes 13,625 default tests with
-165 skips. Installed-header C and ASan/UBSan clients pass. The Python build now
-fetches its new native pin from Codeberg, where it is published. Codeberg HTTPS
-negotiation timed out from this host; local builds used the exact local source
-overrides. The GitHub mirror was not updated. Windows, Linux, WASM and formal
-release-gate qualification were not rerun for this batch.
+165 skips. Installed-header C and ASan/UBSan clients pass. The native pin is
+published on Codeberg and GitHub. Python fetches it from GitHub because Codeberg
+HTTPS negotiation timed out from this host; local qualification builds used
+the exact local source overrides. Windows, Linux, WASM and formal release-gate
+qualification were not rerun for this batch.

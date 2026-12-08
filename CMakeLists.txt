@@ -277,7 +277,7 @@ else()
     set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
     include(FetchContent)
     FetchContent_Declare(blosc2
-        GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
+        GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
         GIT_TAG ${BLOSC2_BUNDLED_VERSION}
         # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../c-blosc2
     )
