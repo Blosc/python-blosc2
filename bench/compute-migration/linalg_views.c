@@ -18,6 +18,8 @@ typedef struct {
   int64_t header[90];
   void *bytes;
   b2nd_context_t *context;
+  blosc2_dparams *dparams;
+  char *urlpath;
 } fixture;
 
 static fixture read_fixture(const char *directory, int index, int threads, bool persistent) {
@@ -42,12 +44,15 @@ static fixture read_fixture(const char *directory, int index, int threads, bool 
     }
     char dtype[] = "=f8"; dtype[2] = (char)('0'+h[0]);
     blosc2_cparams cp = BLOSC2_CPARAMS_DEFAULTS;
-    cp.typesize = (int32_t)h[0]; cp.nthreads = (int16_t)threads; cp.compcode = BLOSC_LZ4; cp.clevel = 1;
-    blosc2_dparams dp = BLOSC2_DPARAMS_DEFAULTS; dp.nthreads = (int16_t)threads;
-    blosc2_storage storage = BLOSC2_STORAGE_DEFAULTS; storage.cparams = &cp; storage.dparams = &dp;
+    cp.typesize = (int32_t)h[0]; cp.nthreads = (int16_t)threads; cp.compcode = BLOSC_LZ4; cp.clevel = 1; cp.splitmode = BLOSC_AUTO_SPLIT;
+    /* Contexts borrow these settings and the path across requests. */
+    f.dparams = malloc(sizeof(*f.dparams)); REQUIRE(f.dparams);
+    *f.dparams = BLOSC2_DPARAMS_DEFAULTS; f.dparams->nthreads = (int16_t)threads;
+    blosc2_storage storage = BLOSC2_STORAGE_DEFAULTS; storage.cparams = &cp; storage.dparams = f.dparams;
     if (persistent && index == 2) {
       REQUIRE(snprintf(path, sizeof(path), "%s/direct-result.b2nd", directory) < (int)sizeof(path));
-      remove(path); storage.urlpath = path; storage.contiguous = true;
+      f.urlpath = strdup(path); REQUIRE(f.urlpath);
+      remove(path); storage.urlpath = f.urlpath; storage.contiguous = true;
     }
     f.context = b2nd_create_ctx(&storage, (int8_t)h[2], h+5+2*ND, chunks, blocks, dtype, DTYPE_NUMPY_FORMAT, NULL, 0);
     REQUIRE(f.context);
@@ -133,7 +138,7 @@ int main(int argc, char **argv) {
   for (int i = 0; i < 3; ++i) {
     if (f[i].view.array) b2nd_free(f[i].view.array);
     if (f[i].context) b2nd_free_ctx(f[i].context);
-    free(f[i].bytes);
+    free(f[i].dparams); free(f[i].urlpath); free(f[i].bytes);
   }
   blosc2_destroy();
   return 0;

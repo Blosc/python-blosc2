@@ -44,7 +44,12 @@ def prepare(case, dtype, threads, directory):  # noqa: C901
 
     blosc2.set_nthreads(threads)
     rng = np.random.default_rng(42)
-    cp = {"codec": blosc2.Codec.LZ4, "clevel": 1, "nthreads": threads}
+    cp = {
+        "codec": blosc2.Codec.LZ4,
+        "clevel": 1,
+        "nthreads": threads,
+        "splitmode": blosc2.SplitMode.AUTO_SPLIT,
+    }
     dp = {"nthreads": threads}
 
     def numbers(shape):
@@ -246,7 +251,12 @@ def resource_replay(args):  # noqa: C901
     metadata = json.loads((directory / "options.json").read_text())
     threads = metadata["threads"]
     blosc2.set_nthreads(threads)
-    cp = {"codec": blosc2.Codec.LZ4, "clevel": 1, "nthreads": threads}
+    cp = {
+        "codec": blosc2.Codec.LZ4,
+        "clevel": 1,
+        "nthreads": threads,
+        "splitmode": blosc2.SplitMode.AUTO_SPLIT,
+    }
     dp = {"nthreads": threads}
     operands = []
     output = None
@@ -285,6 +295,16 @@ def resource_replay(args):  # noqa: C901
             operands.append(array)
         del body
     del array
+    if not case.startswith("vecdot") and case != "tensordot":
+        for key in ("chunks", "blocks"):
+            if key not in options:
+                continue
+            grid = list(options[key])
+            if operands[0].ndim == 1:
+                grid.insert(-1, 1)
+            if operands[1].ndim == 1:
+                grid.append(1)
+            options[key] = tuple(grid)
     if metadata["persistent"]:
         options.update(urlpath=str(directory / "python-result.b2nd"), mode="w")
 

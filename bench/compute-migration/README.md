@@ -260,3 +260,68 @@ Run baseline and candidate in separate packages/processes, randomize arm order,
 and retain raw JSON outside the repository. The native execution report is
 included when available. Timings do not include initial input compression or
 result retrieval; correctness is checked after warmup.
+
+### Strided and batched floating products
+
+`linalg_views.py` covers both precisions and one/eight workers: ordinary and
+independent-grid GEMM, transposed/gapped resident GEMM, broadcast batches, both
+GEMV directions, reversed resident GEMV, scalar/grouped/stored vector dots,
+transposed compressed rank-2 contraction, small calls and persistent output.
+Inputs are seeded normal draws; storage uses LZ4 level 1, shuffle and auto split. Each
+observation includes public allocation and writes, after three warmups. Input
+preparation, correctness checks and result retrieval are outside warm timings.
+`cold_ns` records the first public call, excluding input preparation/imports.
+
+Use matched isolated installations with the same NumPy/provider, compiler and
+CPU allocation. The sampler requires `threadpoolctl`; reference NumPy kernels
+run with one BLAS thread and restore the configured pool before warm timing.
+Commands accept a script argument; a Python executable from
+each environment is sufficient. First calibrate baseline against itself, then
+compare candidate against baseline:
+
+```sh
+python bench/compute-migration/linalg_views.py \
+  --compare /baseline/bin/python /baseline/bin/python --output /tmp/linalg-aa.json
+python bench/compute-migration/linalg_views.py \
+  --compare /baseline/bin/python /candidate/bin/python --output /tmp/linalg-ab.json
+```
+
+The comparator balances arm order in 32 randomized process pairs. Each arm
+collects nine warm batches per observation by default (`--repeat` controls
+that count). It bootstraps paired median latency ratios and differences. The
+predeclared budget is 5% for baseline medians of at least 1 ms, and 25 us for
+shorter calls. A candidate result only closes a gate when its A/A control also
+passes. Keep noisy controls and failed attempts in the external raw archive;
+use a quiet runner or more pairs for unresolved cases. A shared CI timing is
+not a performance gate.
+
+For matching standalone C requests, export fixtures outside the repository:
+
+```sh
+python bench/compute-migration/linalg_views.py --sample --export /tmp/linalg-views
+cc -O2 -I/path/to/blosc2/include bench/compute-migration/linalg_views.c \
+  -L/path/to/blosc2/lib -lblosc2 -Wl,-rpath,/path/to/blosc2/lib -lm -o /tmp/linalg-direct
+/tmp/linalg-direct /tmp/linalg-views/gemv-float64-8 8 9
+python bench/compute-migration/linalg_views.py \
+  --resource-fixture /tmp/linalg-views/gemv-float64-8
+```
+
+The trusted local little-endian fixture format preserves exact owning bytes,
+allocation extents, offsets, byte strides, natural shapes, grids and expected
+results. Both replayers construct the same input storage and use the same codec, shuffle,
+auto-split, grid and thread settings. The C layout context is prepared once;
+both allocate a fresh output per request, and keep the previous output alive until its replacement
+is ready. Numerical checks run outside warm timings. Add `persistent` as the
+C client's final argument for a persistent fixture. On Linux set
+`B2ND_BENCH_BLAS` to the exact LP64 provider path used by Python. The C executable
+has no Python or numerical callbacks. Reports include workers, effective BLAS
+threads, isolation, tasks, calls, decodes, gathers and scratch. A NumPy-returning
+public call preserves its return type and therefore has no attached report.
+
+Both replayers record cold/warm latency and whole-process peak RSS (`ru_maxrss`:
+bytes on macOS, KiB on Linux). Run a single fixture per process and normalize
+units before comparing. RSS includes runtime imports, input construction,
+codec internals and expected output, so it is distinct from executor-accounted
+scratch. Do not compare the full multi-case sampler's process peak with one
+C fixture. The installed-header and old-header clients additionally verify
+that the additive view API preserves the original public ABI.
