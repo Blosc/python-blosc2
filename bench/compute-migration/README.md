@@ -435,3 +435,6 @@ file-backed while the right operand stays in memory. The first call is timed
 after reopening the file. Linux requests eviction of file pages beforehand.
 Repeat with the environment limits and `--threads` all set to eight for parallel
 execution.
+
+The [follow-up results](../../plans/compute-operation-ledger.md#gemm-decode-reuse-and-compressed-gemv-follow-up)
+record the cache, batching, layout, and whole-matrix comparisons.

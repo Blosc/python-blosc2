@@ -1164,3 +1164,124 @@ The sparse level-0 float32 result is inconclusive. Its paired bootstrap
 The installed C view client and pinned Python linalg suites passed on both
 platforms (macOS 426 passed with one skip, Linux 427 passed). The native
 original and view API tests also passed with ASan and UBSan.
+
+### GEMM decode reuse and compressed GEMV follow-up
+
+C-Blosc2 `102f9544`, pinned by Python `e897bdf3`, uses the existing decode
+cache to retain a complete stripe of right-hand row bands across serial GEMM
+output tiles. The stripe must fit the scratch budget and contain at most
+256 chunks. A smaller budget falls back to one band. A parallel prototype
+reduced float32 decodes but produced slower timings in several eight-worker
+cases. The final implementation uses one band per operand per worker in
+parallel. A native regression test exercises both cache sizes and both
+precisions.
+
+The benchmark uses seeded random-normal values as a control and a synthetic
+fixture that rounds to multiples of 1/32 and repeats neighboring rows in
+groups of four. It holds values, dtype, chunk/block grids, and output
+compression fixed between input codecs. Reported storage includes encoded
+chunks from both inputs. Timings are warm public calls on macOS Accelerate
+and Linux arm64 OpenBLAS 0.3.34. The serial comparison alternated build order
+over six process pairs per platform and took seven timed calls per case.
+The new timings are workload measurements. Historical migration gates remain
+open.
+
+#### Input compression and GEMM cache
+
+For the correlated 4096 × 2048 GEMV with one worker, the following cells
+give Linux latency. The low-compressibility random float64 control used
+60.93 MiB at LZ4 level 1 and took 7.656 ms.
+
+| Precision | Raw MiB / ms | LZ4-1 MiB / ms | BloscLZ-1 MiB / ms |
+|---|---:|---:|---:|
+| float32 | 32.01 / 0.557 | 3.67 / 2.235 | 16.01 / 1.632 |
+| float64 | 64.02 / 1.068 | 4.35 / 5.243 | 9.52 / 4.838 |
+
+Both codecs encoded all 17 correlated-input chunks. The correlated fixture
+is synthetic. No application-scale matrix fixture was available in the checkout. On the random float32
+control, BloscLZ stored all 17 chunks raw. LZ4 stored only the small vector
+raw and encoded all 16 matrix chunks.
+
+Serial 1024² GEMM with LZ4-1 inputs reached one decode per input chunk
+in both precisions. This table gives warm medians and accounted candidate
+scratch. The repeat count is six pairs per platform.
+
+| Inputs | Precision | Decoded MiB before → after | Scratch MiB | macOS ms before → after | Linux ms before → after |
+|---|---|---:|---:|---:|---:|
+| Random | float32 | 68 → 8 | 5.80 | 12.180 → 4.318 | 34.605 → 27.194 |
+| Random | float64 | 136 → 16 | 11.55 | 22.812 → 10.425 | 61.206 → 49.340 |
+| Correlated | float32 | 68 → 8 | 5.80 | 6.333 → 3.395 | 28.418 → 25.662 |
+| Correlated | float64 | 136 → 16 | 11.55 | 16.334 → 8.773 | 53.761 → 46.673 |
+
+A focused eight-worker Linux repeat used eight balanced process pairs and
+15 timings per case. For correlated LZ4 GEMM, the candidate/baseline paired
+median ratios were 0.998 for float32 and 1.002 for float64. Scratch and decode
+counts matched. Baseline/baseline controls varied beyond the historical 5%
+budget, so this repeat leaves the parallel gate inconclusive.
+
+#### Batching vectors
+
+The left input is the same correlated LZ4-1 matrix. The right-hand values
+are random vectors. Each public call compresses its result, including the
+single GEMM in the batched case. With one Linux worker, the crossover
+occurred by the smallest tested batch of two vectors in both precisions.
+
+| Vectors | float32 separate → batched ms per vector | float64 separate → batched ms per vector |
+|---:|---:|---:|
+| 2 | 2.150 → 2.000 | 5.100 → 3.549 |
+| 4 | 2.160 → 1.013 | 5.066 → 1.866 |
+| 8 | 2.124 → 0.532 | 5.065 → 1.558 |
+| 16 | 2.147 → 0.615 | 5.048 → 0.969 |
+
+For float64 with 16 vectors, decoding fell from roughly 1 GiB across
+separate calls to 64 MiB with batching.
+
+#### Default layout and file reads
+
+In the Linux one-worker float64 test, automatic GEMV blocks were
+`(2, 2048)` and the explicit blocks were `(32, 2048)`. Both used
+`(256, 2048)` chunks. Both layouts qualified for direct row-band BLAS.
+The matrix was reopened before the first timed file-backed call and Linux
+requested page eviction via `POSIX_FADV_DONTNEED`. Host caching in the Lima
+VM was uncontrolled. The vector and result remained in memory.
+
+| Matrix storage and layout | Input level | Matrix payload MiB | First ms | Warm ms |
+|---|---:|---:|---:|---:|
+| RAM row bands | 0 | 64.00 | 1.185 | 1.048 |
+| RAM row bands | 1 | 4.35 | 5.106 | 5.092 |
+| RAM automatic | 1 | 8.92 | 6.446 | 6.411 |
+| File row bands | 0 | 64.00 | 8.546 | 8.447 |
+| File row bands | 1 | 4.34 | 5.570 | 5.462 |
+| File automatic | 1 | 8.92 | 7.238 | 6.961 |
+
+For the correlated 1024² GEMM at one worker, row-band and automatic layouts
+were close with LZ4-1 on Linux. Warm public timings were 46.027 and 45.815 ms
+in memory, and 45.919 and 46.295 ms with a file-backed left matrix.
+
+#### Whole-matrix resident GEMV
+
+The Linux probe used a preallocated output and compared the native tiled
+call with one direct CBLAS GEMV and with NumPy. All three used the same
+OpenBLAS 0.3.34 binary. The direct call and NumPy used the OpenBLAS thread
+allowance. The native path used single-threaded BLAS inside the outer jobs.
+The matrix was 4096 × 2048. Medians were taken across six process repetitions.
+
+| Precision | Layout | Workers | Tiled ms | Whole CBLAS ms | NumPy ms |
+|---|---|---:|---:|---:|---:|
+| float32 | C | 1 | 0.5221 | 0.4976 | 0.5013 |
+| float32 | Fortran | 1 | 1.0323 | 0.5628 | 0.5611 |
+| float64 | C | 1 | 1.0348 | 1.0041 | 1.0032 |
+| float64 | Fortran | 1 | 3.9659 | 1.0368 | 1.0373 |
+| float32 | C | 8 | 0.5980 | 0.0779 | 0.0794 |
+| float32 | Fortran | 8 | 0.9720 | 0.2133 | 0.2064 |
+| float64 | C | 8 | 1.0599 | 0.2402 | 0.2365 |
+| float64 | Fortran | 8 | 2.1359 | 0.7601 | 0.7694 |
+
+The whole-matrix benchmark accounts for both the serial Fortran-layout
+gap and the parallel dense gap on this fixture. A runtime implementation
+would need thread limits compatible with the host application's BLAS.
+
+The installed native view test passed on macOS and Linux and both native
+matmul clients passed under ASan and UBSan on macOS. The isolated final
+Python linalg runs passed 426 tests with one skip on macOS and 427 on Linux.
+Raw process samples remain outside the checkouts.
