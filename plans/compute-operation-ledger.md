@@ -1006,3 +1006,104 @@ samples and the isolated NumPy wheel remain in `/private/tmp/b2-numpy-reference`
 and the corresponding Lima workspace. Three macOS and one Linux NumPy A/A
 controls remain unresolved. MKL, other sizes, codecs and persistent-output
 NumPy comparisons were not measured in this scoped reference.
+
+
+### Direct resident float32/64 GEMV
+
+C-Blosc2 `c61b31188749aa914a6c5ad3c6488bfddc987366`, pinned by Python
+`132e48fe`, admits matrix-vector and vector-matrix products whose operands are
+uncompressed resident buffers, with a BLAS-compatible dense/padded matrix and
+a contiguous vector. C passes original input pointers, the leading dimension
+and transpose flag directly to GEMV. Aligned broadcast batches and negative
+batch traversal are supported. Scalar products keep the existing dot path.
+Operand panel buffers are omitted, and the contraction uses BLAS-sized spans.
+Output ownership, accumulation precision and the worker/BLAS allowance remain
+those of the existing view API. Natural vector outputs can be resident or
+compressed. No public C structs or ABI revisions changed.
+
+Reversed/gapped vectors, incompatible alignment, compressed operands and
+portable C execution keep bounded packing. The batch admission checks every
+active batch stride for alignment, so an aligned first batch cannot admit an
+unaligned later batch. Input bounds and aliases are checked before admission
+and writes. Native tests cover both widths/directions, row/column layouts,
+padded leading dimensions, offsets, partial tiles, a 100,000-byte scratch
+allowance, natural compressed output, broadcast/negative batches, an unaligned
+batch, reversed/gapped vectors and explicit portable execution.
+
+Native installed-header checks pass on macOS and Linux OpenBLAS, and the
+macOS ASan/UBSan checks pass for both the original and view APIs. The final
+linalg/binding checks pass 424 macOS tests with one skip and 425 Linux tests.
+Two macOS disk cases were rechecked successfully from writable temporary
+storage after the sandbox rejected their original checkout-relative paths.
+Native CMake and fuzz CI are green.
+
+Qualification reuses `bench/compute-migration/linalg_numpy.py` and the exact
+prior fixture bytes, grids and codecs. Both sides use Accelerate on macOS
+(with the isolated official NumPy 2.5.4 wheel) and OpenBLAS 0.3.34 on Linux.
+Fresh A/A controls, 32 randomized balanced paired process blocks, nine warm
+batches and 4,000 paired-median bootstrap samples are repeated per OS and
+one/eight-worker allowance. Host and guest run sequentially after local builds
+and tests finish. Resource observations use three randomized fresh processes
+per case/arm. Prior checkpoint non-regression limits remain recorded above;
+these new ratios compare with the provider-matched NumPy reference.
+
+
+The before/after values are medians from separate 32-block runs with identical
+fixtures and providers. Parenthesized improvements are their latency ratios,
+not paired historical non-regression confidence bounds.
+
+| Platform / GEMV layout | f32 one worker, before → after ms | f64 one worker, before → after ms | f32 eight workers, before → after ms | f64 eight workers, before → after ms |
+|---|---:|---:|---:|---:|
+| macOS / contiguous | 1.286 → 0.253 (5.1×) | 3.746 → 0.524 (7.1×) | 0.372 → 0.166 (2.2×) | 0.888 → 0.391 (2.3×) |
+| macOS / transposed | 18.011 → 0.264 (68.3×) | 15.470 → 0.654 (23.6×) | 2.401 → 0.222 (10.8×) | 2.241 → 0.469 (4.8×) |
+| Linux arm64 / contiguous | 1.779 → 0.523 (3.4×) | 4.859 → 1.038 (4.7×) | 1.662 → 0.508 (3.3×) | 3.340 → 0.863 (3.9×) |
+| Linux arm64 / transposed | 3.951 → 1.171 (3.4×) | 5.539 → 4.281 (1.3×) | 2.577 → 0.939 (2.7×) | 3.831 → 2.233 (1.7×) |
+
+
+Against NumPy, the following paired ratios are **NumPy / installed C latency**;
+above 1× is faster. Cells give **one / eight workers**. All resident-input
+NumPy controls pass; the one unresolved Linux control is compressed float64
+GEMV at eight workers, outside this direct-input table.
+
+| Operation / storage-layout | macOS f32, 1 / 8 | macOS f64, 1 / 8 | Linux f32, 1 / 8 | Linux f64, 1 / 8 |
+|---|---:|---:|---:|---:|
+| gemv / resident-contiguous | 0.93× / 0.67× | 1.04× / 0.81× | 0.97× / 0.15× | 0.98× / 0.25× |
+| gemv / resident-transposed | 0.79× / 0.80× | 0.92× / 0.88× | 0.49× / 0.21× | 0.24× / 0.35× |
+
+macOS passes all 24 NumPy A/A controls; Linux passes 23/24. Resident contiguous
+one-worker GEMV is close to NumPy in both precisions. Eight-worker Linux GEMV
+still has a substantial gap: float64 is 0.863 ms versus NumPy's 0.216 ms.
+Transposed Linux float64 remains 4.281 ms versus NumPy's 1.034 ms
+at one worker. Removing packing helps, but the remaining output tiling and
+worker dispatch warrant profiling; no claim of NumPy parity is made for those
+cases. The earlier GEMM/cache and compressed-input qualification remains open.
+
+Fresh-process resident float64 GEMV resource medians (three randomized
+repetitions, eight workers) list **NumPy / standalone C**:
+
+| Platform | Warm ms | Cold ms | Peak RSS MiB |
+|---|---:|---:|---:|
+| macOS | 0.325 / 0.396 | 1.083 / 0.710 | 167.8 / 70.4 |
+| Linux arm64 | 0.216 / 1.008 | 0.339 / 1.007 | 162.2 / 69.9 |
+
+Executor-accounted scratch for that C request falls from approximately 16.1 MiB
+to 108 KiB, and gathered operand bytes fall from 67,239,936 to zero. Every
+resident fixture reports zero gathers; both GEMV directions are also covered
+by native and public binding tests. The 64 paired comparison blocks and all
+48 resource cases across the two OSes pass backend/provider, numerical,
+thread-budget and 64 MiB executor scratch checks. The resource RSS includes
+imports, input construction, correctness-check temporaries and allocator
+retention; it is not isolated operator allocation or binding overhead.
+
+Implementation CI for Python `132e48fe` is green across all six
+[desktop jobs](https://github.com/Blosc/python-blosc2/actions/runs/48281608312)
+and [WASM](https://github.com/Blosc/python-blosc2/actions/runs/48281608199).
+C-Blosc2 `c61b3118` passes
+[CMake](https://github.com/Blosc/c-blosc2/actions/runs/48280651526) and
+[fuzz CI](https://github.com/Blosc/c-blosc2/actions/runs/48280653552).
+The final report commit changes documentation only.
+
+Raw controls, paired blocks, resource observations, wheels and logs remain
+outside the repositories in `/private/tmp/b2-gemv-direct` and the matching
+Lima workspace. MKL timing and other sizes, codecs and persistent-output
+performance sweeps were not repeated for this optimization.

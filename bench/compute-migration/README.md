@@ -350,8 +350,9 @@ uses the same conda-forge OpenBLAS library for NumPy and C-Blosc2. The runner
 records NumPy build metadata and checks the reported backend family. GEMM is 1024²; GEMV is
 4096 × 2048. Resident inputs are contiguous or transposed, with a fresh
 C-contiguous resident output. The installed C view executor is compared with
-`numpy.matmul(order="C")`. The resident GEMV executor includes bounded packing;
-dense resident GEMM reads the input buffers directly.
+`numpy.matmul(order="C")`. Compatible resident GEMM/GEMV inputs are read
+directly by BLAS. The direct GEMV path omits operand panel buffers; transposed/padded matrices and aligned
+broadcast batches are supported with contiguous vectors.
 
 For contiguous compressed inputs and output, compare public `blosc2.matmul`
 and the installed C client against `blosc2.asarray(numpy.matmul(a[()], b[()]))`.
@@ -392,3 +393,7 @@ threadpoolctl, without importing Blosc2; compressed references require it for
 the matching codec/storage path. Multi-case sampler RSS includes preceding
 cases and must not be used as per-case memory evidence. Native reports retain
 worker, BLAS, scratch and gather counters; raw evidence stays outside the repo.
+
+The [direct resident GEMV follow-up](../../plans/compute-operation-ledger.md#direct-resident-float3264-gemv)
+records the optimized implementation, before/after observations and remaining
+NumPy gaps. Earlier reference measurements describe the preceding packed path.
