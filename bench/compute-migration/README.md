@@ -412,3 +412,26 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
 ```
 
 See the [row-band results](../../plans/compute-operation-ledger.md#row-band-b2nd-gemv-and-gemm).
+
+### Compressed-input follow-up
+
+Use `linalg_compressed.py` with the same BLAS provider and environment limits
+in each build. It emits JSON lines with the timings and executor counters.
+Repeat with different `--seed` values to vary timing order and alternate the
+order of the two builds. Keep raw results in temporary storage.
+
+```sh
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1
+python bench/compute-migration/linalg_compressed.py compression --threads 1
+python bench/compute-migration/linalg_compressed.py batching --threads 1
+python bench/compute-migration/linalg_compressed.py layouts --threads 1
+python bench/compute-migration/linalg_compressed.py resident --threads 1
+```
+
+The resident comparison requires LP64 OpenBLAS linked into NumPy and selected
+by Blosc2. It times the tiled native call, one CBLAS call for the whole matrix,
+and NumPy with preallocated results. For layouts, the matrix can be
+file-backed while the right operand stays in memory. The first call is timed
+after reopening the file. Linux requests eviction of file pages beforehand.
+Repeat with the environment limits and `--threads` all set to eight for parallel
+execution.
