@@ -33,8 +33,10 @@ Eligible equal-dtype float32/64 ``matmul`` calls execute as one C-Blosc2
 request, including resident/compressed combinations and vector promotion.
 Leading batches broadcast in C. Transposed, Fortran, reversed, gapped and
 broadcast resident views need no whole-input normalization. Dense resident
-matrix layouts are passed directly to BLAS, and vector promotion is metadata. Singleton output
-axes select dedicated matrix-vector kernels. C owns bounded
+matrix layouts are passed directly to BLAS, and vector promotion is metadata.
+Singleton output axes select dedicated matrix-vector kernels. Eligible resident
+matrices with contiguous vectors use direct GEMV without operand panels,
+including transposed matrices and broadcast batches. C owns bounded
 reads, packing, accumulation and complete output chunk writes. Independent
 chunk/block grids and padded edges are supported. Input handles and their
 compression/decompression settings are preserved.

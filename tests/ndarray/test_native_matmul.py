@@ -295,3 +295,23 @@ def test_native_matmul_keeps_resident_vectors_in_place(dtype, monkeypatch):
     result = blosc2.matmul(a, b)
     assert result._native_execution_report["decodes"] == 0
     np.testing.assert_array_equal(result[:], a @ b)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("vector_left", [False, True])
+def test_native_resident_gemv_reads_inputs_directly(dtype, vector_left, monkeypatch):
+    rng = np.random.default_rng(42)
+    matrix = rng.integers(-4, 5, (513, 517)).astype(dtype)
+    vector = rng.integers(-4, 5, 517).astype(dtype)
+    a, b = (vector, matrix.T) if vector_left else (np.asfortranarray(matrix), vector)
+    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python matmul"))
+    result = blosc2.matmul(a, b, chunks=(256,), blocks=(64,), cparams={"nthreads": 4})
+    np.testing.assert_array_equal(result[:], a @ b)
+    report = result._native_execution_report
+    assert report["route"] == "native-gemv"
+    assert report["decodes"] == 0
+    assert report["workers"] <= 4
+    if report["backend"] != "naive":
+        assert report["gathered_bytes"] == 0
+        assert report["kernel_calls"] == report["tasks"]
+        assert report["scratch_bytes"] < 100_000
