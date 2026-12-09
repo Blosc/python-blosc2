@@ -338,3 +338,57 @@ that the additive view API preserves the original public ABI.
 
 Recorded matched results and open performance gates are in the
 [operation ledger](../../plans/compute-operation-ledger.md#strided-and-batched-float3264-linalg-batch).
+
+### NumPy GEMM/GEMV reference
+
+`linalg_numpy.py` compares float32/64 with one/eight workers. Select NumPy and
+C-Blosc2 builds that use matching BLAS providers. On macOS, the native executor
+uses Accelerate; the matched reference uses an isolated official NumPy 2.5.4
+macOS 14 arm64 wheel linked to Accelerate. The shared conda NumPy here uses
+OpenBLAS and is retained for the separate cross-provider observations. Linux
+uses the same conda-forge OpenBLAS library for NumPy and C-Blosc2. The runner
+records NumPy build metadata and checks the reported backend family. GEMM is 1024²; GEMV is
+4096 × 2048. Resident inputs are contiguous or transposed, with a fresh
+C-contiguous resident output. The installed C view executor is compared with
+`numpy.matmul(order="C")`. The resident GEMV executor includes bounded packing;
+dense resident GEMM reads the input buffers directly.
+
+For contiguous compressed inputs and output, compare public `blosc2.matmul`
+and the installed C client against `blosc2.asarray(numpy.matmul(a[()], b[()]))`.
+Every arm uses identical seeded input bytes, grids, LZ4 level 1, shuffle and
+auto split. Input preparation is excluded. Decompression, multiplication,
+allocation and output compression/publication are included. NumPy's compressed
+reference performs these stages sequentially within the same thread allowance.
+
+Build `linalg_views.c` against the matching installed library as above, then:
+
+```sh
+python bench/compute-migration/linalg_numpy.py \
+  --directory /tmp/numpy-linalg --export
+python bench/compute-migration/linalg_numpy.py \
+  --directory /tmp/numpy-linalg --compare --control \
+  --python /candidate/bin/python --output /tmp/numpy-aa.json
+python bench/compute-migration/linalg_numpy.py \
+  --directory /tmp/numpy-linalg --compare \
+  --python /candidate/bin/python --direct-c /tmp/linalg-direct \
+  --output /tmp/numpy-comparison.json
+```
+
+On Linux add `--provider /absolute/path/to/libopenblasp-rVERSION.so`, using the
+exact LP64 provider reported by NumPy. Commands supplied with `--python` accept
+a script argument. Each process starts with its provider limits set before
+NumPy import. The default 32 blocks balance arm order, collect nine warm
+batches and bootstrap 4,000 paired median ratios. The A/A control uses NumPy
+against itself. The 5%/25-us bounds describe competitiveness against NumPy;
+they do not replace the historical checkpoint non-regression gates.
+
+For cold latency and peak RSS, invoke `--sample --fixture /tmp/numpy-linalg/CASE`
+with `--threads 1|8 --arm numpy|blosc2` in a fresh process for each case and arm.
+The public Blosc2 arm covers compressed fixtures. Run the existing C client
+against the same fixture. Set provider environment limits before launching
+all replayers, as above. Repeat fresh-process measurements in randomized arm
+order. The resident NumPy resource process can run directly with NumPy and
+threadpoolctl, without importing Blosc2; compressed references require it for
+the matching codec/storage path. Multi-case sampler RSS includes preceding
+cases and must not be used as per-case memory evidence. Native reports retain
+worker, BLAS, scratch and gather counters; raw evidence stays outside the repo.

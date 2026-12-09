@@ -786,7 +786,10 @@ than unaligned typed loads.
 
 Qualification compares baseline Python `791f7487` / C-Blosc2 `3bc47867` with Python `2bca5847` /
 C-Blosc2 `094a46e6`, with unchanged MiniExpr `fee26deb`. Both isolated wheels use the same local
-compiler, NumPy and provider per OS. The host is an Apple M4 Pro (12 cores), macOS 27.2, Apple clang
+compiler and NumPy installation per OS. On macOS, admitted native paths use
+Accelerate while NumPy compatibility paths use the conda OpenBLAS 0.3.32 build.
+These end-to-end migration speedups include any resulting backend-selection
+changes; the provider-matched NumPy reference is recorded below. The host is an Apple M4 Pro (12 cores), macOS 27.2, Apple clang
 21, Python 3.14.4 and NumPy 2.5.4. Linux uses the same machine's 12-vCPU Ubuntu 26.10 arm64 Lima
 guest, GCC 14.3 and LP64 pthread OpenBLAS 0.3.34. Host and guest measurements run sequentially
 without concurrent builds or tests.
@@ -888,3 +891,118 @@ difference remains to be investigated.
 Square GEMM increases whole-process peak RSS on both platforms despite staying within the executor
 scratch budget. This is included in the resource table and remains part of the performance
 follow-up.
+
+
+### NumPy reference for floating GEMM/GEMV
+
+The external reference uses unchanged runtime Python `2bca5847` and C-Blosc2
+`094a46e6` and the same installed Blosc2 wheels. Linux keeps conda-forge
+NumPy 2.5.4 and LP64 pthread OpenBLAS 0.3.34. macOS uses the official NumPy
+2.5.4 macOS 14 arm64 wheel, loaded from temporary storage and linked to
+Accelerate, matching the native executor. The shared conda environment is
+unchanged. No numerical implementation changed for this comparison.
+
+The initial macOS sweep used conda NumPy with OpenBLAS 0.3.32 while native
+C-Blosc2 selected Accelerate. Its raw observations are retained outside the
+repository and excluded from the matched reference tables below. The runner
+now records NumPy build configuration and checks reported NumPy/C backend
+families before accepting a paired block.
+
+The reproducible runner is `bench/compute-migration/linalg_numpy.py`, reusing
+`linalg_views.c` and its installed-header fixture format. GEMM is 1024² and GEMV
+is 4096 × 2048, with float32/64 and one/eight-worker allowances. Resident
+contiguous and transposed inputs produce fresh C-contiguous resident outputs.
+The C measurement includes the public matrix API's planning, packing and
+worker execution. Resident GEMM reports no gathered input bytes; resident
+GEMV still uses bounded panel packing.
+
+Compressed cases use contiguous inputs and a compressed output. NumPy's
+reference decodes both inputs, calls `numpy.matmul(order="C")`, then compresses
+the result with Blosc2. Both the public Blosc2 call and standalone C client use
+the same seeded input bytes, chunk/block grids, LZ4 level 1, shuffle and auto
+split. This includes decompression, output allocation and compression/publication
+in every compressed arm. Imports, fixture preparation and correctness checks
+are outside warm timing. The reference checks result shape, dtype and values.
+
+Each OS runs sequentially without concurrent builds or tests. Separate
+processes set provider limits before import for each allowance. There are 32
+randomized, balanced blocks per comparison and independent NumPy/NumPy A/A
+controls, three warmups, nine warm batches and 4,000 paired-median bootstrap
+samples. Reference bounds reuse 5% for NumPy medians at least 1 ms and 25 µs
+below 1 ms. Historical migration checkpoint gates remain in the previous
+section. Resource observations use three fresh processes per case/arm, with
+randomized arm order and separate cold/warm timing. Pure resident NumPy
+resource processes do not import Blosc2.
+
+The table lists NumPy/candidate paired latency ratios: above 1× is faster.
+Each cell gives **one / eight workers**. The candidate is the installed C
+executor for resident output and public `blosc2.matmul` for compressed output.
+
+
+| Operation / storage-layout | macOS f32, 1 / 8 | macOS f64, 1 / 8 | Linux f32, 1 / 8 | Linux f64, 1 / 8 |
+|---|---:|---:|---:|---:|
+| gemm / resident-contiguous | 0.77× / 0.73× | 0.88× / 0.98× | 0.83× / 0.71× | 0.86× / 0.93× |
+| gemm / resident-transposed | 0.78× / 0.81× | 0.99× / 0.92× | 0.82× / 0.77× | 0.86× / 0.94× |
+| gemv / resident-contiguous | 0.18× / 0.36× | 0.15× / 0.36× | 0.29× / 0.052× | 0.21× / 0.070× |
+| gemv / resident-transposed | 0.011× / 0.075× | 0.039× / 0.18× | 0.14× / 0.079× | 0.19× / 0.21× |
+| gemm / compressed-contiguous | 0.68× / 0.97× | 0.86× / 0.71× | 0.76× / 1.08× | 0.83× / 1.11× |
+| gemv / compressed-contiguous | 1.58× / 0.95× | 1.42× / 1.56× | 1.18× / 4.14× | 1.13× / 4.46× |
+
+macOS: NumPy A/A passes 21/24 controls. Unresolved controls: `gemm-resident-transposed-float64-1`, `gemm-compressed-contiguous-float64-8`, `gemm-resident-transposed-float32-8`.
+
+Linux arm64: NumPy A/A passes 23/24 controls. Unresolved controls: `gemv-compressed-contiguous-float32-8`.
+
+Fresh-process resource medians (three randomized repetitions). Each cell lists
+**NumPy / installed C / public Blosc2**; the public arm applies to compressed
+storage only. Resident NumPy resource processes do not import Blosc2.
+
+| Platform / float64 case, 8 workers | Warm ms | Cold ms | Peak RSS MiB |
+|---|---:|---:|---:|
+| macOS / gemm resident | 3.300 / 3.242 / — | 3.677 / 4.258 / — | 169.0 / 63.0 / — |
+| macOS / gemm compressed | 5.884 / 5.565 / 8.487 | 7.399 / 5.300 / 7.231 | 286.2 / 159.7 / 437.0 |
+| macOS / gemv resident | 0.325 / 0.888 / — | 1.087 / 1.237 / — | 167.9 / 86.5 / — |
+| macOS / gemv compressed | 5.160 / 1.473 / 2.480 | 5.444 / 2.356 / 4.096 | 268.8 / 171.3 / 363.2 |
+| Linux arm64 / gemm resident | 5.603 / 6.509 / — | 5.903 / 21.534 / — | 111.9 / 85.7 / — |
+| Linux arm64 / gemm compressed | 9.381 / 7.973 / 8.053 | 9.449 / 27.528 / 9.241 | 160.7 / 130.3 / 180.0 |
+| Linux arm64 / gemv resident | 0.220 / 3.394 / — | 0.333 / 3.662 / — | 162.0 / 88.0 / — |
+| Linux arm64 / gemv compressed | 9.051 / 5.128 / 2.110 | 4.262 / 7.561 / 3.135 | 207.5 / 144.9 / 206.1 |
+
+
+The matched reference changes the assessment: compressed float64 GEMV is a
+clear strength (1.56× on macOS and 4.46× on Linux at eight workers), while
+resident GEMV needs a direct BLAS path. The current resident GEMV reports
+33,619,968 gathered bytes for float32 and 67,239,936 for float64; NumPy can use
+the dense or transposed input directly. The most pronounced case is macOS
+one-worker transposed float32 GEMV: 0.205 ms NumPy versus 18.011 ms standalone
+C. Those timings include the C executor's packing and worker setup.
+
+Eight-worker resident float64 GEMM is close on macOS (3.230 versus 3.315 ms)
+and about 7% slower on Linux (6.057 versus 6.497 ms). Float32 GEMM has a larger
+resident gap. Compressed GEMM is slightly faster than NumPy's pipeline on
+Linux at eight workers, but macOS float64 is slower (5.795 versus 8.216 ms).
+Stored float64 GEMM's native report records 128 decodes and 67,108,864 decoded
+bytes for 16,777,216 logical input bytes at eight workers. Cache reuse and
+traversal are a second performance target after resident GEMV packing.
+
+All timed paths pass shape, dtype and numerical checks. The final paired blocks
+and all 24 resource cases per OS pass provider/backend, worker allowance and
+64 MiB executor scratch checks. The paired-ratio/bounds calculation and the
+new provider-mismatch rejection have independent synthetic self-checks.
+Benchmark source passes Ruff lint and format checks. The numerical runtime,
+installed C ABI and dependency pins are unchanged, so the existing runtime CI
+qualification still applies; no new runtime test matrix was needed.
+
+Peak RSS is whole-process high-water memory: it includes imports, input
+construction, expected results, numerical-check temporaries and allocator
+retention. Python checks can allocate more validation workspace than the
+scalar C checker. These RSS observations must not be interpreted as isolated
+operator allocations or pure binding overhead. The C scratch/gather counters
+are separate executor evidence. Repeated replay medians can differ from the
+32-block process-group estimates, so resource timing is not a replacement for
+the paired speedup table.
+
+Raw controls, paired blocks, resource observations, original cross-provider
+samples and the isolated NumPy wheel remain in `/private/tmp/b2-numpy-reference`
+and the corresponding Lima workspace. Three macOS and one Linux NumPy A/A
+controls remain unresolved. MKL, other sizes, codecs and persistent-output
+NumPy comparisons were not measured in this scoped reference.
