@@ -397,3 +397,18 @@ worker, BLAS, scratch and gather counters; raw evidence stays outside the repo.
 The [direct resident GEMV follow-up](../../plans/compute-operation-ledger.md#direct-resident-float3264-gemv)
 records the optimized implementation, before/after observations and remaining
 NumPy gaps. Earlier reference measurements describe the preceding packed path.
+
+
+For b2nd row bands, run the public-call comparison in each build using the
+same NumPy/BLAS provider. The matrix chunks contain 256 full rows and their
+blocks contain 32 full rows. Both inputs are stored. Each timed arm creates a
+compressed result. Sparse and contiguous frames and both precisions are
+included. Repeat with `--threads 8` and `--clevel 1` for parallel and compressed
+inputs, matching the process thread limits to the worker count.
+
+```sh
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 \
+  python bench/compute-migration/linalg_row_bands.py --threads 1 --clevel 0
+```
+
+See the [row-band results](../../plans/compute-operation-ledger.md#row-band-b2nd-gemv-and-gemm).

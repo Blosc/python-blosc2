@@ -41,6 +41,13 @@ reads, packing, accumulation and complete output chunk writes. Independent
 chunk/block grids and padded edges are supported. Input handles and their
 compression/decompression settings are preserved.
 
+For unbatched matrix-vector and matrix-matrix products, a b2nd matrix can
+store bands of complete rows, for example ``chunks=(256, ncols)`` and
+``blocks=(32, ncols)``. Sparse in-memory chunks with ``clevel=0`` can then
+feed BLAS directly. Contiguous frames also qualify when their chunk payloads
+are aligned. Compressed or unaligned bands are decoded into bounded scratch.
+The output can use its own chunk grid.
+
 The native executor uses Accelerate, an admitted CBLAS provider, or portable C.
 It accounts for outer jobs and BLAS threading within the requested worker
 allowance. Compatible OpenBLAS providers on glibc Linux use a private one-thread

@@ -315,3 +315,26 @@ def test_native_resident_gemv_reads_inputs_directly(dtype, vector_left, monkeypa
         assert report["gathered_bytes"] == 0
         assert report["kernel_calls"] == report["tasks"]
         assert report["scratch_bytes"] < 100_000
+
+
+@pytest.mark.parametrize("contiguous", [False, True])
+def test_row_band_gemv_and_gemm(contiguous, tmp_path):
+    a = (np.arange(31 * 37).reshape(31, 37) % 17).astype(np.float32)
+    raw = {"chunks": (6, 37), "blocks": (3, 37), "contiguous": contiguous}
+    matrix = blosc2.asarray(a, cparams={"clevel": 0}, **raw)
+    # One compressed band among memcpy bands; the encoding is per chunk.
+    encoded = blosc2.asarray(a, cparams={"clevel": 9}, **raw)
+    matrix.schunk.update_chunk(1, encoded.schunk.get_chunk(1))
+    v = np.arange(31, dtype=a.dtype)
+    vector = blosc2.asarray(v, chunks=(7,), blocks=(3,), cparams={"clevel": 0})
+    b = (np.arange(37 * 11).reshape(37, 11) % 5).astype(a.dtype)
+    right = blosc2.asarray(
+        b, chunks=(7, 11), blocks=(3, 11), contiguous=contiguous, urlpath=str(tmp_path / "rhs.b2nd")
+    )
+    for left, rhs, expected in ((vector, matrix, v @ a), (matrix, right, a @ b)):
+        result = blosc2.matmul(left, rhs, cparams={"nthreads": 4})
+        np.testing.assert_array_equal(result[:], expected)
+        report = result._native_execution_report
+        if report["backend"] != "naive":
+            assert report["gathered_bytes"] == 0
+            assert report["decodes"] > 0

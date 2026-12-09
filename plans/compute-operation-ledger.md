@@ -1107,3 +1107,60 @@ Raw controls, paired blocks, resource observations, wheels and logs remain
 outside the repositories in `/private/tmp/b2-gemv-direct` and the matching
 Lima workspace. MKL timing and other sizes, codecs and persistent-output
 performance sweeps were not repeated for this optimization.
+
+### Row-band b2nd GEMV and GEMM
+
+C-Blosc2 `4b45eecd` feeds unbatched float32/64 matrix-vector, vector-matrix
+and matrix-matrix products to BLAS one row band at a time. Full-width blocks
+or single-row blocks preserve row order inside a full-width matrix chunk.
+Both in-memory sparse storage and contiguous frames qualify. Each aligned
+memcpy chunk lends its payload. The worker decodes other chunks into one
+aligned buffer per stored operand, then BLAS reads that buffer directly.
+A contiguous frame's payload alignment can vary with its metadata. A small
+float64 test exercised both aligned and unaligned frames. Output jobs and
+the input chunk grids may have independent boundaries.
+
+The public benchmark compares the previous pin `c61b3118` with the new pin.
+Both operands are b2nd arrays. Input matrix chunks span 256 rows, with
+32-row full-width blocks. Each call creates an LZ4 level-1 compressed output.
+The matched NumPy pipeline materializes both inputs, calls matmul and
+compresses the same output. Initial construction and correctness checks are
+outside the timers. Both arms use Accelerate on macOS and OpenBLAS 0.3.34
+on the Linux arm64 VM. The two platforms ran sequentially.
+
+Warm medians in milliseconds for sparse in-memory `clevel=0` inputs, one
+worker. Each build had four fresh processes per setting and seven timed calls
+per case per process. Speedups are medians of before/after process-pair ratios.
+
+| Platform | Operation | Precision | Before ms | After ms | Speedup | NumPy pipeline ms |
+|---|---|---|---:|---:|---:|---:|
+| macOS | GEMV | float32 | 2.043 | 0.332 | 6.25× | 1.635 |
+| macOS | GEMV | float64 | 3.393 | 0.649 | 5.17× | 3.322 |
+| macOS | GEMM | float32 | 5.968 | 2.942 | 2.04× | 3.242 |
+| macOS | GEMM | float64 | 12.851 | 8.395 | 1.54× | 9.408 |
+| Linux arm64 | GEMV | float32 | 2.115 | 0.580 | 3.65× | 1.409 |
+| Linux arm64 | GEMV | float64 | 3.763 | 1.094 | 3.43× | 2.984 |
+| Linux arm64 | GEMM | float32 | 28.195 | 25.824 | 1.09× | 21.574 |
+| Linux arm64 | GEMM | float64 | 52.509 | 48.046 | 1.09× | 42.911 |
+
+GEMV used a 4096 × 2048 matrix and GEMM used 1024 × 1024 matrices. All
+eligible cases gathered zero operand-panel bytes. Sparse level-0 inputs
+had zero chunk decodes. The contiguous frames in the timing sweep used
+the aligned decode buffers. For one-worker float64 GEMV on Linux, this
+changed the contiguous-frame time from 3.788 to 2.260 ms. With LZ4 level-1
+inputs, one-worker sparse float64 GEMV changed from 9.494 to 7.932 ms.
+Compressed GEMM can revisit right-hand bands across output tiles. For
+one-worker float64 GEMM on Linux with level-1 inputs the new execution
+took 61.840 ms versus 44.255 ms for the full-materialization NumPy pipeline.
+
+The mixed eight-worker Linux sweep had variable GEMM timings, including
+float32 level-1 slowdowns in both storage formats. A separate GEMM-only
+sweep used 16 balanced process pairs and 15 timed calls per case.
+Sparse level-0 GEMM measured 1.04× (float32) and 1.23× (float64) in the focused sweep.
+Sparse level-1 GEMM measured 1.03× (float32) and 1.05× (float64) in the focused sweep.
+The sparse level-0 float32 result is inconclusive. Its paired bootstrap
+95% interval was 0.81–1.09× (10,000 resamples), and the build medians were
+4.315 ms before and 5.076 ms after. Historical migration gates remain open.
+The installed C view client and pinned Python linalg suites passed on both
+platforms (macOS 426 passed with one skip, Linux 427 passed). The native
+original and view API tests also passed with ASan and UBSan.
