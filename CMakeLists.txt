@@ -16,7 +16,7 @@ project(python-blosc2)
 
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 3.8.0)
-set(BLOSC2_BUNDLED_VERSION v3.9.1)
+set(BLOSC2_BUNDLED_VERSION v3.9.2)
 # Or use a specific SHA:
 #set(BLOSC2_BUNDLED_VERSION 7a60bce339bd8f3b0e40d67e64eb478bb75699fd)
 
