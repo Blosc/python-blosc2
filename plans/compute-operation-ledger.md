@@ -1285,3 +1285,353 @@ The installed native view test passed on macOS and Linux and both native
 matmul clients passed under ASan and UBSan on macOS. The isolated final
 Python linalg runs passed 426 tests with one skip on macOS and 427 on Linux.
 Raw process samples remain outside the checkouts.
+
+## BF16 storage and NF12 GEMV experiment
+
+The experimental codec preserves BF16 bytes. The paired test on Qwen2.5-7B found a storage win and retained ordinary decoding as the public GEMV default. Fused NF12 is available through the C request for controlled experiments. The independent Arm BF16-dot control used a different reduction order. The [Apple silicon follow-up](#apple-silicon-bf16-dot-product-dispatch) below measures that instruction inside GEMV and updates the dispatch decision. [Experiment design](compute-operation-bf16-nf12.md)
+
+The preselected matrix was `model.layers.0.mlp.down_proj.weight`, 3,584 × 18,944, from Qwen/Qwen2.5-7B revision `d149729398750b98c0af14eb82c78cfe92750796`, shard `model-00001-of-00004.safetensors`. The SHA-256 of its little-endian BF16 bytes was `0a78c49969276dc140240a562db64368a2c58e9ee8a2549fe46e0bbcc16ef132`. All storage arms used the same matrix and seed-42 vector. Chunks contained 256 full rows and blocks contained 32. The release builds used the BF16 changes on C base `102f9544` and Python base `6fa399b8`, with `-O3` on both hosts. The benchmark used a 12-core Apple M4 Pro, macOS 27.2 arm64 and a 12-vCPU Ubuntu 26.10 arm64 Lima VM on the same host. macOS reports a 16 MiB performance-cluster L2 and a 128-byte cache line. Neither environment supplied a separate last-level system-cache capacity. The Python runs used Python 3.14.4 and NumPy 2.5.4. [Checkpoint revision](https://huggingface.co/Qwen/Qwen2.5-7B/tree/d149729398750b98c0af14eb82c78cfe92750796)
+
+### Framed size and codec cost
+
+| Fixture | Raw BF16 MiB | Shuffle + LZ4-1 MiB | NF12 MiB | Escaped groups in packed blocks | Raw blocks / total |
+|---|---:|---:|---:|---:|---:|
+| Qwen down projection | 129.500 | 125.095 | 97.425 | 19,533 / 8,486,912 (0.230%) | 0 / 112 |
+| Normal, 4096 × 2048 | 16.000 | 13.961 | 12.013 | 711 / 1,048,576 (0.068%) | 0 / 128 |
+| Rounded, repeated rows, 4096 × 2048 | 16.000 | 3.665 | 13.538 | 100,700 / 1,048,576 (9.604%) | 0 / 128 |
+| Cache-resident, 128 × 512 | 0.125 | 0.113 | 0.094 | 5 / 8,192 (0.061%) | 0 / 4 |
+| Broad exponents, 1024 × 1024 | 2.000 | 2.000 | 2.000 | No packed groups | 32 / 32 |
+
+The Qwen NF12 chunks occupy 102,157,040 bytes, or 12.037 bits/value. The complete file occupies 102,157,351 bytes. Encoding uses a 241-entry integer histogram. The decoder uses block pointers and an eight-word unpack buffer. The following rates count uncompressed BF16 input bytes on encode and output bytes on decode. They are medians of seven warmed passes through `compress2` and `decompress2` at one worker, using preallocated decode destinations and verifying bytes outside timing. The checkpoint was already BF16, so ingestion required no cast.
+
+| OS | Raw encode / decode GiB/s | LZ4 encode / decode GiB/s | NF12 encode / decode GiB/s |
+|---|---:|---:|---:|
+| macOS | 20.95 / 59.58 | 2.23 / 8.19 | 1.72 / 14.97 |
+| Linux VM | 41.02 / 48.01 | 2.64 / 8.63 | 2.82 / 19.55 |
+
+### GEMV on the Qwen projection
+
+Each of 32 balanced process pairs ran seven warm calls after its first call. Times are medians in milliseconds with an FP32 resident destination. Each ratio cell gives the paired median and its one-sided bootstrap 95% upper bound. An upper bound below 1.00 favors fusion.
+
+| OS | Worker allowance | Raw | LZ4 | Buffered NF12 | Fused NF12 | FP32 BLAS | Raw A/A ratio, upper | Fused/raw ratio, upper | Fused/buffered ratio, upper |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| macOS | 1 | 8.07 | 23.26 | 13.54 | 9.54 | 4.89 | 1.000, 1.006 | 1.185, 1.187 | 0.704, 0.705 |
+| macOS | 8 | 3.61 | 6.88 | 4.03 | 4.20 | 3.63 | 1.000, 1.001 | 1.162, 1.163 | 1.043, 1.044 |
+| Linux VM | 1 | 7.95 | 22.34 | 14.40 | 10.15 | 9.05 | 0.998, 1.007 | 1.276, 1.281 | 0.705, 0.706 |
+| Linux VM | 8 | 4.67 | 12.78 | 8.81 | 8.06 | 9.05 | 1.002, 1.006 | 1.730, 1.743 | 0.900, 0.945 |
+
+At one worker, fusion removed 29–30% of the buffered NF12 time on both systems. It took 19% longer than raw on macOS and 28% longer on Linux. Both paired upper bounds exceeded the 1.00 enablement threshold. The raw and fused kernels widen at consumption and use the same eight FP32 accumulator lanes. All 112 NF12 blocks ran fused on Qwen, with zero decoded matrix bytes. The buffered arm materialized 135,790,592 BF16 bytes. The fused and raw arms execute seven output jobs, capped at three simultaneous workers under the 64 MiB request budget. Buffered NF12 and LZ4 admit six. For a one-worker request, fused reserves about 18.6 MiB including the fallback cache and file-fetch allowance. Buffered NF12 reserves about 9.3 MiB. At eight requested workers the corresponding reservations are about 55.6 MiB. Byte counters describe logical chunk fetches. File-backed runs reopened the array without evicting OS or hypervisor caches.
+
+| OS, one worker | First raw / buffered / fused ms | Warm fused GFLOP/s | Peak RSS raw / buffered / fused MiB | Resident Arm BFDOT ms | Widen 32 rows + SGEMV ms |
+|---|---:|---:|---:|---:|---:|
+| macOS | 9.01 / 14.72 / 10.26 | 14.24 | 135.9 / 113.1 / 103.8 | 2.75 | 4.91 |
+| Linux VM | 7.97 / 14.90 / 10.27 | 13.37 | 137.5 / 115.0 / 105.5 | 2.76 | 7.63 |
+
+The public call allocates, rounds once to BF16, and writes an LZ4-1 result. These measurements and the reopened C calls are single-process diagnostics, with seven warmed repetitions. Each cell gives raw BF16 / buffered NF12 / fused NF12 milliseconds. The matched C stored-output call uses the same result policy.
+
+| OS | Worker allowance | Public RAM | Public reopened | C reopened first | C reopened warm | C RAM + stored output warm |
+|---|---:|---:|---:|---:|---:|---:|
+| macOS | 1 | 8.42 / 13.79 / 9.62 | 15.62 / 22.18 / 18.01 | 16.11 / 19.98 / 15.51 | 15.12 / 19.15 / 14.87 | 8.22 / 13.55 / 9.55 |
+| macOS | 8 | 3.19 / 4.55 / 3.72 | 15.45 / 15.24 / 13.63 | 11.61 / 12.84 / 10.27 | 10.35 / 9.59 / 9.28 | 3.08 / 3.09 / 3.55 |
+| Linux VM | 1 | 8.13 / 14.53 / 10.21 | 11.81 / 17.53 / 13.02 | 12.97 / 18.34 / 13.52 | 11.79 / 17.29 / 12.86 | 8.06 / 14.44 / 10.16 |
+| Linux VM | 8 | 4.50 / 7.68 / 4.00 | 9.06 / 8.82 / 7.94 | 13.25 / 19.04 / 13.63 | 13.37 / 15.73 / 13.23 | 4.40 / 8.14 / 8.47 |
+
+The synthetic single-process sweeps used a resident FP32 destination. Each pair below gives raw / fused warm milliseconds. The broad-exponent case returned all 32 blocks raw.
+
+| Fixture | macOS 1 | macOS 8 | Linux VM 1 | Linux VM 8 |
+|---|---:|---:|---:|---:|
+| random | 0.927 / 1.200 | 0.147 / 0.182 | 0.913 / 1.289 | 0.720 / 1.194 |
+| correlated | 0.911 / 1.315 | 0.151 / 0.206 | 0.913 / 1.447 | 0.749 / 1.216 |
+| cache | 0.007 / 0.011 | 0.008 / 0.010 | 0.007 / 0.011 | 0.008 / 0.011 |
+| high-escape | 0.099 / 0.107 | 0.055 / 0.055 | 0.122 / 0.126 | 0.062 / 0.119 |
+
+### Reproduction and compatibility
+
+Build Python-Blosc2 against the sibling native branch with `CMAKE_ARGS="-DFETCHCONTENT_SOURCE_DIR_BLOSC2=/absolute/path/to/c-blosc2.codeberg"` in the `blosc2` environment. Python uses NumPy BF16 when present, otherwise the optional `ml_dtypes.bfloat16`. C clients can use the installed `b2nd_matmul.h` without either Python package. To select the codec, pass `cparams={"codec": blosc2.Codec.NF12}` to `blosc2.asarray` on a BF16 input. For full-width row bands and a contiguous BF16 vector, `weights @ vector` returns a BF16 array.
+
+From `bench/compute-migration`, run the following against the built wheel. Set `prefix` to the installed Blosc2 directory containing `include` and `lib`. On Linux, set `B2ND_BENCH_BLAS` to the installed LP64 OpenBLAS library. The C client checks the selected backend when that variable is supplied. Export the tensor's contiguous BF16 bytes from the pinned safetensors shard for `weights.bf16`.
+
+```sh
+for f in cache random correlated high-escape qwen; do
+  python bf16_gemv.py prepare "/tmp/bf-fixtures/$f" "$f" --weights weights.bf16
+done
+cc -std=c11 -O3 -I"$prefix/include" linalg_views.c -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" -lblosc2 -lm -o /tmp/bf-replay
+python bf16_gemv_pairs.py /tmp/bf-replay /tmp/bf-fixtures /tmp/bf-results
+python bf16_gemv.py codec /tmp/bf-fixtures/qwen
+python bf16_gemv.py public /tmp/bf-fixtures/qwen buffered --threads 1
+```
+
+The resident controls in `bf16_controls.c` take `band` or `bfdot`, followed by the raw tensor, `x.bin` and `ref.bin`. On macOS, compile with `cc -O3 -mcpu=native bf16_controls.c -framework Accelerate` and set `VECLIB_MAXIMUM_THREADS=1`. On Linux arm64 with BF16 instructions, compile with `cc -O3 -march=armv8.6-a+bf16 bf16_controls.c -lopenblas -lm` and set `OPENBLAS_NUM_THREADS=1`.
+
+The release tests exercise all 65,536 BF16 patterns, the golden payload, a marker collision, malformed data, zero inner dimensions, signed zero/NaNs, an odd row width, mixed packed/raw/special frames, both byte orders, persistence, and output alias and scratch rejection. The focused Python suites passed 427 tests with one skip on macOS and 428 on Linux. The native codec and matrix tests also passed under ASan and UBSan on macOS. The portable unpacker also passed the exhaustive codec test in an x86-64 build. Building the Python changes against the original C base passed 426 focused tests with two skips. Codec ID 246 and its payload are experimental. A reader needs a compatible codec-enabled build.
+
+macOS FP32/64 public GEMV controls had one-sided upper candidate/baseline ratios of FP32/1 1.010, FP64/1 1.010, FP32/8 1.042, FP64/8 1.021. All four met the 5% warm budget.
+
+Linux VM FP32/64 public GEMV controls had one-sided upper candidate/baseline ratios of FP32/1 1.005, FP64/1 1.005, FP32/8 1.015, FP64/8 1.032. All four met the 5% warm budget.
+
+### Apple silicon BF16 dot-product dispatch
+
+On Apple silicon with `hw.optional.arm.FEAT_BF16`, BF16 GEMV now uses a native
+`BFDOT` kernel. Python automatically fuses eligible NF12 blocks when the user has
+chosen NF12 storage. This decision compares two ways of multiplying the *same*
+NF12 matrix. Raw BF16 remains faster on the in-memory Qwen projection and uses
+129.50 MiB, compared with 97.43 MiB for NF12.
+
+The following medians cover the native GEMV call on the M4 Pro, with the framed
+matrix in RAM, a resident vector, and an FP32 destination. Each of 32 balanced
+fresh-process comparisons per worker allowance used seven warm calls per arm.
+Both builds used the same compiler, optimization, and four-group NF12 decoder.
+The control was built with `-DHAVE_APPLE_BFDOT=OFF`. All storage paths admitted
+six workers at an allowance of eight under the 64 MiB request budget. A reader
+can borrow the encoded matrix bytes directly from an in-memory frame.
+
+| Worker allowance | Actual workers | Raw widening ms | Raw BFDOT ms | Buffered NF12 widening ms | Buffered NF12 BFDOT ms | Fused NF12 widening ms | Fused NF12 BFDOT ms |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 7.44 | 4.53 | 10.72 | 7.92 | 9.29 | 5.41 |
+| 8 | 6 | 2.33 | 1.38 | 3.59 | 2.71 | 2.77 | 1.65 |
+
+At one worker the fused BFDOT call took 42% less time than fused widening,
+32% less than buffered BFDOT, and 19% more than raw BFDOT. The one-sided
+bootstrap 95% upper bounds on these three paired time ratios were 0.585, 0.682,
+and 1.203. At eight requested workers they were 0.5964, 0.6151, and 1.1935.
+The duplicate raw control had upper bounds of 1.007 and 1.003.
+
+The public Python call also allocates and writes its compressed BF16 output.
+These are single-process medians over eleven warmed calls. Reopened files used
+the ordinary OS page cache.
+
+| Worker allowance | Matrix storage | Raw BF16 ms | Buffered NF12 ms | Automatic NF12 ms |
+|---:|---|---:|---:|---:|
+| 1 | RAM | 4.60 | 8.04 | 5.51 |
+| 1 | Reopened file | 11.36 | 16.23 | 13.46 |
+| 8 | RAM | 1.19 | 3.36 | 1.44 |
+| 8 | Reopened file | 13.78 | 13.03 | 11.87 |
+
+On Qwen, raw, buffered, and fused BFDOT produced bit-identical FP32 results for
+all 3,584 rows at both allowances. The maximum absolute difference from the
+FP64 reference was 3.89e-6. All 112 NF12 blocks fed the dot product directly,
+avoiding 129.5 MiB of decoded matrix data per call. Four ordinary groups yield
+32 BF16 values from 48 bytes. Escapes go through the checked codec unpacker.
+The hardware kernel has a different reduction order from widening. Extreme
+exponents and nonfinite inputs use the widening kernel to preserve its handling
+of exceptional values. [Arm BFDOT instruction semantics](https://www.scs.stanford.edu/~zyedidia/arm64/bfdot_advsimd_vec.html)
+
+The focused Python suites passed 427 tests with one skip on macOS, 428 on the
+Linux arm64 VM, and 426 with two skips against the original native library.
+Native tests passed with hardware dispatch enabled and forced off, and the NF12,
+BF16, and matmul view tests passed under ASan and UBSan. A file-backed 32 MiB
+input chunk exercised automatic fallback to buffered GEMV under the 64 MiB
+scratch budget. Hardware speedups were measured on one M4 Pro.
+
+To reproduce the paired run, build and link a second replay as above against a
+separate C installation configured with `-DHAVE_APPLE_BFDOT=OFF`. Run from
+`bench/compute-migration` with the same fixtures.
+
+```sh
+python bf16_gemv_pairs.py /tmp/bf-replay /tmp/bf-fixtures /tmp/bfdot-results --widening-replay /tmp/bf-replay-widen
+python bf16_gemv.py public /tmp/bf-fixtures/qwen auto --threads 1 --repeat 11
+```
+
+### M4 Pro native GEMV profile and bandwidth
+
+The same 3,584 × 18,944 Qwen down projection has 67,895,296 BF16 weights.
+A pass consumes 135,790,592 logical BF16 bytes. The NF12 chunks occupy
+102,157,040 bytes including chunk headers. The vector and FP32 GEMV destination
+were resident, and the frames were already in memory. All GEMV arms produced
+the same FP32 digest. The fused arm consumed all 112 matrix blocks directly.
+
+The table gives medians of 12 fresh processes per arm with 21 warmed calls
+per process in balanced order. Profiling ran separately. GB/s is decimal.
+Stored GB/s counts matrix chunk bytes. Logical GB/s counts BF16 matrix bytes
+processed or written. GFLOP/s counts a multiply and an add per weight. The
+identical numeric values for logical GB/s and GFLOP/s follow from two bytes
+and two FLOPs per BF16 weight. These are application throughputs. Cache reuse,
+vector reads, and physical DRAM transfers are outside the byte accounting.
+
+| Native C operation | Workers | Warm ms | Stored GB/s | Logical BF16 GB/s | GFLOP/s |
+|---|---:|---:|---:|---:|---:|
+| Raw BF16 GEMV | 1 | 4.413 | 30.8 | 30.8 | 30.8 |
+| Buffered NF12 GEMV | 1 | 7.736 | 13.2 | 17.6 | 17.6 |
+| Fused NF12 GEMV | 1 | 5.240 | 19.5 | 25.9 | 25.9 |
+| NF12 decode to BF16 | 1 | 3.299 | 31.0 | 41.2 | — |
+| Raw BF16 GEMV | 6 | 1.372 | 99.0 | 99.0 | 99.0 |
+| Buffered NF12 GEMV | 6 | 2.678 | 38.2 | 50.7 | 50.7 |
+| Fused NF12 GEMV | 6 | 1.623 | 63.0 | 83.7 | 83.7 |
+| NF12 decode to BF16 | 6 | 1.130 | 90.4 | 120.2 | — |
+
+The standalone decoder passed the 14 resident NF12 chunk pointers in sequence
+to `blosc2_decompress_ctx`, reusing one context configured for one or six
+threads. It wrote the full matrix into one preallocated BF16 buffer and checked
+every byte against the original tensor before and after the timed series.
+
+Instruments Time Profiler sampled 1,000 calls per recording at 1 ms. The
+steady-state window extended from the first observed kernel sample plus 30 ms to
+the last minus 30 ms. Percentages below are exclusive running CPU samples across
+all benchmark threads. The pool column combines `shared_pool_worker` and
+`submit_shared_pool_job`.
+
+| Six-worker recording | Samples | Hottest function | Samples in function | Pool |
+|---|---:|---|---:|---:|
+| Raw BF16 GEMV | 5,336 | `bf16_dot_apple` | 88.8% | 10.0% |
+| Fused NF12 GEMV | 6,167 | `bf16_dot_apple` | 90.6% | 8.3% |
+| Standalone NF12 decode | 5,523 | `nf12_decode` | 73.7% | 25.1% |
+
+In the raw kernel the sampled loop loads BF16, checks exponent ranges, and
+executes BFDOT into four FP32 accumulators. In the fused kernel, 52.2% of its
+own samples landed in the instruction range that loads four NF12 groups, tests
+the escape marker, reconstructs the BF16 vectors, and branches on the exponent
+window. Another 6.0% landed between entry to the mixed-group path and the raw
+kernel path. Instruction-address samples locate hot code. A cycle breakdown
+between unpacking, waiting for loads, and arithmetic would require additional
+counters.
+
+The machine exposes eight performance cores, four efficiency cores, and the
+system BF16 feature. In the fused trace, Instruments observed the kernel on
+all eight performance cores over time. The eight-worker request produced seven
+512-row jobs. The default 64 MiB scratch budget admitted six workers, and the
+executor ran the last job in a separate batch. A second matched run changed
+only the C request's `max_scratch_bytes` to 96 MiB. All seven jobs then ran
+in one batch, with 64.82 MiB of reported scratch. Raw BF16 fell from 1.372
+to 0.739 ms (183.9 GFLOP/s) and fused NF12 from 1.623 to 0.875 ms
+(155.2 GFLOP/s, 116.8 GB/s of encoded input). The paired control used the same
+12-process, 21-warm-call protocol for both scratch budgets.
+
+For the profiler recordings, use the existing release C replay and the prepared
+Qwen fixture from the reproduction instructions above.
+
+```sh
+for arm in raw fused; do
+  xcrun xctrace record --template 'Time Profiler' --output "$arm.trace" \
+    --launch -- /tmp/bf-replay bf16 /tmp/bf-fixtures/qwen "$arm" 8 1000 ram fp32
+done
+```
+
+### Budget-aware BF16 GEMV row scheduling
+
+For a resident result, native BF16 GEMV partitions rows among the admitted
+workers and writes their disjoint ranges directly to the destination. It splits
+borrowed matrix chunks at block boundaries when the blocks divide the chunk,
+and prefers whole chunks for file reads and buffered decoding. Small jobs and
+layouts with too few independent storage units retain the existing grid.
+Stored output uses the destination's chunk grid.
+
+The M4 Pro replay used the same Qwen projection, resident BF16 vector, resident
+FP32 output and eight-worker allowance as the profile above. Each timing is
+the median of 16 fresh processes, with 31 warm calls per process. Before and
+after used the same release compiler, dependencies, dot kernel, and replay.
+Each randomized ordering was also run in reverse.
+
+| Scratch limit | Jobs / workers before → after | Raw BF16 before → after, ms | Fused NF12 before → after, ms |
+|---|---|---:|---:|
+| 64 MiB | 7 / 6 → 6 / 6 | 1.389 → 0.858 | 1.642 → 1.016 |
+| 96 MiB | 7 / 7 → 8 / 8 | 0.739 → 0.651 | 0.878 → 0.774 |
+
+At the default 64 MiB, the paired median latency decreased by 38% for
+both formats. At 96 MiB both decreased by 12%. New fused/raw paired time
+ratios were 1.185 and 1.187, respectively. All 112 NF12 blocks ran fused
+with zero decoded matrix bytes. The raw and fused results matched bit for
+bit. At 96 MiB the two paths delivered 208.6 and 175.4 GFLOP/s with framed
+weights of 129.5 and 97.4 MiB. Block-aligned jobs may borrow the same chunk
+from memory. The encoded-byte counter charges each such borrow at chunk size.
+
+A separate public Python check explicitly stored the output with NF12 in
+256-element chunks. Using a resident vector, raw and fused matrix inputs took
+1.162 and 1.361 ms. Using an NF12-stored vector they took 2.042 and 2.233 ms.
+These are medians of 32 warm calls in one process at the default scratch limit.
+All four produced identical BF16 values and used 14 output jobs and six workers.
+
+To reproduce the native comparison, build the release C replay as above and
+pass the scratch limit in MiB as its final argument. Omitting it uses the
+library default.
+
+```sh
+for budget in 64 96; do
+  for arm in raw fused; do
+    /tmp/bf-replay bf16 /tmp/bf-fixtures/qwen "$arm" 8 31 ram fp32 "$budget"
+  done
+done
+```
+
+### BF16/NF12 matrix and tensor contractions
+
+The M4 Pro sweep uses the Qwen2.5-7B layer 0 down projection above, 3,584 × 18,944. Its NF12 chunks occupy 97.425 MiB and the raw BF16 weights occupy 129.5 MiB. Each RHS column rotates the same BF16 seed vector by a different offset. The standalone C replay holds the weight frame and RHS in RAM, writes FP32 to a resident destination and requests eight workers with the default 64 MiB scratch budget. Six workers were admitted for the stored weights. The dense control uses an independently widened resident FP32 matrix, resident FP32 RHS, and the native Accelerate backend. Each native entry is the median of three fresh-process medians, with eleven warm calls per process and shuffled case order.
+
+| RHS columns | Raw BF16 auto ms | NF12 auto ms | NF12 ordinary decode ms | Repeated NF12 GEMV ms | Resident FP32 ms | Public all-NF12 ms | NF12 auto scratch MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.861 | 1.042 | 2.154 | 1.034 | 1.484 | 1.386 | 55.55 |
+| 2 | 1.605 | 1.858 | 10.587 | 2.079 | 3.280 | 2.538 | 56.44 |
+| 4 | 3.235 | 3.722 | 10.420 | 4.141 | 2.904 | 4.517 | 57.33 |
+| 8 | 7.009 | 5.694 | 10.396 | 8.288 | 3.190 | 6.581 | 57.19 |
+| 16 | 7.130 | 5.761 | 10.605 | 16.572 | 3.196 | 6.656 | 57.33 |
+| 32 | 7.982 | 6.277 | 11.223 | 33.139 | 3.838 | 7.214 | 57.62 |
+| 64 | 10.079 | 10.691 | 13.044 | 66.240 | 4.961 | 8.901 | 58.18 |
+
+The dense control paid a separate one-time 8.0 ms to decode the NF12 matrix and 31.7 ms to widen into newly allocated FP32 storage, including first touch. Widened weights alone occupy 259 MiB. The ordinary NF12 path decoded 129.5 MiB of matrix chunks per call. The direct path reported zero ordinary matrix-decoder bytes at every width. For widths 2–64 it fetched 102,157,040 encoded matrix bytes. The one-column scheduling grid counted 131,345,136 logical chunk-read bytes because workers shared some chunks. These software counters measure logical reads.
+
+On eligible Apple silicon row bands, one column uses the existing BFDOT GEMV. Tiles of two through four columns share unpacked weights between pairs of FP32 dot accumulators. Wider tiles unpack weights into bounded FP32 panels for repeated use by the selected GEMM backend. An early eight-column paired-dot prototype took about 7.2 ms, versus 5.7 ms with the panel route. Extreme exponents use widening arithmetic. Portable builds use buffered panels by default and can request direct row-band consumption explicitly. With arbitrary strides, batches and tensor axes the bounded reader handles ordinary NF12, raw blocks and other admitted storage. Persisted output compresses once per complete output chunk.
+
+The public column uses thirteen warm `blosc2.matmul` calls with NF12 weights, NF12 RHS, and a newly allocated BF16 output compressed with NF12. Input RHS chunks are 2,048 rows. Output chunks and blocks are 256 and 64 full-width rows. This column includes Python entry, output allocation, final rounding, and output compression. The resident C column uses a different output grid and placement. For a multi-chunk GEMV RHS, sharing the decoded vector reduced the public decode count from 35,840 to 10 on this geometry.
+
+To reproduce, build the existing standalone replay command above and prepare the Qwen fixture with the ID 41 build. Run `./replay gemm qwen auto 8 8 11` for eight columns and eight requested workers. The other arms are `raw`, `panel`, `stream`, `columns`, and `dense`. Run `python bf16_gemv.py gemm qwen --threads 8 --repeat 13` for the public sweep. The C replay checks distinct RHS columns against FP64 reductions on sampled rows. The public sweep checks decoded BF16 results. Release checks covered 54 macOS b2nd/codec tests and 431 Python linalg tests with one skip. Four focused C tests passed under ASan/UBSan on macOS and on Linux arm64 with the portable dispatch.
+
+### Production projection with stored BF16 and NF12 weights
+
+Before the batch-first fast path below, the public projection on the M4 Pro `blosc2.matmul(X, W, transpose_b=True)` used ordinary weight decoding throughout. With resident weights and a 14-chunk output, changing the weight codec moved the paired median latency by at most 1.2% for NF12 output. Computing `(W @ X.T).T` on the same stored operands was faster on both projections, including the cost of returning the batch-first BF16 result.
+
+Both weights come from layer 0 of the same Qwen2.5-7B checkpoint. The MLP down projection has shape (3584, 18944) and occupies 129.500 MiB raw or 97.425 MiB with NF12. The attention query projection, `model.layers.0.self_attn.q_proj.weight`, has shape (3584, 3584) and occupies 24.500 or 18.399 MiB. Both use 256-row chunks and 32-row full-width blocks. The query tensor is in the first shard and its little-endian BF16 bytes have SHA-256 `78d65273babb5185143ef615e459b3c418e0ad375e2a81c3f0fee15912411b52`. [Pinned checkpoint](https://huggingface.co/Qwen/Qwen2.5-7B/tree/d149729398750b98c0af14eb82c78cfe92750796)
+
+**Resident weights.** Each timing is in milliseconds. In paired cells the first value uses raw BF16 weights and the second uses NF12 weights. X always uses NF12. Both layouts return a newly allocated (batch, 3584) BF16 array. The weight-first timing includes creating a raw BF16 intermediate and materializing its transpose with the requested output codec. Scratch is native matmul scratch, including its decode cache. The separate output transpose is outside that counter.
+
+| Projection | Batch | Direct, raw output | Direct, NF12 output | Weight-first, NF12 output | Scratch MiB, direct / weight-first |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Down | 1 | 32.23 / 32.56 | 32.64 / 32.67 | 2.49 / 2.70 | 58.8 / 56.2 |
+| Down | 8 | 38.03 / 37.98 | 37.78 / 38.09 | 8.54 / 8.04 | 59.1 / 59.1 |
+| Down | 32 | 38.54 / 38.93 | 38.87 / 39.22 | 11.44 / 11.13 | 60.7 / 60.7 |
+| Down | 64 | 40.65 / 40.56 | 40.93 / 40.77 | 16.41 / 16.03 | 61.4 / 61.4 |
+| Query | 1 | 4.75 / 4.75 | 4.78 / 4.78 | 1.31 / 1.34 | 32.2 / 14.3 |
+| Query | 8 | 5.18 / 5.13 | 5.13 / 5.14 | 2.12 / 2.07 | 30.8 / 16.8 |
+| Query | 32 | 5.25 / 5.29 | 5.26 / 5.33 | 2.54 / 2.47 | 32.9 / 18.9 |
+| Query | 64 | 5.54 / 5.60 | 5.62 / 5.56 | 3.27 / 3.20 | 35.8 / 21.8 |
+
+At batch 32, both down-projection layouts used six workers and 60.7 MiB of scratch under the default 64 MiB limit. With all operands stored as NF12, ordinary decoding produced 147.0 MiB in the direct call and 17.5 MiB in the weight-first matmul. The difference equals one decoded weight matrix. Only weight-first reported fused NF12 blocks. These counters measure logical decoder output. The earlier six-worker raw/NF12 timing reversal for the standalone weight-first GEMM remains an open question.
+
+**Default output chunking.** Omitting both `chunks` and `blocks` gave one (batch, 3584) output chunk, one task and one worker for every direct call, with eight workers requested. The resident all-NF12 down projection took 133.38, 143.61, 146.69 and 152.56 ms at batches 1, 8, 32 and 64. The query projection took 25.05, 26.73, 27.49 and 28.49 ms. With explicit (batch, 256) chunks there were 14 tasks, with six workers for down and eight for query. These default-grid timings are medians of three fresh-process medians with five warm calls per case.
+
+**File-backed weights.** The same arrays were opened read-only before timing, with a warm OS file cache. The activations and output were resident. With the explicit grid and NF12 output, the paired median NF12 weight penalty for direct down projection was 2.5–4.4% across the four batches. NF12 reduced direct query latency by 12.6–14.7%. At batch 32, raw/NF12 weights took 48.43/49.54 ms for direct down and 7.66/6.68 ms for direct query. Weight-first took 25.52/26.48 ms and 5.38/4.15 ms respectively. The file-backed down weight-first arm admitted three workers.
+
+**Protocol and correctness.** Each explicit-grid timing is the median of five fresh-process medians with seven warm calls per case. The processes varied case order, and each round shuffled layout, weight codec and output codec. Input rows came from a fixed seed-42 Gaussian activation matrix rounded to BF16, using the same prefix for each batch. X used (batch, 2048) chunks and (batch, 256) blocks. Explicit output blocks were (batch, 64). Timing covered the public Python call through the completed stored output. Setup, reference computation and readback were outside the interval. These are isolated linear projections without bias or checkpoint-load time.
+
+The harness verified every stored weight word and every output against FP64 reductions (`rtol=0.004`, `atol=0.001`). Each layout produced identical BF16 bits across the weight/output codecs. The layouts also matched bit-for-bit at batches 8, 32 and 64. At batch 1 both layouts met the FP64 tolerance and produced different hashes on both projections.
+
+To reproduce, use the BF16 and NF12-enabled build and the two exported little-endian BF16 tensors. Run from `bench/compute-migration` with fresh fixture directories. The command emits one JSON record per case with median latency and the native execution report. [Build and down-projection fixture](#reproduction-and-compatibility)
+
+```sh
+python bf16_gemv.py prepare /tmp/bf-fixtures/down qwen --weights down.bf16
+python bf16_gemv.py prepare /tmp/bf-fixtures/query qwen-query --weights query.bf16
+for fixture in /tmp/bf-fixtures/down /tmp/bf-fixtures/query; do
+  for seed in 9213 9214 9215 9216 9217; do
+    python bf16_gemv.py projection "$fixture" --order-seed "$seed"
+    python bf16_gemv.py projection "$fixture" --order-seed "$seed" --file
+  done
+  for seed in 9213 9214 9215; do
+    python bf16_gemv.py projection "$fixture" --order-seed "$seed" --repeat 5 --default-grid
+  done
+done
+```
+
+### Native batch-first BF16 projection
+
+For an eligible transposed raw BF16 or NF12 weight matrix, the native executor computes by physical weight rows and writes the result in batch-first order. It splits a large output chunk across workers when the destination grid supplies too few tasks. Workers fill disjoint features. One owner encodes and publishes the completed chunk. This preserves the requested output shape, chunks, blocks and codec. The fast path supports a resident destination and stored BF16 or FP32 output.
+
+The M4 Pro runs below used `blosc2.matmul(X, W, transpose_b=True)` with resident weights, NF12 activations and NF12 output. All calls used the default output grid, an eight-worker request and the default 64 MiB scratch budget. Times are medians of three fresh-process medians, with seven warm calls per case. Both weight codecs produced identical output bits for each projection and batch. Every output was checked against FP64.
+
+| Tokens | Down, raw BF16 ms | Down, NF12 ms | Query, raw BF16 ms | Query, NF12 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1.27 | 1.46 | 0.34 | 0.37 |
+| 8 | 6.30 | 6.76 | 1.09 | 1.02 |
+| 32 | 9.54 | 9.86 | 1.56 | 1.60 |
+| 64 | 14.53 | 15.15 | 2.41 | 2.41 |
+
+At 32 tokens, the previous all-NF12 default-grid times were 146.69 ms for down and 27.49 ms for query. Both outputs still occupied one chunk. The new path used six workers and 61.09 MiB of scratch for down, and eight workers and 19.22 MiB for query. On the same machine the single-worker NEON codec encoder packed the down weights in 21.89 ms versus 52.47 ms for the previous scalar implementation, with byte-identical compressed blocks.
+
+Run `python bench/linalg-qwen-nf12.py` from the repository root for a short public benchmark with codec, GEMV and GEMM timings. The script downloads the pinned down-projection tensor on first use and verifies its checksum. For the two-shape sweep use the `projection --default-grid` commands in the preceding section. [Quick benchmark](../bench/linalg-qwen-nf12.py)

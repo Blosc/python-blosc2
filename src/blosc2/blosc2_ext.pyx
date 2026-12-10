@@ -7034,6 +7034,50 @@ cdef extern from "b2nd_matmul.h":
                                b2nd_matmul_view_report *) nogil
 
 
+cdef extern from *:
+    """
+    #include "b2nd_matmul.h"
+    static bool py_has_bfdot(void) {
+    #if defined(B2ND_BF16_GEMV_API) && B2ND_BF16_GEMV_API >= 2
+      return b2nd_has_bfdot() != 0;
+    #else
+      return false;
+    #endif
+    }
+    static int py_bf16_product(const b2nd_matmul_view *a, const b2nd_matmul_view *x,
+        const b2nd_matmul_view *y, const b2nd_matmul_options *options, int mode, int naxes, const int *la, const int *ra,
+        b2nd_matmul_view_report *execution, size_t *counts) {
+    #if defined(B2ND_BF16_GEMV_API)
+      b2nd_bf16_report r = {0};
+    #if defined(B2ND_BF16_MATMUL_API)
+      int rc = naxes >= 0 ? b2nd_tensordot_bf16(a, x, naxes, la, ra, y, options, &r) :
+          b2nd_matmul_bf16_views(a, x, y, options, (b2nd_bf16_mode)mode, &r);
+    #else
+      if (naxes >= 0) return 1;
+      bool fused = mode < 0 ? py_has_bfdot() : mode != 0;
+      int rc = b2nd_gemv_bf16(a, x, y, options, fused, &r);
+      // A metadata-only decline precedes all writes. An ordinary decode may fit a smaller budget.
+      if (rc == 1 && mode < 0 && fused)
+        rc = b2nd_gemv_bf16(a, x, y, options, false, &r);
+    #endif
+      *execution = r.matmul;
+      counts[0] = r.fused_blocks;
+      counts[1] = r.raw_blocks;
+      counts[2] = r.buffered_blocks;
+      counts[3] = r.special_blocks;
+      counts[4] = r.encoded_bytes;
+      return rc;
+    #else
+      return 1;
+    #endif
+    }
+    """
+    c_bool py_has_bfdot() noexcept nogil
+    int py_bf16_product(const b2nd_matmul_view *, const b2nd_matmul_view *, const b2nd_matmul_view *,
+                     const b2nd_matmul_options *, int, int, const int *, const int *,
+                     b2nd_matmul_view_report *, size_t *) noexcept nogil
+
+
 cdef object matmul_view_binding(object op, b2nd_matmul_view *view, object axes=None):
     cdef NDArray array
     cdef np.ndarray resident
@@ -7067,7 +7111,7 @@ cdef object matmul_view_binding(object op, b2nd_matmul_view *view, object axes=N
     return owner
 
 
-def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape=None):
+def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape=None, bf16_fused=None, contract_axes=None):
     """One native request; None is a metadata-only admission decline."""
     cdef b2nd_matmul_view sources[2], target
     cdef b2nd_matmul_view_report report
@@ -7078,9 +7122,21 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
     memset(&options, 0, sizeof(options))
     operands = tuple(op.src if type(op) is blosc2.SimpleProxy else op for op in (left, right))
     arrays = tuple(op for op in (*operands, out) if isinstance(op, NDArray))
+    cdef int fusion_mode, naxes = -1
+    cdef int la[B2ND_MAX_DIM], ra[B2ND_MAX_DIM]
+    cdef size_t counts[5]
+    cdef c_bool bf16 = (left.dtype.name == "bfloat16" and left.dtype == right.dtype and left.dtype.isnative
+                        and (out.dtype == left.dtype or out.dtype == np.dtype("float32")))
+    if contract_axes is not None:
+        if not bf16: return None
+        naxes = len(contract_axes[0])
+        if naxes > B2ND_MAX_DIM or naxes != len(contract_axes[1]):
+            raise ValueError("Invalid tensor contraction axes")
+        for d in range(naxes):
+            la[d], ra[d] = contract_axes[0][d], contract_axes[1][d]
     owners = []
     with HandleLocks(arrays):
-        if out.dtype not in (np.dtype("float32"), np.dtype("float64")):
+        if not bf16 and out.dtype not in (np.dtype("float32"), np.dtype("float64")):
             return None
         if isinstance(out, NDArray):
             array = out
@@ -7095,9 +7151,9 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
         for i, op in enumerate(operands):
             if not isinstance(op, (NDArray, np.ndarray)):
                 return None
-            if (op.dtype != out.dtype or not op.ndim or op.ndim > B2ND_MAX_DIM
+            if ((not bf16 and op.dtype != out.dtype) or (not op.ndim and naxes < 0) or op.ndim > B2ND_MAX_DIM
                     or op.ndim + (1 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM
-                    or (vector_axis is None and output_shape is None and op.ndim < 2)):
+                    or (naxes < 0 and vector_axis is None and output_shape is None and op.ndim < 2)):
                 return None
             if isinstance(op, NDArray):
                 array = op
@@ -7125,7 +7181,7 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
                 sources[i].shape[rank] = length if i == 0 else 1
                 sources[i].strides[rank-1] = 0 if i == 0 else stride
                 sources[i].strides[rank] = stride if i == 0 else 0
-            elif op.ndim == 1:
+            elif naxes < 0 and op.ndim == 1:
                 length = sources[i].shape[0]
                 stride = sources[i].strides[0]
                 sources[i].ndim = 2
@@ -7149,7 +7205,15 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
             target.strides[target.ndim] = target.typesize
             target.strides[target.ndim+1] = target.typesize
             target.ndim += 2
-        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+        if bf16:
+            fusion_mode = -1 if bf16_fused is None else int(bool(bf16_fused))
+            if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+                with nogil:
+                    rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
+                _nogil_exit()
+            else:
+                rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
+        elif _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
             with nogil:
                 rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
             _nogil_exit()
@@ -7158,7 +7222,7 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
         if rc == 1:
             return None
         _check_rc(rc, "Could not compute floating matrix product")
-        return {"route": "native-vecdot" if vector_axis is not None else
+        info = {"route": "native-vecdot" if vector_axis is not None else
                 "native-gemv" if report.execution.gemv else "native-gemm",
                 "tasks": report.execution.tasks, "workers": report.execution.workers,
                 "kernel_calls": report.execution.kernel_calls, "decodes": report.execution.decodes,
@@ -7168,6 +7232,19 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
                 "gathered_bytes": report.execution.gathered_bytes,
                 "blas_threads": report.blas_threads, "isolated_blas": bool(report.isolated_blas),
                 "backend": ("auto", "naive", "accelerate", "cblas")[report.execution.backend]}
+        if bf16:
+            info.update(route=("native-bf16-tensordot" if naxes >= 0 else
+                               "native-bf16-vecdot" if vector_axis is not None else
+                               "native-bf16-gemv" if report.execution.gemv else "native-bf16-gemm"),
+                        bfdot_available=bool(py_has_bfdot()),
+                        fused_blocks=counts[0], raw_blocks=counts[1],
+                        buffered_blocks=counts[2], special_blocks=counts[3], encoded_bytes=counts[4])
+        return info
+
+
+def _has_nf12():
+    cdef const char *name = NULL
+    return blosc2_compcode_to_compname(blosc2.Codec.NF12.value, &name) >= 0 and name != NULL and name == b"nf12"
 
 
 def _matmul_integer_available():
@@ -8192,6 +8269,16 @@ cdef class NDArray:
             raise ValueError("Only NumPy dtypes are supported")
         cdef char *bytes_dtype = self.array.dtype
         str_dtype = bytes_dtype.decode("utf-8")
+        if str_dtype in ("<bfloat16", ">bfloat16"):
+            if self.array.sc.typesize != 2:
+                raise ValueError("Invalid BF16 element width")
+            try:
+                dtype = np.dtype(np.bfloat16)
+            except AttributeError:
+                from ml_dtypes import bfloat16
+                dtype = np.dtype(bfloat16)
+            self._dtype = dtype.newbyteorder(str_dtype[0])
+            return self._dtype
         try:
             dtype = np.dtype(str_dtype)
         except (ValueError, TypeError):
@@ -9659,7 +9746,18 @@ cdef _B2ndContext create_b2nd_context(shape, chunks, blocks, dtype, kwargs):
         if isinstance(dtype, np.dtypes.StrDType) or dtype == np.str_:
             kwargs['cparams']['filters'] = [blosc2.Filter.NOFILTER] * 5 + [blosc2.Filter.SHUFFLE]
             kwargs['cparams']['filters_meta'] = [0] * 5 + [4] # unicode char bytesize
-    if dtype.kind == 'V':
+    if kwargs['cparams'].get('codec') in (blosc2.Codec.NF12, blosc2.Codec.NF12.value):
+        if not _has_nf12():
+            raise ValueError("This C-Blosc2 build does not provide the NF12 codec")
+        if dtype.name != "bfloat16":
+            raise ValueError("NF12 requires a bfloat16 array")
+        params = kwargs['cparams']
+        params.setdefault("filters", [blosc2.Filter.NOFILTER] * BLOSC2_MAX_FILTERS)
+        params.setdefault("splitmode", blosc2.SplitMode.NEVER_SPLIT)
+    if dtype.name == "bfloat16":
+        little = np.little_endian if dtype.byteorder in ("=", "|") else dtype.byteorder == "<"
+        str_dtype = "<bfloat16" if little else ">bfloat16"
+    elif dtype.kind == 'V':
         str_dtype = str(dtype)
     else:
         str_dtype = dtype.str
@@ -9893,7 +9991,9 @@ def asarray(ndarray, chunks, blocks, **kwargs):
     interface = ndarray.__array_interface__
     shape = interface["shape"]
     dtype = interface["typestr"]
-    if dtype.startswith("|V") and "descr" in interface:
+    if isinstance(ndarray, np.ndarray) and ndarray.dtype.name == "bfloat16":
+        dtype = ndarray.dtype
+    elif dtype.startswith("|V") and "descr" in interface:
         # Structured dtype
         dtype = interface["descr"]
     cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, dtype, kwargs)

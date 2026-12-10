@@ -63,17 +63,31 @@ def _same_native_integer_inputs(x1, x2):
     )
 
 
+def _bf16_pair(a, b):
+    return a.dtype.name == "bfloat16" and a.dtype == b.dtype
+
+
+def _contraction_dtype(a, b, kwargs):
+    dtype = blosc2.result_type(a, b)
+    if _bf16_pair(a, b):
+        dtype = np.dtype(kwargs.pop("dtype", dtype))
+        if dtype != a.dtype and dtype != np.dtype("float32"):
+            raise ValueError("BF16 contractions support BF16 or float32 output")
+    return dtype
+
+
+def _op_batch_selection(op, chunk):
+    # Map the result-chunk batch coords onto the operand, clamping
+    # broadcast (size-1) operand dims which the result chunk may overrun.
+    batch = chunk[len(chunk) - (op.ndim - 2) :]
+    return tuple(slice(0, 1) if op.shape[i] == 1 else s for i, s in enumerate(batch))
+
+
 def _matmul_chunked(
     x1: blosc2.Array, x2: blosc2.NDArray, result: blosc2.NDArray, n: int, m: int, k: int
 ) -> None:
     p, q = result.chunks[-2:]
     r = x2.chunks[-1]
-
-    def _op_batch_selection(op, chunk):
-        # Map the result-chunk batch coords onto the operand, clamping
-        # broadcast (size-1) operand dims which the result chunk may overrun.
-        batch = chunk[len(chunk) - (op.ndim - 2) :]
-        return tuple(slice(0, 1) if op.shape[i] == 1 else s for i, s in enumerate(batch))
 
     intersecting_chunks = get_intersecting_chunks((), result.shape[:-2], result.chunks[:-2])
     for chunk in intersecting_chunks:
@@ -194,6 +208,12 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
         The first input array.
     x2: :ref:`NDArray` | np.ndarray
         The second input array.
+    transpose_b: bool, optional
+        For BF16 inputs, multiply by the last-two-axis transpose of the stored
+        right operand without materializing its transpose.
+    dtype: dtype, optional
+        BF16 inputs accumulate in float32. Select float32 to keep the accumulator
+        precision or use the default BF16 result for a single final rounding.
     kwargs: Any, optional
         Keyword arguments that are supported by the :func:`empty` constructor.
 
@@ -251,17 +271,25 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
     # Makes a SimpleProxy if inputs are not blosc2 arrays
     x1, x2 = blosc2.as_simpleproxy(x1, x2)
 
+    transpose_b = kwargs.pop("transpose_b", False)
+    if transpose_b and (x2.ndim < 2 or not _bf16_pair(x1, x2)):
+        raise ValueError("transpose_b requires BF16 operands and a matrix right operand")
+    right_axes = list(range(x2.ndim))
+    if transpose_b:
+        right_axes[-2:] = right_axes[-2:][::-1]
+    right_shape = tuple(x2.shape[i] for i in right_axes)
+
     # Validate matrix multiplication compatibility
     if not x1.ndim or not x2.ndim:
         raise ValueError("Arguments can't be scalars.")
-    if x1.shape[builtins.max(-1, -len(x2.shape))] != x2.shape[builtins.max(-2, -len(x2.shape))]:
+    if x1.shape[builtins.max(-1, -len(x2.shape))] != right_shape[builtins.max(-2, -len(right_shape))]:
         raise ValueError("Shapes are not aligned for matrix multiplication.")
 
     _check_linalg_destination(x1, x2, kwargs.get("urlpath"))
 
     x1_is_vector, x2_is_vector = x1.ndim == 1, x2.ndim == 1
     n, k = (1, x1.shape[-1]) if x1_is_vector else x1.shape[-2:]
-    m = 1 if x2_is_vector else x2.shape[-1]
+    m = 1 if x2_is_vector else right_shape[-1]
     matrix_shape = np.broadcast_shapes(x1.shape[:-2], x2.shape[:-2]) + (n, m)
     vector_axes = {len(matrix_shape) - 2} if x1_is_vector else set()
     if x2_is_vector:
@@ -273,12 +301,39 @@ def matmul(x1: blosc2.Array, x2: blosc2.NDArray, **kwargs: Any) -> blosc2.NDArra
         if grid is not None and len(grid) == len(matrix_shape):
             kwargs[key] = tuple(size for d, size in enumerate(grid) if d not in vector_axes)
     kwargs["_chunksize_reduc_factor"] = 1
-    result = blosc2.zeros(result_shape, dtype=blosc2.result_type(x1, x2), **kwargs)
+    result = blosc2.zeros(result_shape, dtype=_contraction_dtype(x1, x2, kwargs), **kwargs)
 
     global try_miniexpr
     native_report = getattr(blosc2.blosc2_ext, "_matmul_float", lambda *a, **k: None)(
-        x1, x2, result, output_shape=matrix_shape
+        x1,
+        x2,
+        result,
+        output_shape=matrix_shape,
+        **({"axes": (range(x1.ndim), right_axes)} if transpose_b else {}),
     )
+    if native_report is None and _bf16_pair(x1, x2):
+        # A Python filter or an oversized native chunk can require the bounded compatibility route.
+        for region in get_intersecting_chunks((), result.shape, result.chunks):
+            selection = region.raw
+            batches = selection[: len(matrix_shape) - 2]
+            row = slice(0, 1) if x1_is_vector else selection[len(batches)]
+            col = slice(0, 1) if x2_is_vector else selection[-1]
+
+            acc = np.zeros(tuple(s.stop - s.start for s in selection), dtype=np.float32)
+            for start in range(0, k, 512):
+                inner = slice(start, builtins.min(start + 512, k))
+                a = x1[inner if x1_is_vector else _op_batch_selection(x1, batches) + (row, inner)].astype(
+                    "f4"
+                )
+                key = (
+                    inner
+                    if x2_is_vector
+                    else _op_batch_selection(x2, batches) + ((col, inner) if transpose_b else (inner, col))
+                )
+                b = x2[key].astype("f4")
+                acc += a @ (b.swapaxes(-1, -2) if transpose_b else b)
+            result[selection] = acc.astype(result.dtype)
+        native_report = {"route": "compatibility-bf16-matmul"}
     if native_report is None and 0 not in matrix_shape + x1.shape + x2.shape:
         if x1_is_vector:
             x1 = blosc2.expand_dims(x1, axis=0)
@@ -344,6 +399,10 @@ def tensordot(  # noqa: C901
     kwargs: Any, optional
         Keyword arguments that are supported by the :func:`empty` constructor.
 
+    dtype: dtype, optional
+        With BF16 operands, request a float32 result or keep the default BF16
+        result. Both use float32 accumulation.
+
     Returns
     -------
     out: blosc2.NDArray
@@ -357,6 +416,23 @@ def tensordot(  # noqa: C901
     x1, x2 = blosc2.as_simpleproxy(x1, x2)
     _check_linalg_destination(x1, x2, kwargs.get("urlpath"))
 
+    if _bf16_pair(x1, x2):
+        if isinstance(axes, (int, np.integer)):
+            if not 0 <= axes <= builtins.min(x1.ndim, x2.ndim):
+                raise ValueError("Invalid number of contraction axes")
+            axes = (list(range(x1.ndim - axes, x1.ndim)), list(range(axes)))
+        if len(axes) != 2:
+            raise ValueError("Expected paired contraction axes")
+        normalized = []
+        for op, group in zip((x1, x2), axes, strict=True):
+            group = (group,) if isinstance(group, (int, np.integer)) else tuple(group)
+            if any(not isinstance(i, (int, np.integer)) or not -op.ndim <= i < op.ndim for i in group):
+                raise ValueError("Invalid contraction axis")
+            group = [i % op.ndim for i in group]
+            if len(set(group)) != len(group):
+                raise ValueError("Duplicate contraction axis")
+            normalized.append(group)
+        axes = tuple(normalized)
     if isinstance(axes, tuple):
         a_axes, b_axes = axes
         a_axes = list(a_axes)
@@ -407,7 +483,13 @@ def tensordot(  # noqa: C901
         return matmul(x1, x2, **kwargs)
 
     result_shape = tuple(x1shape[a_keep]) + tuple(x2shape[b_keep])
-    result = blosc2.zeros(result_shape, dtype=blosc2.result_type(x1, x2), **kwargs)
+    result = blosc2.zeros(result_shape, dtype=_contraction_dtype(x1, x2, kwargs), **kwargs)
+
+    if fast_path is None and _bf16_pair(x1, x2):
+        report = blosc2.blosc2_ext._matmul_float(x1, x2, result, contract_axes=(a_axes, b_axes))
+        if report is not None:
+            result._native_execution_report = report
+            return result
 
     if (
         fast_path is None
@@ -423,8 +505,12 @@ def tensordot(  # noqa: C901
             result._native_execution_report = report
             return result
 
+    if _bf16_pair(x1, x2) and (0 in result_shape or 0 in a_shape_red):
+        result._native_execution_report = {"route": "compatibility-python-tensordot"}
+        return result
+
     op_chunks = [
-        slice_to_chunktuple(slice(0, s, 1), c) for s, c in zip(x1shape[a_axes], a_chunks_red, strict=True)
+        slice_to_chunktuple(slice(0, s, 1), c) for s, c in zip(a_shape_red, a_chunks_red, strict=True)
     ]
     res_chunks = [
         slice_to_chunktuple(s, c)
@@ -455,6 +541,7 @@ def tensordot(  # noqa: C901
         a_selection = tuple(next(rchunk_iter) if a else slice(None, None, 1) for a in a_keep)
         b_selection = tuple(next(rchunk_iter) if b else slice(None, None, 1) for b in b_keep)
         res_chunks = tuple(s.stop - s.start for s in res_chunk)
+        acc = np.zeros(res_chunks, dtype="f4") if _bf16_pair(x1, x2) else None
         for ochunk in product(*op_chunks):
             if not fast_path:  # operands too big, have to go chunk-by-chunk
                 op_chunk = tuple(
@@ -484,12 +571,40 @@ def tensordot(  # noqa: C901
             )
             at = nptranspose(bx1, newaxes_a).reshape(newshape_a)
             bt = nptranspose(bx2, newaxes_b).reshape(newshape_b)
-            res = np.dot(at, bt)
-            result[res_chunk] += res.reshape(res_chunks)
+            if acc is None:
+                result[res_chunk] += np.dot(at, bt).reshape(res_chunks)
+            else:
+                acc += np.dot(at.astype("f4"), bt.astype("f4")).reshape(res_chunks)
             if fast_path:  # already done everything
                 break
+        if acc is not None:
+            result[res_chunk] = acc.astype(result.dtype)
     result._native_execution_report = {"route": "compatibility-python-tensordot"}
     return result
+
+
+def _resident_vecdot(x1, x2, axis, fast_path, kwargs):
+    bf16 = _bf16_pair(x1, x2)
+    dtype = _contraction_dtype(x1, x2, kwargs) if bf16 else x1.dtype
+    rank = builtins.min(x1.ndim, x2.ndim)
+    if (
+        fast_path is None
+        and x1.dtype == x2.dtype
+        and (bf16 or dtype in (np.dtype("float32"), np.dtype("float64")))
+        and isinstance(axis, (int, np.integer))
+        and -rank <= axis < rank
+        and x1.shape[axis] == x2.shape[axis]
+    ):
+        shape = np.broadcast_shapes(
+            x1.shape[: axis % x1.ndim] + x1.shape[axis % x1.ndim + 1 :],
+            x2.shape[: axis % x2.ndim] + x2.shape[axis % x2.ndim + 1 :],
+        )
+        result = np.empty(shape, dtype=dtype)
+        if blosc2.blosc2_ext._matmul_float(x1, x2, result, vector_axis=axis) is not None:
+            return result[()] if not shape else result
+    if bf16:
+        return npvecdot(x1.astype("f4"), x2.astype("f4"), axis=axis).astype(dtype)
+    return npvecdot(x1, x2, axis=axis)
 
 
 def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> blosc2.NDArray:
@@ -510,6 +625,10 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
         The axis (dimension) of x1 and x2 containing the vectors for which to compute the dot product.
         Should be an integer on the interval [-N, -1], where N is min(x1.ndim, x2.ndim). Default: -1.
 
+    dtype: dtype, optional
+        With BF16 operands, request a float32 result or keep the default BF16
+        result. Both use float32 accumulation.
+
     Returns
     -------
     out: blosc2.NDArray
@@ -520,24 +639,7 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
     """
     fast_path = kwargs.pop("fast_path", None)  # for testing purposes
     if isinstance(x1, np.ndarray) and isinstance(x2, np.ndarray):
-        if (
-            fast_path is not None
-            or x1.dtype != x2.dtype
-            or x1.dtype not in (np.dtype("float32"), np.dtype("float64"))
-            or not isinstance(axis, (int, np.integer))
-            or not -builtins.min(x1.ndim, x2.ndim) <= axis < builtins.min(x1.ndim, x2.ndim)
-            or x1.shape[axis] != x2.shape[axis]
-        ):
-            return npvecdot(x1, x2, axis=axis)
-        shape = np.broadcast_shapes(
-            x1.shape[: axis % x1.ndim] + x1.shape[axis % x1.ndim + 1 :],
-            x2.shape[: axis % x2.ndim] + x2.shape[axis % x2.ndim + 1 :],
-        )
-        result = np.empty(shape, dtype=x1.dtype)
-        report = blosc2.blosc2_ext._matmul_float(x1, x2, result, vector_axis=axis)
-        if report is not None:
-            return result[()] if not shape else result
-        return npvecdot(x1, x2, axis=axis)
+        return _resident_vecdot(x1, x2, axis, fast_path, kwargs)
 
     # Makes a SimpleProxy if inputs are not blosc2 arrays
     x1, x2 = blosc2.as_simpleproxy(x1, x2)
@@ -562,13 +664,19 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
         raise ValueError("x1 and x2 must have same shapes along reduction dimensions")
 
     result_shape = np.broadcast_shapes(x1shape[a_keep], x2shape[b_keep])
-    result_dtype = blosc2.result_type(x1, x2)
+    result_dtype = _contraction_dtype(x1, x2, kwargs)
     result = blosc2.zeros(result_shape, dtype=result_dtype, **kwargs)
-    if fast_path is None and x1.dtype == x2.dtype and x1.dtype in (np.dtype("float32"), np.dtype("float64")):
-        report = blosc2.blosc2_ext._matmul_float(x1, x2, result, vector_axis=axis)
-        if report is not None:
-            result._native_execution_report = report
-            return result
+    if (
+        fast_path is None
+        and x1.dtype == x2.dtype
+        and (_bf16_pair(x1, x2) or x1.dtype in (np.dtype("float32"), np.dtype("float64")))
+        and (report := blosc2.blosc2_ext._matmul_float(x1, x2, result, vector_axis=axis)) is not None
+    ):
+        result._native_execution_report = report
+        return result
+    if _bf16_pair(x1, x2) and (0 in result_shape or not a_shape_red):
+        result._native_execution_report = {"route": "compatibility-python-vecdot"}
+        return result
     if fast_path is None and _same_native_integer_inputs(x1, x2):
         # Multiplication and summation in the same integer width preserve the modular dot product.
         return (x1 * x2).sum(axis=axis, dtype=result.dtype, out=result)
@@ -595,15 +703,18 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
         # handle broadcasting - if x1, x2 different ndim, could have to prepend 1s
         rchunk_iter = (
             slice(0, 1, 1) if s == 1 else r
-            for r, s in zip(res_chunk[-x1.ndim + 1 :], x1shape[a_keep], strict=True)
+            for r, s in zip(res_chunk[len(res_chunk) - (x1.ndim - 1) :], x1shape[a_keep], strict=True)
         )
         a_selection = tuple(next(rchunk_iter) if a else slice(None, None, 1) for a in a_keep)
         rchunk_iter = (
             slice(0, 1, 1) if s == 1 else r
-            for r, s in zip(res_chunk[-x2.ndim + 1 :], x2shape[b_keep], strict=True)
+            for r, s in zip(res_chunk[len(res_chunk) - (x2.ndim - 1) :], x2shape[b_keep], strict=True)
         )
         b_selection = tuple(next(rchunk_iter) if b else slice(None, None, 1) for b in b_keep)
 
+        acc = (
+            np.zeros(tuple(s.stop - s.start for s in res_chunk), dtype="f4") if _bf16_pair(x1, x2) else None
+        )
         for ochunk in range(0, a_shape_red, a_chunks_red):
             if not fast_path:  # operands too big, go chunk-by-chunk
                 op_chunk = (slice(ochunk, builtins.min(ochunk + a_chunks_red, x1.shape[a_axes]), 1),)
@@ -611,10 +722,14 @@ def vecdot(x1: blosc2.NDArray, x2: blosc2.NDArray, axis: int = -1, **kwargs) -> 
                 b_selection = b_selection[:b_axes] + op_chunk + b_selection[b_axes + 1 :]
             bx1 = x1[a_selection]
             bx2 = x2[b_selection]
-            res = npvecdot(bx1, bx2, axis=axis)  # handles conjugation of bx1
-            result[res_chunk] += res
+            if acc is None:
+                result[res_chunk] += npvecdot(bx1, bx2, axis=axis)
+            else:
+                acc += npvecdot(bx1.astype("f4"), bx2.astype("f4"), axis=axis)
             if fast_path:  # already done everything
                 break
+        if acc is not None:
+            result[res_chunk] = acc.astype(result.dtype)
     result._native_execution_report = {"route": "compatibility-python-vecdot"}
     return result
 

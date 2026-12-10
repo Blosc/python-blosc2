@@ -1573,3 +1573,214 @@ def test_set_pref_matmul_rejects_frame_backed_operands(storage, tmp_path):
     for inputs in ({"x1": a, "x2": b}, {"x1": b, "x2": a}):
         with pytest.raises(ValueError, match="frame-backed"):
             out._set_pref_matmul(inputs, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
+
+
+def test_bf16_nf12_gemv(tmp_path):
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires the native NF12 codec")
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    rng = np.random.default_rng(42)
+    a = rng.standard_normal((513, 128)).astype(dtype)
+    x = rng.standard_normal(128).astype(dtype)
+    path = tmp_path / "weights.b2nd"
+    aa = blosc2.asarray(
+        a, chunks=(128, 128), blocks=(8, 128), urlpath=path, cparams=blosc2.CParams(codec=blosc2.Codec.NF12)
+    )
+    del aa
+    aa = blosc2.open(path, mode="r")
+    assert aa.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(aa[127:131, 3:18].view("u2"), a[127:131, 3:18].view("u2"))
+    stored = aa @ x
+    default_report = stored._native_execution_report
+    assert default_report["route"] == "native-bf16-gemv"
+    assert bool(default_report["fused_blocks"]) == default_report["bfdot_available"]
+    reference = np.empty(a.shape[0], dtype="f4")
+    fused = np.empty_like(reference)
+    for result, use_fusion in ((reference, False), (fused, True)):
+        report = blosc2.blosc2_ext._matmul_float(
+            aa, x, result, output_shape=(len(a), 1), bf16_fused=use_fusion
+        )
+        assert (report["fused_blocks"] > 0) == use_fusion
+        assert report["encoded_bytes"] >= aa.schunk.cbytes
+    raw = blosc2.asarray(a, chunks=aa.chunks, blocks=aa.blocks, cparams={"clevel": 0})
+    for vector in (x, blosc2.asarray(x, chunks=(37,), blocks=(37,))):
+        outputs = []
+        for matrix, fuse in ((raw, False), (aa, False), (aa, True)):
+            output = np.empty_like(reference)
+            assert blosc2_ext._matmul_float(
+                matrix, vector, output, output_shape=(len(a), 1), bf16_fused=fuse
+            )
+            outputs.append(output.view("u4"))
+        np.testing.assert_array_equal(outputs[0], outputs[1])
+        np.testing.assert_array_equal(outputs[0], outputs[2])
+    np.testing.assert_array_equal(reference.view("u4"), fused.view("u4"))
+    np.testing.assert_array_equal(stored[:].view("u2"), fused.astype(dtype).view("u2"))
+    np.testing.assert_allclose(fused, a.astype("f8") @ x.astype("f8"), rtol=2e-5, atol=1e-5)
+    result_path = tmp_path / "output.b2nd"
+    out = blosc2.matmul(aa, x, urlpath=result_path, cparams={"codec": blosc2.Codec.NF12})
+    assert out._native_execution_report["route"] == "native-bf16-gemv"
+    del out
+    np.testing.assert_array_equal(blosc2.open(result_path)[:].view("u2"), stored[:].view("u2"))
+
+    swapped = a.byteswap().view(a.dtype.newbyteorder())
+    swapped_array = blosc2.asarray(swapped, cparams={"codec": blosc2.Codec.NF12})
+    assert swapped_array.dtype == swapped.dtype
+    assert swapped_array[:].tobytes() == swapped.tobytes()
+    with pytest.raises(ValueError, match="requires a bfloat16"):
+        blosc2.asarray(a.view("u2"), cparams={"codec": blosc2.Codec.NF12})
+
+    # Alternate dense, verbatim and zero chunks in one ordinary frame.
+    wide = rng.integers(0, 65536, size=(128, 128), dtype="u2")
+    wide = ((wide & 0x807F) | (((wide >> 7) % 120 + 60) << 7)).view(dtype)
+    mixed = np.concatenate((a[:128], wide, np.zeros_like(wide)))
+    bands = blosc2.asarray(mixed, chunks=(128, 128), blocks=(8, 128), cparams={"codec": blosc2.Codec.NF12})
+    y = np.empty(len(mixed), dtype="f4")
+    report = blosc2_ext._matmul_float(bands, x, y, output_shape=(len(y), 1), bf16_fused=True)
+    assert report["fused_blocks"]
+    assert report["raw_blocks"]
+    assert report["special_blocks"]
+    np.testing.assert_array_equal(bands[:].view("u2"), mixed.view("u2"))
+    np.testing.assert_allclose(y, mixed.astype("f8") @ x.astype("f8"), rtol=2e-5, atol=1e-5)
+
+    # A long cancelling dot uses an error scale independent of its near-zero result.
+    half = rng.standard_normal(4096).astype(dtype)
+    cancel = np.concatenate((half, -half)).reshape(1, -1)
+    ones = np.ones(cancel.shape[1], dtype=dtype)
+    out32 = np.empty(1, dtype="f4")
+    assert blosc2_ext._matmul_float(cancel, ones, out32, output_shape=(1, 1))
+    terms = cancel.astype("f8") * ones.astype("f8")
+    assert abs(out32[0] - terms.sum()) <= np.finfo("f4").eps * cancel.size * np.abs(terms).sum()
+
+
+def test_bf16_contractions(tmp_path):
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires native NF12")
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    rng = np.random.default_rng(3584)
+    cp = {"codec": blosc2.Codec.NF12}
+
+    def values(shape):
+        return (rng.integers(-15, 16, size=shape) / 8).astype(dtype)
+
+    a, b = values((2, 1, 5, 65)), values((3, 65, 7))
+    aa, bb = blosc2.asarray(a, cparams=cp), blosc2.asarray(b, cparams=cp)
+    path = tmp_path / "product.b2nd"
+    out = blosc2.matmul(aa, bb, chunks=(1, 2, 3, 4), cparams=cp, urlpath=path)
+    assert out._native_execution_report["route"] == "native-bf16-gemm"
+    expected = a.astype("f4") @ b.astype("f4")
+    np.testing.assert_array_equal(blosc2.open(path)[:].view("u2"), expected.astype(dtype).view("u2"))
+    np.testing.assert_array_equal(
+        blosc2.matmul(aa, blosc2.asarray(b.swapaxes(-1, -2)), transpose_b=True, dtype="f4")[:], expected
+    )
+
+    w, rhs = values((33, 72)), values((72, 7))
+    stored = blosc2.asarray(w, chunks=(16, 72), blocks=(4, 72), cparams=cp)
+    for fused in (True, False):
+        dst = np.empty((33, 7), dtype="f4")
+        report = blosc2_ext._matmul_float(stored, rhs, dst, bf16_fused=fused)
+        assert bool(report["fused_blocks"]) == fused
+        np.testing.assert_array_equal(dst, w.astype("f4") @ rhs.astype("f4"))
+    for axis, other in [(-1, values((1, 4, 5, 65))), (-2, values((1, 4, 5, 1)))]:
+        vec = blosc2.vecdot(aa, blosc2.asarray(other, cparams=cp), axis=axis, dtype="f4")
+        assert vec._native_execution_report["route"] == "native-bf16-vecdot"
+        np.testing.assert_array_equal(vec[:], np.sum(a.astype("f4") * other.astype("f4"), axis=axis))
+
+    for lhs, rhs, axes in [
+        (w, values((19, 72)), ([-1], [-1])),
+        (a, values((65, 2, 3)), ([0, -1], [1, 0])),
+        (values((3, 2, 9)), values((9, 2, 3)), ([2, 0, 1], [0, 2, 1])),
+        (values((3, 2)), values((2, 0, 3)), ([0], [-1])),
+        (values((3, 0)), values((0, 3)), 1),
+        (values((2, 0, 4)), values((0, 4, 3)), 2),
+        (values((2,)), values((3, 4)), 0),
+        (values(()), values((3,)), 0),
+    ]:
+        got = blosc2.tensordot(
+            blosc2.asarray(lhs, cparams=cp), blosc2.asarray(rhs, cparams=cp), axes=axes, dtype="f4"
+        )
+        assert got._native_execution_report["route"] == "native-bf16-tensordot"
+        np.testing.assert_array_equal(got[()], np.tensordot(lhs.astype("f4"), rhs.astype("f4"), axes=axes))
+    with pytest.raises(ValueError):
+        blosc2.tensordot(aa, aa, axes=([1, 1], [1, 1]))
+
+
+def test_bf16_single_rounding_fallback(monkeypatch):
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    monkeypatch.setattr(blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
+    a = np.ones((4, 1025), dtype)
+    a[:, :2] = 256
+    a[:, -1] = -512
+    x = np.ones((3, 1025), dtype)
+    aa = blosc2.asarray(a, chunks=(2, 128))
+    xx = blosc2.asarray(x, chunks=(1, 128))
+    ref = a.astype("f4") @ x.astype("f4").T
+    np.testing.assert_array_equal(blosc2.matmul(aa, xx, transpose_b=True, dtype="f4")[:], ref)
+    np.testing.assert_array_equal(blosc2.matmul(aa, x[0], dtype="f4")[:], ref[:, 0])
+    np.testing.assert_array_equal(blosc2.vecdot(aa, x[0], fast_path=False, dtype="f4")[:], ref[:, 0])
+    np.testing.assert_array_equal(
+        blosc2.tensordot(aa, xx, axes=([-1], [-1]), fast_path=False, dtype="f4")[:], ref
+    )
+
+
+def test_bf16_native_vector_reuse():
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires native NF12")
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    cp = {"codec": blosc2.Codec.NF12}
+    dense = np.linspace(-1, 1, 2048, dtype="f4").astype(dtype)
+    w = blosc2.asarray(np.tile(dense, (17, 1)), chunks=(8, 2048), blocks=(2, 2048), cparams=cp)
+    rhs = blosc2.asarray(dense, chunks=(128,), cparams=cp)
+    out = blosc2.matmul(w, rhs, dtype="f4")
+    report = out._native_execution_report
+    if report["bfdot_available"]:
+        assert report["decodes"] == rhs.schunk.nchunks
+    np.testing.assert_allclose(out[:], dense.astype("f8") @ dense.astype("f8"), rtol=2e-6)
+
+
+def test_bf16_paired_dot_extreme_exponents():
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires native NF12")
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    words = np.zeros((3, 104), dtype="u2")
+    rhs = np.zeros((104, 3), dtype="u2")
+    words[0, 7] = words[1, 38] = 1  # Smallest BF16 subnormal.
+    rhs[7, :2] = rhs[38, :2] = 0x4E80  # 2**30
+    words[2, 102] = 0x4E80
+    rhs[102, 2] = 1
+    w = blosc2.asarray(
+        words.view(dtype), chunks=(3, 104), blocks=(1, 104), cparams={"codec": blosc2.Codec.NF12}
+    )
+    for cols in (2, 3):
+        x = rhs[:, :cols].copy().view(dtype)
+        result = np.empty((3, cols), dtype="f4")
+        assert blosc2_ext._matmul_float(w, x, result, bf16_fused=True)
+        np.testing.assert_array_equal(result, words.view(dtype).astype("f8") @ x.astype("f8"))
+
+
+@pytest.mark.parametrize("batch", [1, 7])
+def test_bf16_projection_output_chunks(tmp_path, batch):
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires native NF12")
+    dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
+    rng = np.random.default_rng(42)
+    cp = {"codec": blosc2.Codec.NF12, "nthreads": 4}
+    w = rng.standard_normal((1031, 72), dtype=np.float32).astype(dtype)
+    x = rng.standard_normal((batch, 72), dtype=np.float32).astype(dtype)
+    weights = blosc2.asarray(
+        w, chunks=(64, 72), blocks=(8, 72), cparams=cp, urlpath=tmp_path / "weights.b2nd"
+    )
+    inputs = blosc2.asarray(x, chunks=(1, 24), blocks=(1, 8), cparams=cp)
+    ref = x.astype("f8") @ w.astype("f8").T
+    for chunks in (None, (1, 257)):
+        path = tmp_path / f"result-{chunks is None}.b2nd"
+        kwargs = {} if chunks is None else {"chunks": chunks}
+        result = blosc2.matmul(inputs, weights, transpose_b=True, cparams=cp, urlpath=path, **kwargs)
+        report = result._native_execution_report
+        assert report["fused_blocks"]
+        if report["backend"] != "cblas" or report["isolated_blas"]:
+            assert report["workers"] > 1
+            if chunks is None:
+                assert report["tasks"] > result.schunk.nchunks
+        if chunks is not None:
+            assert result.chunks == chunks
+        np.testing.assert_allclose(blosc2.open(path)[:].astype("f4"), ref, rtol=0.004, atol=0.001)

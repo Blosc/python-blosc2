@@ -126,6 +126,7 @@ class Codec(Enum):
     J2K = 39
     #: Needs to be installed with ``pip install blosc2-htj2k``
     HTJ2K = 40
+    NF12 = 41  #: Lossless codec for BF16 arrays.
 
 
 class Filter(Enum):
