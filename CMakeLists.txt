@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired native execution revision; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION a4313c8001bce80c34ca5a5825f4b7d0904af578)
+set(BLOSC2_BUNDLED_VERSION 110dfa304f7f4f9308845054b8da5f9dbf8ebc5d)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -134,7 +134,7 @@ if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
   else()
     set(MINIEXPR_INSTALL_CORE ON)
   endif()
-  set(BLOSC2_BUNDLED_VERSION a4313c8001bce80c34ca5a5825f4b7d0904af578)
+  set(BLOSC2_BUNDLED_VERSION 110dfa304f7f4f9308845054b8da5f9dbf8ebc5d)
   set(B2_MINIEXPR_REVISION fee26debc86c143dd6671ada9fbdee95ea35eb57)
 else()
   message(FATAL_ERROR "Python-Blosc2 5.0 requires the shared C-Blosc2 core executor (B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON)")
