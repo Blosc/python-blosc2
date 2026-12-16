@@ -62,6 +62,55 @@ Quick example
    For store containers, only ``mmap_mode="r"`` is currently supported, and it
    requires ``mode="r"``.
 
+C-backed scoped attributes
+-------------------------
+
+The C-backed wrapper, currently available as
+``from blosc2.tree_store_ import TreeStore``, exposes ``attrs`` and its alias
+``vlmeta`` as mutable mappings. The root and each subtree have independent
+attributes:
+
+.. code-block:: python
+
+   from blosc2.tree_store_ import TreeStore
+
+   with TreeStore("attributes.b2z", mode="w") as tree:
+       tree.attrs["author"] = "Blosc"
+       group = tree.get_subtree("/measurements")
+       group.vlmeta[:] = {"units": "m/s", "shape": (3, 2)}
+       print(group.attrs[:])  # {'units': 'm/s', 'shape': (3, 2)}
+       del group.attrs["shape"]
+
+``[:]`` reads a dictionary; assigning to ``[:]`` merges entries rather than
+replacing the mapping. An empty update is a no-op. Reading attributes does not
+create a missing group. Writing creates the group, which remains visible even
+after its last attribute is removed. Internal ``__vlmeta__`` carriers are hidden
+from normal traversal and do not count as stored values.
+
+Attributes are MessagePack-encoded, honor the store's ``deserialize`` policy,
+and are persisted on close or export. Read-only stores reject modifications.
+Attribute mappings from multiple views of the same group see each other's
+updates; closing the owner makes its attribute mappings unusable.
+
+Removing a group recursively removes its leaves and metadata, including
+metadata-only groups. Removing ``"/"`` clears the handle's subtree and its
+initial group's metadata; the owner's root remains reusable. In sparse memory
+stores, Python references are released once per removed leaf, preserving aliases
+outside the removed subtree and objects already returned to the caller.
+
+Native ZIP buffers
+------------------
+
+The C-backed ``TreeStore`` also exposes ``to_buffer()`` and
+``TreeStore.from_buffer(buffer, copy=True, deserialize="safe")``.
+Serialization is supported for sparse in-memory owners only; disk stores,
+subtree views and stores opened from a buffer are rejected by C.
+
+The returned bytes contain a ZIP store, not a Blosc2 cframe. Loading creates
+a read-only store, preserving group attributes and subtree navigation.
+Mutable input is copied by default. With ``copy=False``, the owner and its
+views keep the buffer exporter alive, but the caller must not modify its bytes.
+
 .. currentmodule:: blosc2
 
 .. autoclass:: TreeStore

@@ -15,6 +15,108 @@ import blosc2
 fsspec = pytest.importorskip("fsspec")
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("native_writer", [False, True])
+@pytest.mark.usefixtures("b2z_range_reads")
+def test_flat_dictstore_external_keys_are_decoded(tmp_path, cached, native_writer):
+    from blosc2.dict_store import DictStore
+
+    path = tmp_path / "dict.b2z"
+    keys = ["/region/Case-value", "/region/Case/value", "/region/literal%41", "/region/case-value"]
+    with DictStore(path, mode="w", threshold=0, _c_api=native_writer) as store:
+        for i, key in enumerate(keys):
+            store[key] = np.arange(3) + i
+    url = f"memory://{tmp_path.name}-dict.b2z"
+    fsspec.filesystem("memory").pipe(url, path.read_bytes())
+    cache = tmp_path / "cache" if cached else None
+    for _ in range(2):
+        with blosc2.RemoteStore(url, dataset="region", cache_dir=cache) as store:
+            for i, key in enumerate(keys):
+                np.testing.assert_array_equal(store[key.removeprefix("/region/")][:], np.arange(3) + i)
+
+
+@pytest.mark.parametrize("threshold", [0, 1024])
+@pytest.mark.parametrize("native_writer", [False, True])
+@pytest.mark.usefixtures("b2z_range_reads")
+def test_tree_metadata_and_external_arrays_from_both_backends(
+    tmp_path, threshold, native_writer, monkeypatch
+):
+    from blosc2.b2z_source import B2ZNDSource
+    from blosc2.tree_store_ import TreeStore
+
+    writer = TreeStore if native_writer else blosc2.TreeStore
+    path = tmp_path / "tree.b2z"
+    data = np.arange(600, dtype=np.int32).reshape(30, 20)
+    with writer(path, mode="w", threshold=threshold) as store:
+        store.attrs["title"] = "root"
+        store.get_subtree("/group").attrs["title"] = "group"
+        store.get_subtree("/group/empty").attrs["empty"] = True
+        store["/group/Case-value"] = blosc2.asarray(data, chunks=(10, 10), blocks=(5, 5))
+        store["/group/literal%41"] = data + 1
+        store["/small"] = np.arange(1)
+    url = f"memory://{tmp_path.name}-tree.b2z"
+    fsspec.filesystem("memory").pipe(url, path.read_bytes())
+
+    def no_leaf_reads(*args, **kwargs):
+        pytest.fail("Discovery must not construct an array reader")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(B2ZNDSource, "__init__", no_leaf_reads)
+        with blosc2.RemoteStore(url) as store:
+            assert store.get_info("group/Case-value").kind == "ndarray"
+            assert store.get_info("group/empty").attrs == {"empty": True}
+    for _ in range(2):
+        with blosc2.RemoteStore(url, cache_dir=tmp_path / "cache") as store:
+            assert store.attrs == {"title": "root"}
+            assert store.get_info("group").attrs == {"title": "group"}
+            assert store.get_info("group/empty").attrs == {"empty": True}
+            np.testing.assert_array_equal(store["group/Case-value"][:], data)
+            np.testing.assert_array_equal(store["group/literal%41"][:], data + 1)
+            if threshold:
+                assert store.get_info("small").kind == "unsupported"
+                with pytest.raises(NotImplementedError, match="Embedded"):
+                    store["small"]
+            else:
+                np.testing.assert_array_equal(store["small"][:], np.arange(1))
+
+
+def test_native_dict_attributes_are_available_remotely(tmp_path):
+    from blosc2.dict_store import DictStoreC
+
+    path = tmp_path / "dict.b2z"
+    with DictStoreC(path, mode="w", threshold=0) as store:
+        store.attrs["title"] = "dictionary"
+        store.attrs["options"] = {"empty": b"", "shape": (2, 3)}
+        store["/data"] = np.arange(3)
+    url = f"memory://{tmp_path.name}-attrs.b2z"
+    fsspec.filesystem("memory").pipe(url, path.read_bytes())
+    with blosc2.RemoteStore(url) as store:
+        assert store.attrs == {"title": "dictionary", "options": {"empty": b"", "shape": (2, 3)}}
+        np.testing.assert_array_equal(store["data"][:], np.arange(3))
+
+
+@pytest.mark.parametrize("backend", ["dict", "tree-external", "tree-embedded"])
+def test_native_remote_attributes_enforce_safe_deserialization(tmp_path, monkeypatch, backend):
+    from blosc2.dict_store import DictStoreC
+    from blosc2.tree_store_ import TreeStore
+
+    def no_remote_calls(*args, **kwargs):
+        pytest.fail("Reading attributes must not open a referenced remote object")
+
+    monkeypatch.setattr(blosc2.c2array, "info", no_remote_calls)
+    remote = blosc2.C2Array(
+        "array.b2nd", urlbase="https://example.invalid/", _meta={"schunk": {"cparams": {}}}
+    )
+    path = tmp_path / "unsafe-attrs.b2z"
+    writer = DictStoreC if backend == "dict" else TreeStore
+    with writer(path, mode="w", threshold=1024 if backend == "tree-embedded" else 0) as store:
+        store.attrs["remote"] = remote
+    url = f"memory://{tmp_path.name}-unsafe.b2z"
+    fsspec.filesystem("memory").pipe(url, path.read_bytes())
+    with pytest.raises(blosc2.UnsafeDeserializationError):
+        blosc2.RemoteStore(url)
+
+
 def test_parquet_table_root_uses_store_owner(tmp_path):
     pa = pytest.importorskip("pyarrow")
     pq = pytest.importorskip("pyarrow.parquet")

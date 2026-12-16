@@ -48,6 +48,66 @@ def test_store_tree_with_root_entry():
 
 
 @pytest.mark.parametrize("suffix", ["b2d", "b2z"])
+@pytest.mark.parametrize("threshold", [0, 1024])
+@pytest.mark.parametrize("native_writer", [False, True])
+def test_percent_keys_interoperate(tmp_path, suffix, threshold, native_writer):
+    path = tmp_path / f"keys.{suffix}"
+    keys = ["/group/data", "/group-data", "/literal%41", "/Case", "/case", "/con", "/ñ"]
+    if threshold == 0:
+        # The Python EmbedStore disallows colons; external filenames escape them.
+        keys.append("/a:b")
+    with DictStore(path, mode="w", _c_api=native_writer, threshold=threshold) as writer:
+        for i, key in enumerate(keys):
+            writer[key] = np.arange(3) + i
+    with DictStore(path, mode="r", _c_api=not native_writer) as reader:
+        assert set(reader) == set(keys)
+        for i, key in enumerate(keys):
+            np.testing.assert_array_equal(reader[key][:], np.arange(3) + i)
+
+
+@pytest.mark.parametrize("backend", ["memory", "b2d", "b2z"])
+def test_native_keys_preserve_leading_slashes(tmp_path, backend):
+    path = None if backend == "memory" else tmp_path / f"verbatim.{backend}"
+    with DictStore(path, mode="w", _c_api=True, threshold=0) as store:
+        store["/key"] = np.arange(3)
+        store["key"] = np.arange(3) + 10
+        assert set(store) == {"/key", "key"}
+        assert set(store.keys()) == {"/key", "key"}
+        assert {key for key, _ in store.items()} == {"/key", "key"}
+        np.testing.assert_array_equal(store["/key"][:], np.arange(3))
+        np.testing.assert_array_equal(store["key"][:], np.arange(3) + 10)
+        del store["/key"]
+        assert "/key" not in store
+        assert "key" in store
+        np.testing.assert_array_equal(store["key"][:], np.arange(3) + 10)
+    if path is not None:
+        with DictStore(path, mode="r", _c_api=True) as store:
+            assert set(store) == {"key"}
+            np.testing.assert_array_equal(store["key"][:], np.arange(3) + 10)
+
+
+@pytest.mark.parametrize("backend", ["memory", "b2d", "b2z"])
+def test_c_backend_creates_contiguous_inner_embed_store(tmp_path, backend):
+    # C rejects non-contiguous inner stores, including when parameters are
+    # supplied and the wrapper constructs the EmbedStore itself.
+    path = None if backend == "memory" else str(tmp_path / f"contiguous.{backend}")
+    expected = np.arange(4, dtype=np.int32)
+    with DictStore(
+        path,
+        mode="w",
+        _c_api=True,
+        threshold=1024,
+        cparams=blosc2.CParams(typesize=1, clevel=1),
+    ) as store:
+        store["/embedded"] = expected
+        assert len(store) == 1
+        np.testing.assert_array_equal(store["/embedded"][:], expected)
+    if path is not None:
+        with DictStore(path, mode="r", _c_api=True) as store:
+            np.testing.assert_array_equal(store["/embedded"][:], expected)
+
+
+@pytest.mark.parametrize("suffix", ["b2d", "b2z"])
 def test_store_info(tmp_path, monkeypatch, suffix, c_api):
     with make_dict_store(tmp_path / f"info.{suffix}", c_api, mode="w") as store:
         assert dict(store.info_items)["entries"] == 0
@@ -164,10 +224,15 @@ def test_to_b2z_and_reopen(populated_dict_store):
         assert np.all(dstore_read["/nodeB"][:] == np.arange(6))
 
 
-def test_extensionless_store_is_a_directory(tmp_path, c_api):
-    if c_api:
-        pytest.skip("C backend requires a .b2d/.b2z extension")
+def test_extensionless_path_policy(tmp_path, c_api):
     path = tmp_path / "test_dstore_extless"
+    if c_api:
+        # Required by the redesigned C API: no extensionless directory stores.
+        for mode in ("w", "a", "r"):
+            with pytest.raises(ValueError):
+                make_dict_store(str(path), c_api, mode=mode)
+            assert not path.exists()
+        return
 
     with DictStore(str(path), mode="w") as dstore:
         dstore["/node1"] = np.arange(4)
@@ -251,6 +316,8 @@ def test_to_b2d_overwrite_existing_raises(tmp_path, c_api):
 
 
 def test_to_b2d_accepts_non_b2z_urlpath_extension(tmp_path, c_api):
+    if c_api:
+        pytest.skip("C API requires .b2d/.b2z paths; arbitrary directory suffixes are Python-only")
     b2z_path = tmp_path / "test_to_b2d_src.b2z"
     b2d_path = tmp_path / "test_to_b2d_dst.b2nd"
 
@@ -260,9 +327,6 @@ def test_to_b2d_accepts_non_b2z_urlpath_extension(tmp_path, c_api):
     with make_dict_store(str(b2z_path), c_api, mode="r") as dstore:
         unpacked = dstore.to_b2d(str(b2d_path))
         assert unpacked == os.path.abspath(b2d_path)
-
-    if c_api:
-        pytest.skip("C backend infers the storage type from the .b2d/.b2z extension on reopen")
 
     with DictStore(str(b2d_path), mode="r") as dstore:
         assert np.all(dstore["/nodeA"][:] == np.arange(5))
@@ -338,7 +402,7 @@ def test_without_embed(populated_dict_store, c_api):
     if path.endswith(".b2z"):
         with zipfile.ZipFile(path, "r") as zf:
             # Check that the external file is present
-            assert "dir1/node3.b2nd" in zf.namelist()
+            assert "-dir1-node3.b2nd" in zf.namelist()
 
     # Reopen and check vlmeta
     with DictStore(path, mode="r") as dstore_read:
@@ -388,7 +452,7 @@ def test_external_schunk_file_and_reopen(tmp_path, c_api):
 
     # Zip should contain the .b2f
     with zipfile.ZipFile(path, "r") as zf:
-        assert "dir1/schunk_ext.b2f" in zf.namelist()
+        assert "-dir1-schunk_ext.b2f" in zf.namelist()
 
     # Reopen and verify contents and type
     with make_dict_store(path, c_api, mode="r") as dstore_read:
@@ -436,7 +500,7 @@ def test_external_objectarray_file_and_reopen(tmp_path, c_api):
         assert dstore.map_tree["/dir1/objectarray_ext"].endswith(".b2f")
 
     with zipfile.ZipFile(path, "r") as zf:
-        assert "dir1/objectarray_ext.b2f" in zf.namelist()
+        assert "-dir1-objectarray_ext.b2f" in zf.namelist()
 
     with make_dict_store(str(path), c_api, mode="r") as dstore_read:
         value = dstore_read["/dir1/objectarray_ext"]
@@ -457,8 +521,8 @@ def test_discovery_reopens_renamed_ndarray(storage_type, tmp_path, c_api):
         arr_external.vlmeta["description"] = "Renamed NDArray"
         dstore["/dir1/node3"] = arr_external
 
-    old_name = "dir1/node3.b2nd"
-    new_name = "dir1/node3.weird"
+    old_name = "-dir1-node3.b2nd"
+    new_name = "-dir1-node3.weird"
     _rename_store_member(str(path), old_name, new_name)
 
     with pytest.warns(UserWarning, match=r"node3\.weird'.*NDArray.*expected '\.b2nd'"):
@@ -486,8 +550,8 @@ def test_discovery_reopens_renamed_objectarray(storage_type, tmp_path, c_api):
     with make_dict_store(str(path), c_api, mode="w", threshold=None) as dstore:
         dstore["/dir1/objectarray_ext"] = oarr
 
-    old_name = "dir1/objectarray_ext.b2f"
-    new_name = "dir1/objectarray_ext.renamed"
+    old_name = "-dir1-objectarray_ext.b2f"
+    new_name = "-dir1-objectarray_ext.renamed"
     _rename_store_member(str(path), old_name, new_name)
 
     with pytest.warns(UserWarning, match=r"objectarray_ext\.renamed'.*ObjectArray.*expected '\.b2f'"):
@@ -511,7 +575,7 @@ def test_metadata_discovery_reopens_lazyexpr_leaf(tmp_path, c_api):
     a = blosc2.asarray(np.arange(5), urlpath=str(tmp_path / "a.b2nd"), mode="w")
     b = blosc2.asarray(np.arange(5), urlpath=str(tmp_path / "b.b2nd"), mode="w")
     expr = a + b
-    expr_path = path / "unsupported_lazyexpr.b2nd"
+    expr_path = path / "-unsupported_lazyexpr.b2nd"
     expr.save(str(expr_path))
 
     dstore_read = make_dict_store(str(path), c_api, mode="r", deserialize="full")
@@ -672,7 +736,7 @@ def test_delitem_removes_physical_files(tmp_path, c_api):
         dstore["/external"] = arr_external
 
         # Verify file exists in working directory
-        expected_file = os.path.join(dstore.working_dir, "external.b2nd")
+        expected_file = os.path.join(dstore.working_dir, "-external.b2nd")
         assert os.path.exists(expected_file)
 
         # Delete the key
@@ -891,11 +955,9 @@ def test_member_window(populated_dict_store, c_api):
     frame the leaf would have been written as on its own -- which is what lets a
     server hand a byte-range reader the window instead of rebuilding the leaf.
     """
-    if c_api:
-        pytest.skip("C backend has no member_window")
     dstore, path = populated_dict_store
     dstore.close()
-    reopened = blosc2.open(path)
+    reopened = make_dict_store(path, c_api, mode="r")
 
     if path.endswith(".b2d"):  # a directory store keeps each leaf in a file
         assert all(reopened.member_window(key) is None for key in reopened)
@@ -908,7 +970,7 @@ def test_member_window(populated_dict_store, c_api):
         if window is None:
             # An embedded leaf lives inside the store's own compressed
             # super-chunk, so it has no window in the file to point at
-            assert key in reopened.estore
+            assert key in reopened
             continue
         offset, nbytes = window
         frame = raw[offset : offset + nbytes]
@@ -916,6 +978,48 @@ def test_member_window(populated_dict_store, c_api):
         assert np.array_equal(blosc2.from_cframe(frame)[:], reopened[key][:])
     # ... and nothing is claimed for what has no window of its own
     assert reopened.member_window("/nope") is None
+
+
+@pytest.mark.parametrize("backend", ["memory", "b2d", "b2z"])
+def test_c_member_window_external_embedded_and_verbatim_keys(tmp_path, backend):
+    path = None if backend == "memory" else str(tmp_path / f"windows.{backend}")
+    expected = np.arange(100, dtype=np.int32)
+    key = "group/á-%26&b"
+    with DictStore(path, mode="w", _c_api=True, threshold=32) as store:
+        store[key] = expected
+        store["small"] = np.arange(1, dtype=np.int8)
+        assert store.member_window(key) is None  # Only RDONLY B2Z handles have windows.
+    if path is None:
+        return
+    with DictStore(path, mode="r", _c_api=True) as store:
+        assert store.member_window("small") is None
+        assert store.member_window("/missing") is None
+        window = store.member_window(key)
+        assert store.member_window("/" + key) is None
+        if backend == "b2d":
+            assert window is None
+        else:
+            offset, length = window
+            frame = pathlib.Path(path).read_bytes()[offset : offset + length]
+            np.testing.assert_array_equal(blosc2.from_cframe(frame)[:], expected)
+        np.testing.assert_array_equal(store["small"][:], [0])
+
+
+def test_c_member_window_binding_validation():
+    store = blosc2.stores_ext.DictStore()
+    with pytest.raises(RuntimeError, match="not been initialized"):
+        store.member_window("value")
+    store.init_new(None, None, None, None, 0)
+    assert store.member_window("missing") is None
+    with pytest.raises(TypeError):
+        store.member_window(1)
+    for key in ("", "bad\0key"):
+        with pytest.raises(ValueError):
+            store.member_window(key)
+    with DictStore(_c_api=True) as store:
+        with pytest.raises(TypeError):
+            store.member_window(1)
+        assert store.member_window("/") is None
 
 
 def _repack(source: str, target: str, deflate: set[str]) -> str:
@@ -937,31 +1041,33 @@ def test_a_deflated_member_is_not_read_as_a_frame(tmp_path, c_api):
     served -- which is what `member_window` answers, and what everything that
     opens a member at its offset has to agree with.
     """
-    if c_api:
-        pytest.skip("C backend has no member_window")
     path = str(tmp_path / "stored.b2z")
-    with DictStore(path, mode="w") as store:
+    with make_dict_store(path, c_api, mode="w") as store:
         store["/a"] = np.arange(1000, dtype="i4")
         store["/b"] = np.arange(1000, dtype="i4")
 
-    mixed = _repack(path, str(tmp_path / "mixed.b2z"), deflate={"a.b2nd"})
-    store = blosc2.open(mixed)
+    mixed = _repack(path, str(tmp_path / "mixed.b2z"), deflate={"-a.b2nd"})
+    store = make_dict_store(mixed, c_api, mode="r")
     assert "/a" not in store  # nothing at that offset for a frame reader
     assert store.member_window("/a") is None
     assert "/b" in store  # ... and the stored leaf beside it is untouched
     assert np.array_equal(store["/b"][:], np.arange(1000, dtype="i4"))
 
 
-def test_a_deflated_store_says_so_rather_than_misreading_it(tmp_path, c_api):
+def test_compressed_embed_store_is_rejected(tmp_path, c_api):
     # The store's own super-chunk is read at its offset too, so a repack that
     # compressed it left nothing to open: say that, rather than hand deflate
     # output to a frame reader and fail somewhere inside it
-    if c_api:
-        pytest.skip("C backend has no member_window")
     path = str(tmp_path / "wholestore.b2z")
-    with DictStore(path, mode="w") as store:
+    with make_dict_store(path, c_api, mode="w") as store:
         store["/a"] = np.arange(1000, dtype="i4")
 
-    deflated = _repack(path, str(tmp_path / "deflated.b2z"), deflate={"a.b2nd", "embed.b2e"})
-    with pytest.raises(ValueError, match=r"compressed embed\.b2e"):
-        blosc2.open(deflated)
+    deflated = _repack(path, str(tmp_path / "deflated.b2z"), deflate={"-a.b2nd", "embed.b2e"})
+    if c_api:
+        # The native API rejects this with FILE_OPEN; no compression-specific
+        # error code is available for the Cython wrapper to translate.
+        with pytest.raises(OSError, match="Could not open DictStore"):
+            make_dict_store(deflated, c_api, mode="r")
+    else:
+        with pytest.raises(ValueError, match=r"compressed embed\.b2e"):
+            blosc2.open(deflated)

@@ -46,6 +46,73 @@ Quick example
    For store containers, only ``mmap_mode="r"`` is currently supported, and it
    requires ``mode="r"``.
 
+C-backed APIs
+-------------
+
+For the C-backed implementation (``DictStore(..., _c_api=True)``, or
+``from blosc2.dict_store import DictStoreC``), ``mmap_mode="r"`` is forwarded
+to the native I/O API when opening a disk store. It requires ``mode="r"``;
+``initial_mapping_size`` is accepted only together with mmap. The native
+API uses these I/O settings for the inner EmbedStore.
+
+Assigning ``store.threshold`` changes the native embedding threshold for
+subsequent writes. Existing entries are not moved. ``None`` disables embedding;
+read-only or closed stores reject changes.
+
+A sparse in-memory ``DictStoreC`` can be serialized as native ZIP bytes:
+
+.. code-block:: python
+
+   import blosc2
+   from blosc2.dict_store import DictStoreC
+
+   with DictStoreC() as store:
+       store["/data"] = blosc2.arange(10)
+       buffer = store.to_buffer()
+   with DictStoreC.from_buffer(buffer) as restored:
+       values = restored["/data"][:]
+
+``from_buffer()`` creates a read-only store and defaults to
+``deserialize="safe"``. It copies mutable input by default. With ``copy=False``,
+the store retains the buffer exporter, but the caller must keep the bytes
+unchanged. These are ZIP store buffers, not Blosc2 cframes: use
+``DictStoreC.from_buffer()``, not ``blosc2.from_cframe()``.
+
+The current native implementation rejects ``to_buffer()`` for disk stores and
+stores opened from a buffer.
+
+Store attributes
+~~~~~~~~~~~~~~~~
+
+``DictStoreC.attrs`` (also available as ``vlmeta``) is a live, store-wide
+MessagePack mapping, independent of the stored arrays:
+
+.. code-block:: python
+
+   with DictStoreC("attributes.b2d", mode="w") as store:
+       store.attrs["author"] = "Blosc"
+       store.vlmeta[:] = {"units": "m/s", "empty": b""}
+       print(store.attrs[:])
+
+Reading an absent mapping does not create metadata. ``[:]`` reads a dictionary;
+assigning to it merges entries, and an empty update is a no-op. Updates persist
+on close or export. Read-only and closed stores reject modifications, and
+attribute deserialization follows the store's ``deserialize`` policy.
+The pure-Python DictStore does not yet expose this native metadata namespace.
+
+External key encoding
+~~~~~~~~~~~~~~~~~~~~~
+
+DictStore external members use flat names: ``/`` becomes ``-``, while literal
+hyphens, percent signs, ASCII uppercase letters and unsafe filename bytes use
+``%HH`` escapes. Leading dots and otherwise literal DOS device names are escaped
+too. Both backends use this encoding, including on case-insensitive filesystems.
+Keys are passed to C verbatim, including leading slashes: ``"/key"`` and
+``"key"`` are distinct native DictStore keys. The Python backend's embedded
+store continues to require keys beginning with ``/``.
+This replaces the previous external naming layout; existing legacy layouts are
+not migrated automatically. TreeStore retains hierarchical ``/`` paths instead.
+
 .. currentmodule:: blosc2
 
 .. autoclass:: DictStore

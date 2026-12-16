@@ -98,6 +98,7 @@ add_custom_command(
   COMMAND Python::Interpreter -m cython
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx" --output-file stores_ext.c
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pxd"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
   VERBATIM)
 
@@ -273,8 +274,10 @@ else()
     )
     FetchContent_MakeAvailable(blosc2)
     include_directories("${blosc2_SOURCE_DIR}/include")
-    target_link_libraries(blosc2_ext PRIVATE blosc2_static)
-    target_link_libraries(stores_ext PRIVATE blosc2_static)
+    # Both extensions exchange SChunks and must share C-Blosc2's initialized
+    # codec/I/O registries rather than carry independent static copies.
+    target_link_libraries(blosc2_ext PRIVATE blosc2_shared)
+    target_link_libraries(stores_ext PRIVATE blosc2_shared)
 
     # scikit-build-core's wheel writer follows symlinks, so each of the three
     # names C-Blosc2 installs for the shared library (the VERSION real file
@@ -313,10 +316,8 @@ else()
     ")
 endif()
 
-# TODO
-# CHECK THIS
 if(UNIX)
-  set_target_properties(blosc2_ext PROPERTIES
+  set_target_properties(blosc2_ext stores_ext PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path/lib,\$ORIGIN/lib>"
   )

@@ -25,6 +25,7 @@ from blosc2.deserialization import get_deserialize, normalize_deserialize, set_d
 from blosc2.embed_store import EmbedStore
 from blosc2.info import InfoReporter
 from blosc2.schunk import SChunk, process_opened_object
+from blosc2.store_attrs import StoreAttrs
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Set
@@ -49,6 +50,8 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         locking: bool = False,
         _storage_meta: dict | None = None,
         deserialize: str | None = None,
+        initial_mapping_size: int | None = None,
+        _from_buffer=None,
         **kwargs,
     ):
         """
@@ -67,10 +70,13 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             raise ValueError("For DictStore containers, mmap_mode='r' requires mode='r'")
         if locking and mmap_mode is not None:
             raise ValueError("locking is not supported together with mmap_mode")
+        if initial_mapping_size is not None and mmap_mode is None:
+            raise ValueError("initial_mapping_size requires mmap_mode")
+        if mode == "r" and self.localpath is None and _from_buffer is None:
+            raise ValueError("A read-only DictStore requires a path or buffer")
 
         self.mode = mode
         self.mmap_mode = mmap_mode
-        self.threshold = threshold
         self.cparams = cparams or blosc2.CParams()
         self.cparams.typesize = 1  # the inner EmbedStore stores raw bytes; typesize must be 1
         self.dparams = dparams or blosc2.DParams()
@@ -90,12 +96,25 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             # Mark this storage as a b2dict object
             self.storage.meta = {"b2dict": {"version": 1}}
 
+        if _from_buffer is not None:
+            if self.localpath is not None or mode != "r" or mmap_mode is not None:
+                raise ValueError("A buffer-backed DictStore must be in-memory and read-only without mmap")
+            self.init_from_buffer(_from_buffer)
+            return
+        self._initialize_path(threshold, initial_mapping_size, existed)
+
+    def _initialize_path(self, threshold, initial_mapping_size, existed):
         if self.localpath is None:
-            self.init_new(None, self.storage, self.cparams, self.dparams, self.threshold)
+            self.init_new(None, self.storage, self.cparams, self.dparams, threshold)
             return
 
         if self.mode == "r":
-            self.init_open(self.localpath, self.mode, mmap_mode=self.mmap_mode)
+            self.init_open(
+                self.localpath,
+                self.mode,
+                mmap_mode=self.mmap_mode,
+                initial_mapping_size=initial_mapping_size,
+            )
         elif self.mode == "w":
             # A fresh store: drop anything already there (blosc2_dict_store_new refuses an
             # existing urlpath), then let the C layer build store and inner EmbedStore.
@@ -104,12 +123,66 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
                     os.remove(self.localpath)
                 else:
                     shutil.rmtree(self.localpath)  # Remove the directory and all its contents
-            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, self.threshold)
+            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, threshold)
         elif existed:
             self.init_open(self.localpath, self.mode, mmap_mode=self.mmap_mode)
+            self.threshold = threshold
         else:
             # Append mode on a path that does not exist yet is a fresh store.
-            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, self.threshold)
+            self.init_new(self.localpath, self.storage, self.cparams, self.dparams, threshold)
+
+    @classmethod
+    def from_buffer(cls, buffer, *, copy=True, deserialize="safe"):
+        """Open native ZIP bytes as a read-only DictStore.
+
+        By default mutable input is copied. With ``copy=False``, the buffer
+        must stay unchanged; the store keeps its exporter alive.
+        """
+        source = memoryview(buffer)
+        if copy:
+            source = bytes(source)
+        return cls(mode="r", deserialize=deserialize, _from_buffer=source)
+
+    @property
+    def threshold(self):
+        """Embedding threshold in bytes; None disables embedding."""
+        value = super().get_threshold()
+        return None if value < 0 else value
+
+    @threshold.setter
+    def threshold(self, value):
+        self._ensure_writable()
+        super().set_threshold(-1 if value is None else value)
+
+    def _ensure_writable(self):
+        if getattr(self, "_closed", False):
+            raise ValueError("DictStore is closed")
+        if self.mode == "r":
+            raise ValueError("DictStore is in read-only mode")
+
+    def _ensure_open(self):
+        if getattr(self, "_closed", False):
+            raise ValueError("DictStore is closed")
+
+    @property
+    def attrs(self):
+        """Store-wide attributes, persisted lazily; reads do not create metadata."""
+        self._ensure_open()
+        return StoreAttrs(self)
+
+    @property
+    def vlmeta(self):
+        """Alias for :attr:`attrs`."""
+        return self.attrs
+
+    def to_buffer(self):
+        """Return native ZIP bytes for a sparse in-memory DictStore.
+
+        Disk and buffer-backed stores are rejected by the current C implementation.
+        """
+        if getattr(self, "_closed", False):
+            raise ValueError("DictStore is closed")
+        return super().to_buffer()
 
     def get_cparams(self) -> blosc2.CParams:
         return self.cparams
@@ -247,22 +320,30 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             super().to_b2d(b2d_path)
         return os.path.abspath(b2d_path)
 
-    @staticmethod
-    def _c_api_key(key: str) -> str:
-        """The key as the C layer stores it (path-like, no leading '/')."""
-        return key.lstrip("/")
-
     def set(self, key, value):
-        super().set(self._c_api_key(key), value)
+        self._ensure_writable()
+        super().set(key, value)
 
     def get(self, key, default=None):
-        return super().get(self._c_api_key(key), default)
+        return super().get(key, default)
 
     def remove(self, key):
-        return super().remove(self._c_api_key(key))
+        self._ensure_writable()
+        return super().remove(key)
 
     def contains(self, key) -> bool:
-        return bool(super().contains(self._c_api_key(key)))
+        return bool(super().contains(key))
+
+    def member_window(self, key: str) -> tuple[int, int] | None:
+        """Return an external frame's ``(offset, nbytes)`` in a read-only B2Z.
+
+        Return None for missing or embedded keys, directory/in-memory stores,
+        and writable handles. Offsets remain valid only while the archive is
+        unchanged. Keys are used verbatim, as in ``get``.
+        """
+        if not isinstance(key, str):
+            raise TypeError("Keys must be strings")
+        return super().member_window(key)
 
     def __setitem__(
         self,
@@ -286,16 +367,14 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         return self.contains(key)
 
     def __iter__(self):
-        for k in super().__iter__():
-            yield self._normalize_key(k)
+        return super().__iter__()
 
     def close(self):
-        # blosc2_dict_store_close() is not idempotent (a second .b2z close tries to
-        # repack); mirror the Python backend's one-shot close.
+        # Mirror the native one-shot close, but allow retrying a failed flush.
         if getattr(self, "_closed", False):
             return
-        self._closed = True
         super().close()
+        self._closed = True
 
     def __enter__(self):
         return self
@@ -329,19 +408,11 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
     def _info_contents(self, keys) -> str:
         return "\n".join(keys) or "(empty)"
 
-    # This is a hack and should be removed
-    def _normalize_key(self, key: str):
-        if key[0] != "/":
-            return f"/{key}"
-        return key
-
     def keys(self):
-        for k in super().__iter__():
-            yield self._normalize_key(k)
+        return super().keys()
 
     def items(self):
-        for k, v in super().items():
-            yield self._normalize_key(k), v
+        return super().items()
 
     # This property is useful to maintain certain level of compatibility with the previous implementation
     @property
@@ -620,12 +691,45 @@ class DictStorePython(DictStoreBase):
 
     @staticmethod
     def _logical_key_from_relpath(rel_path: str) -> str:
-        """Map an external leaf path to its logical tree key."""
-        rel_path = rel_path.replace(os.sep, "/")
-        key = os.path.splitext(rel_path)[0]
-        if not key.startswith("/"):
-            key = "/" + key
-        return key
+        """Decode the flat %HH representation used by the native DictStore."""
+        encoded = os.path.splitext(rel_path)[0]
+        result = bytearray()
+        i = 0
+        while i < len(encoded):
+            char = encoded[i]
+            if char == "%":
+                digits = encoded[i + 1 : i + 3]
+                if len(digits) != 2 or any(c not in "0123456789abcdefABCDEF" for c in digits):
+                    raise ValueError(f"Invalid DictStore member name: {rel_path!r}")
+                value = int(digits, 16)
+                if value == 0:
+                    raise ValueError("DictStore member names cannot encode NUL")
+                result.append(value)
+                i += 3
+            else:
+                if char in "\\/":
+                    raise ValueError(f"DictStore members must be flat: {rel_path!r}")
+                result.extend(("/" if char == "-" else char).encode("utf-8"))
+                i += 1
+        return result.decode("utf-8")
+
+    @staticmethod
+    def _external_key(key: str) -> str:
+        """Encode a flat filename, including case distinctions and DOS devices."""
+        raw = key.encode("utf-8")
+        stem = raw.split(b".", 1)[0]
+        device = stem in (b"con", b"prn", b"aux", b"nul") or (
+            len(stem) == 4 and stem[:3] in (b"com", b"lpt") and b"1" <= stem[3:] <= b"9"
+        )
+        return "".join(
+            "-"
+            if byte == 47
+            else chr(byte)
+            if (97 <= byte <= 122 or 48 <= byte <= 57 or byte in (95, 46))
+            and not (i == 0 and (byte == 46 or device))
+            else f"%{byte:02x}"
+            for i, byte in enumerate(raw)
+        )
 
     @staticmethod
     def _expected_ext_from_kind(kind: str) -> str:
@@ -986,7 +1090,7 @@ class DictStorePython(DictStoreBase):
             external_file = not is_c2array and self._is_external_value(value)
             goes_external = exceeds_threshold or (external_file and self.threshold is None)
             dest_path = (
-                os.path.join(self.working_dir, key.lstrip("/") + self._external_ext(value))
+                os.path.join(self.working_dir, self._external_key(key) + self._external_ext(value))
                 if goes_external
                 else None
             )

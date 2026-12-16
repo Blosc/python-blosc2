@@ -7,7 +7,7 @@
 
 """Python front-end for the C-backed EmbedStore.
 
-Thin policy layer over ``blosc2_ext.EmbedStore`` (the Cython binding of the C
+Thin policy layer over ``stores_ext.EmbedStore`` (the Cython binding of the C
 ``blosc2_embed_store`` API).  It keeps the public signature of the previous,
 pure-Python EmbedStore and only decides *which* backend constructor to call;
 the storage format, the key map and the backing SChunk are owned by the C layer.
@@ -17,9 +17,9 @@ from __future__ import annotations
 
 import abc
 import copy
+import dataclasses
 import os
 import struct
-from collections import namedtuple
 from collections.abc import Callable, Iterator, KeysView, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
@@ -28,13 +28,12 @@ import numpy as np
 
 import blosc2
 from blosc2 import stores_ext
-from blosc2.deserialization import DeserializeMode, get_deserialize, set_deserialize
+from blosc2.deserialization import DeserializeMode, get_deserialize, normalize_deserialize, set_deserialize
 from blosc2.msgpack_utils import msgpack_packb, msgpack_unpackb
+from blosc2.schunk import process_opened_object
 
 if TYPE_CHECKING:
     from types import TracebackType
-
-_Store = namedtuple("_store", ["mode"])
 
 
 class EmbedStorePythonBackend:
@@ -463,49 +462,33 @@ class EmbedStorePython(EmbedStorePythonBackend):
 class CWrapMeta(Mapping):
     def __init__(self, estore):
         self.estore = estore
-
-    def get(self, key: str, default: Any = None):
-        if key != "b2embed":
-            return default
-        version = self.estore.version()
-        return {"version": version}
+        self.backend = stores_ext.EmbedStoreMeta(estore)
 
     def __getitem__(self, item):
-        if item != "b2embed":
-            raise KeyError(f"'{item}' was not found")
-        version = self.estore.version()
-        return {"version": version}
+        if isinstance(item, slice):
+            if item.start is None and item.stop is None and item.step is None:
+                return dict(self)
+            raise NotImplementedError("Only [:] metadata slicing is supported")
+        return msgpack_unpackb(self.backend.get(item), deserialize=self.estore.deserialize)
 
     def __contains__(self, key) -> bool:
-        return key == "b2embed"
+        return self.backend.exists(key)
 
-    def __delitem__(self):
-        return
+    def __iter__(self):
+        return iter(self.backend.keys())
+
+    def __len__(self):
+        return len(self.backend)
+
+    def __delitem__(self, key):
+        raise NotImplementedError("Fixed metalayers cannot be removed")
 
     def __setitem__(self, key: str, value):
-        raise KeyError("Cannot do that m8")
+        self.backend.set(key, msgpack_packb(value))
 
 
 class EmbedStoreC(stores_ext.EmbedStore):
-    """This EmbedStore implementation uses the C implementation"""
-
-    def _helper_init_new(
-        self,
-        storage: blosc2.Storage | None,
-        cparams: blosc2.CParams | None,
-        dparams: blosc2.DParams | None,
-        chunksize: int | None,
-    ):
-        if storage is None:
-            self.init_new(None, None, None, chunksize=chunksize)
-            return
-        if cparams is None:
-            cparams = blosc2.CParams()
-        cparams.typesize = 1
-        if dparams is None:
-            dparams = blosc2.DParams()
-
-        self.init_new(storage, cparams, dparams, chunksize=chunksize)
+    """Public policy layer over the owning C EmbedStore."""
 
     def __init__(
         self,
@@ -520,91 +503,156 @@ class EmbedStoreC(stores_ext.EmbedStore):
         mmap_mode: str | None = None,
         meta: dict | None = None,
         deserialize: str | None = None,
+        blocksize: int | None = None,
+        initial_mapping_size: int | None = None,
+        _from_cframe=None,
+        _copy: bool = True,
     ):
+        if mode not in ("r", "w", "a"):
+            raise ValueError("For EmbedStore containers, mode must be 'r', 'w', or 'a'")
         self.deserialize = deserialize
         if mmap_mode not in (None, "r"):
             raise ValueError("For EmbedStore containers, mmap_mode must be None or 'r'")
         if mmap_mode == "r" and mode != "r":
             raise ValueError("For EmbedStore containers, mmap_mode='r' requires mode='r'")
-        self._with_context = False
-
-        # TODO: For the moment, this will be relegated to Python, even if _c_api is True. This is because there is not (yet)
-        # a proper way to ensure that ownership will be respected
-
-        # if _from_schunk is not None:
-        #    if deserialize is not None:
-        #        set_deserialize(_from_schunk, deserialize)
-        #    self._urlpath = _from_schunk.urlpath
-        #    self._cparams = _from_schunk.cparams
-        #    self._dparams = _from_schunk.dparams
-        #    self._mode = _from_schunk.mode
-        #    self._mmap_mode = getattr(_from_schunk, "mmap_mode", None)
-        #    self._storage = blosc2.Storage(
-        #        contiguous=_from_schunk.contiguous,
-        #        urlpath=_from_schunk.urlpath,
-        #        mode=self._mode,
-        #        mmap_mode=self._mmap_mode,
-        #        initial_mapping_size=getattr(_from_schunk, "initial_mapping_size", None),
-        #    )
-        #    self.storage.meta = _from_schunk.meta
-        #    self._store = _Store(self._mode)
-        #    self.init_from_schunk(_from_schunk)
-        #    return
-
-        self._urlpath = urlpath
-        self._storage = storage
-        self._cparams = cparams
-        self._dparams = dparams
+        if initial_mapping_size is not None and mmap_mode is None:
+            raise ValueError("initial_mapping_size requires mmap_mode")
+        if storage is not None and storage.locking:
+            raise NotImplementedError("The C EmbedStore does not support locking")
+        self._context_depth = 0
+        self._urlpath = self._resolve_urlpath(urlpath, storage)
         self._mode = mode
         self._mmap_mode = mmap_mode
         self._chunksize = chunksize
 
-        if self._mode == "r":
-            if self._urlpath is None:
-                raise ValueError('mode cannot be "r" and urlpath be None')
-            self._storage = None
-            self._cparams = None
-            self._dparams = None
-            self.init_open(self._urlpath, self._mode, self._mmap_mode)
-        elif self._mode == "w":
-            if urlpath is None:
-                raise ValueError('mode cannot be "w" and urlpath None')
-            if os.path.exists(urlpath):
-                if not os.path.isfile(urlpath):
-                    raise ValueError(f"{urlpath} is not a file")
-                blosc2.remove_urlpath(urlpath)
-            self.init_open(urlpath, mode)
-        elif urlpath is None:
-            self._helper_init_new(self._storage, self._cparams, self._dparams, chunksize)
+        if _from_schunk is not None or _from_cframe is not None:
+            if self._urlpath is not None or any(
+                value is not None for value in (cparams, dparams, storage, meta)
+            ):
+                raise ValueError("A backing source cannot be combined with storage or creation parameters")
+            self._initialize_source(_from_schunk, _from_cframe, _copy, deserialize)
         else:
-            self.init_open(self._urlpath, self._mode)
+            self._initialize(storage, cparams, dparams, chunksize, blocksize, meta, initial_mapping_size)
+        self._cparams = super().get_cparams()
+        self._dparams = super().get_dparams()
 
-        if self._storage is None:
-            self._storage = blosc2.Storage(contiguous=True, urlpath=urlpath, mode=mode)
-        self._storage.meta = {"b2embed": {"version": self.version()}}
-        self._store = _Store(self._mode)
+    def _initialize_source(self, schunk, cframe, copy, deserialize):
+        if schunk is not None and cframe is not None:
+            raise ValueError("Only one backing source can be supplied")
+        default_deserialize = "safe" if schunk is None else get_deserialize(schunk)
+        self.deserialize = normalize_deserialize(default_deserialize if deserialize is None else deserialize)
+        if schunk is not None:
+            self.init_from_schunk(schunk)
+        else:
+            self.init_from_cframe(cframe, copy=copy)
+        self._mode = self.get_mode()
+        self._urlpath = None
+        self._mmap_mode = None
+
+    @staticmethod
+    def _resolve_urlpath(urlpath, storage):
+        storage_path = None if storage is None else storage.urlpath
+        if (
+            urlpath is not None
+            and storage_path is not None
+            and os.path.abspath(urlpath) != os.path.abspath(storage_path)
+        ):
+            raise ValueError("urlpath and storage.urlpath must agree")
+        path = urlpath if urlpath is not None else storage_path
+        if path is None:
+            return None
+        path = os.fsdecode(path)
+        if not path or "\0" in path:
+            raise ValueError("urlpath must be nonempty and cannot contain NUL")
+        return path
+
+    def _initialize(self, storage, cparams, dparams, chunksize, blocksize, meta, initial_mapping_size):
+        if self.mode == "r" and self.urlpath is None:
+            raise ValueError('mode cannot be "r" and urlpath be None')
+        exists = self.urlpath is not None and os.path.exists(self.urlpath)
+        opening = self.mode == "r" or (self.mode == "a" and exists)
+        default_deserialize = "safe" if opening else "full"
+        self.deserialize = normalize_deserialize(
+            default_deserialize if self.deserialize is None else self.deserialize
+        )
+        if opening:
+            self.init_open(
+                self.urlpath, self.mode, self._mmap_mode, initial_mapping_size=initial_mapping_size
+            )
+            return
+        if self.urlpath is not None:
+            if exists:
+                if not os.path.isfile(self.urlpath):
+                    raise ValueError(f"{self.urlpath} is not a file")
+                blosc2.remove_urlpath(self.urlpath)
+            os.makedirs(os.path.dirname(os.path.abspath(self.urlpath)), exist_ok=True)
+        creation_storage = (
+            dataclasses.replace(storage, urlpath=self.urlpath)
+            if storage is not None
+            else blosc2.Storage(contiguous=True, urlpath=self.urlpath)
+        )
+        self.init_new(creation_storage, cparams, dparams, chunksize=chunksize, blocksize=blocksize)
+        metadata = meta if meta is not None else creation_storage.meta
+        if metadata:
+            fixed = CWrapMeta(self)
+            for key, value in metadata.items():
+                if key == "b2embed":
+                    if value != {"version": self.version()}:
+                        raise ValueError("The b2embed metalayer is reserved for the native version")
+                else:
+                    fixed[key] = value
+        self.flush()
 
     def get(self, key: str, default: Any = None):
-        return super().get(key, default)
+        sentinel = object()
+        value = super().get(key, sentinel)
+        if value is sentinel:
+            return default
+        return process_opened_object(value, deserialize=self.deserialize)
 
     def __getitem__(self, key: str):
-        value = super().get(key)
-        if value is None:
+        sentinel = object()
+        value = self.get(key, sentinel)
+        if value is sentinel:
             raise KeyError(f"There is no element associated with key {key}")
         return value
 
-    def __setitem__(self, key: str, value: Any):
+    def set(self, key: str, value: Any):
+        if isinstance(value, blosc2.ObjectArray | blosc2.BatchArray):
+            value = value.schunk
         super().set(key, value)  # This function checks the mode
-        if not self._with_context:
+        if not self._context_depth:
             self.flush()
+
+    def __setitem__(self, key: str, value: Any):
+        self.set(key, value)
 
     def __contains__(self, key: str) -> bool:
         return self.contains_key(key)
 
-    def __delitem__(self, key: str):
-        self.remove(key)  # This function checks the mode
-        if not self._with_context:
+    def remove(self, key: str):
+        if not self.contains_key(key):
+            raise KeyError(key)
+        super().remove(key)  # This function checks the mode
+        if not self._context_depth:
             self.flush()
+
+    def __delitem__(self, key: str):
+        self.remove(key)
+
+    def values(self):
+        for value in super().values():
+            yield process_opened_object(value, deserialize=self.deserialize)
+
+    def items(self):
+        for key, value in super().items():
+            yield key, process_opened_object(value, deserialize=self.deserialize)
+
+    @property
+    def _store(self):
+        backing = self.get_schunk()
+        set_deserialize(backing, self.deserialize)
+        return backing
 
     @property
     def urlpath(self):
@@ -612,9 +660,10 @@ class EmbedStoreC(stores_ext.EmbedStore):
 
     @property
     def storage(self):
-        if self._storage is None:
-            self._storage = super().get_storage()
-        return self._storage
+        storage = super().get_storage()
+        storage.mode = self.mode
+        storage.meta = CWrapMeta(self)
+        return storage
 
     @property
     def cparams(self):
@@ -630,18 +679,14 @@ class EmbedStoreC(stores_ext.EmbedStore):
 
     @property
     def mode(self):
-        if self._mode is None:
-            self._mode = super().get_mode()
         return self._mode
 
     @property
     def mmap_mode(self):
-        if self._mmap_mode is None:
-            self._mmap_mode = super().get_mmap_mode()
         return self._mmap_mode
 
     def __enter__(self):
-        self._with_context = True
+        self._context_depth += 1
         return self
 
     def __exit__(
@@ -650,8 +695,8 @@ class EmbedStoreC(stores_ext.EmbedStore):
         exc_val: BaseException | None,
         exc_tb: TracebackType | None,
     ):
-        self._with_context = False
-        if self.mode != "r":
+        self._context_depth -= 1
+        if not self._context_depth and self.mode != "r":
             self.flush()
         return False  # Propagate any exception thrown y self.flush()
 
@@ -665,7 +710,7 @@ class EmbedStore(EmbedStorePythonBackend, metaclass=abc.ABCMeta):
     """
 
     def __new__(cls, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
-        if cls is EmbedStore and _c_api and kwargs.get("_from_schunk") is None:
+        if cls is EmbedStore and _c_api:
             return EmbedStoreC(*args, **kwargs)
         return super().__new__(cls)
 
@@ -689,6 +734,7 @@ def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = 
         CFrame data to deserialize.
     copy : bool, optional
         If True, copy the data. Default is False.
+        With the C backend, a borrowed frame is copied before the first write.
     deserialize: str
         Deserialize mode
     **kwargs:
@@ -699,6 +745,9 @@ def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = 
     estore : EmbedStore
         The deserialized EmbedStore object.
     """
+    if kwargs.pop("_c_api", False):
+        kwargs.pop("_serialize_version", None)
+        return EmbedStoreC(_from_cframe=cframe, _copy=copy, deserialize=deserialize, **kwargs)
     schunk = blosc2.schunk_from_cframe(cframe, copy=copy, deserialize=deserialize)
     return EmbedStore(_from_schunk=schunk, deserialize=deserialize, **kwargs)
 

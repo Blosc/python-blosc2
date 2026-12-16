@@ -699,9 +699,20 @@ class RemoteDiscovery:
                 references[path] = ("unsupported", f"Invalid RemoteStore reference: {exc}")
         return roots, references, embedded_reader
 
-    def _process_b2z_members(self, members, roots):
-        from blosc2.b2z_source import member_vlmeta
+    def _b2z_key_decoder(self, members, fixed=None):
+        from blosc2.b2z_source import member_meta
         from blosc2.dict_store import DictStore
+        from blosc2.tree_store import TreeStore
+
+        if "embed.b2e" not in members:
+            return TreeStore._logical_key_from_relpath
+        if fixed is None:
+            fixed = member_meta(self.archive, members["embed.b2e"])
+        store = TreeStore if "b2tree" in fixed or "b2dict" not in fixed else DictStore
+        return store._logical_key_from_relpath
+
+    def _process_b2z_members(self, members, roots, decode_key, *, tree):
+        from blosc2.b2z_source import member_vlmeta
 
         for name, info in members.items():
             if info.is_dir():
@@ -713,10 +724,10 @@ class RemoteDiscovery:
                 continue
             if PurePosixPath(name).suffix not in {".b2nd", ".b2f", ".b2b"}:
                 continue
-            key = DictStore._logical_key_from_relpath(name).lstrip("/")
+            key = decode_key(name).lstrip("/")
             if any(key == root or key.startswith(root + "/") for root in roots):
                 continue
-            if key == "__vlmeta__" or key.endswith("/__vlmeta__"):
+            if tree and (key == "__vlmeta__" or key.endswith("/__vlmeta__")):
                 group = key.rpartition("/")[0]
                 self._add(group, "group")
                 self.attrs[group] = member_vlmeta(self.archive, info)
@@ -730,14 +741,14 @@ class RemoteDiscovery:
                 else "B2Z array access requires unencrypted ZIP_STORED external NDArray members",
             )
 
-    def _process_b2z_embedded(self, embedded, roots, embedded_reader, members):
+    def _process_b2z_embedded(self, embedded, roots, embedded_reader, members, *, tree):
         from blosc2.b2z_source import B2ZEmbeddedMetadata
 
         for key in embedded:
             path = key.strip("/")
             if any(path == root or path.startswith(root + "/") for root in roots):
                 continue
-            if path == "__vlmeta__" or path.endswith("/__vlmeta__"):
+            if tree and (path == "__vlmeta__" or path.endswith("/__vlmeta__")):
                 group = path.rpartition("/")[0]
                 self._add(group, "group")
                 try:
@@ -751,7 +762,8 @@ class RemoteDiscovery:
                 self._add(path, "unsupported", "Embedded B2Z array access is unavailable")
 
     def _open_b2z(self):
-        from blosc2.b2z_source import B2ZArchive, member_vlmeta
+        from blosc2.b2z_source import B2ZArchive, embed_store_entries, member_meta, member_vlmeta
+        from blosc2.msgpack_utils import msgpack_unpackb
 
         self.archive = B2ZArchive(
             self.urlpath,
@@ -776,10 +788,24 @@ class RemoteDiscovery:
             members[info.filename] = info
         embedded = {}
         registry = {}
+        fixed = member_meta(self.archive, members["embed.b2e"]) if "embed.b2e" in members else {}
+        tree = "b2tree" in fixed or "b2dict" not in fixed
+        decode_key = self._b2z_key_decoder(members, fixed)
         if "embed.b2e" in members:
             meta = member_vlmeta(self.archive, members["embed.b2e"])
-            embedded = meta.get("estore_metadata", {}).get("embed_map", {})
+            embedded = embed_store_entries(meta.get("estore_metadata"))
             registry = meta.get("_object_registry", {})
+            if not tree and "b2dict_vlmeta" in meta:
+                attributes = meta["b2dict_vlmeta"]
+                if not isinstance(attributes, dict) or any(
+                    not isinstance(key, str) or not isinstance(value, bytes)
+                    for key, value in attributes.items()
+                ):
+                    raise ValueError("Invalid DictStore metadata")
+                self.attrs[""] = {
+                    key: msgpack_unpackb(blosc2.decompress(value), deserialize="safe")
+                    for key, value in attributes.items()
+                }
 
         roots, references, embedded_reader = self._find_b2z_object_roots(members, embedded, registry)
         if "" in roots:
@@ -804,8 +830,8 @@ class RemoteDiscovery:
         for path, (kind, value) in references.items():
             if not any(path.startswith(other + "/") for other in object_roots if other != path):
                 self._add(path, kind, value)
-        self._process_b2z_members(members, object_roots)
-        self._process_b2z_embedded(embedded, object_roots, embedded_reader, members)
+        self._process_b2z_members(members, object_roots, decode_key, tree=tree)
+        self._process_b2z_embedded(embedded, object_roots, embedded_reader, members, tree=tree)
         self.archive._opening_ranges.clear()
         self.archive.capture_metadata = False
 
@@ -1408,7 +1434,25 @@ class RemoteDiscovery:
                 _filesystem=self.filesystem,
                 _traffic=self.traffic,
             )
-        source = B2ZNDSource(self.urlpath, full, _archive=self.archive)
+        kind, info = self.nodes.get(full, (None, None))
+        if kind == "ndarray" and info is None:
+            # Discovery snapshots keep logical nodes, not ZipInfo objects.
+            # Reconstruct the physical name from the archive, never by guessing
+            # whether '-' is a path separator or a literal tree key byte.
+            members = {member.filename: member for member in self.archive.members}
+            decode_key = self._b2z_key_decoder(members)
+            matches = [
+                member
+                for name, member in members.items()
+                if name.endswith(".b2nd") and decode_key(name).lstrip("/") == full
+            ]
+            if len(matches) == 1:
+                info = matches[0]
+                self.nodes[full] = (kind, info)
+        # Discovery exposes decoded DictStore keys, but range reads must use
+        # the archive's physical (possibly %HH-escaped) member name.
+        dataset = info.filename.removesuffix(".b2nd") if kind == "ndarray" and info is not None else full
+        source = B2ZNDSource(self.urlpath, dataset, _archive=self.archive)
         if self.persist_metadata and any(
             kind == "ctable" and full.startswith(root + "/" if root else "")
             for root, (kind, _) in self.nodes.items()
@@ -1450,7 +1494,7 @@ class RemoteDiscovery:
                 "assume_immutable": True,
             }
             if self.format in {"b2z", "hdf5"}:
-                descriptor["dataset"] = full
+                descriptor["dataset"] = source.dataset if self.format == "b2z" else full
         return blosc2.RemoteArray(
             source,
             _source_descriptor=descriptor,

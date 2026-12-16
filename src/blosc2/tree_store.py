@@ -1005,6 +1005,16 @@ class TreeStore(DictStore):
             # Yield current level after children (post-order)
             yield path, children_dirs, leaf_nodes
 
+    @staticmethod
+    def _external_key(key: str) -> str:
+        """TreeStore keeps hierarchical member paths, unlike flat DictStore."""
+        return key.lstrip("/")
+
+    @staticmethod
+    def _logical_key_from_relpath(rel_path: str) -> str:
+        key = os.path.splitext(rel_path.replace(os.sep, "/"))[0]
+        return key if key.startswith("/") else "/" + key
+
     def get_subtree(self, path: str) -> TreeStore:
         """Create a subtree view with the specified path as root.
 
@@ -1081,7 +1091,7 @@ class TreeStore(DictStore):
             vlmeta_key = "/__vlmeta__"
         else:
             # Subtree uses path-specific vlmeta: <subtree_path>/__vlmeta__
-            vlmeta_key = f"{self.subtree_path}/__vlmeta__"
+            vlmeta_key = f"{self.subtree_path.rstrip('/')}/__vlmeta__"
 
         # Use super().__contains__ to bypass our own filtering logic
         if super().__contains__(vlmeta_key):
