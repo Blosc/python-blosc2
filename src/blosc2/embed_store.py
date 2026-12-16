@@ -381,9 +381,9 @@ class EmbedStorePythonBackend:
         for k, v in self._embed_map.items():
             buf += msgpack_packb(k)  # String packing
             if v.get("offset") is not None:
-                buf += msgpack_packb((v["offset"], v["length"]))
+                buf += msgpack_packb([v["offset"], v["length"]])
             else:
-                buf += msgpack_packb((v["urlbase"], v["path"]))
+                buf += msgpack_packb([v["urlbase"], v["path"]])
         # The following code segment was extracted from schunk.py
         # class vlmeta, method def __setitem__(self, name, content)
         cparams = {"typesize": 1}
@@ -518,9 +518,15 @@ class EmbedStoreC(stores_ext.EmbedStore):
         if initial_mapping_size is not None and mmap_mode is None:
             raise ValueError("initial_mapping_size requires mmap_mode")
         if storage is not None and storage.locking:
-            raise NotImplementedError("The C EmbedStore does not support locking")
+            raise NotImplementedError("Native EmbedStore locking is unavailable; use _c_api=False")
         self._context_depth = 0
         self._urlpath = self._resolve_urlpath(urlpath, storage)
+        if (
+            self._urlpath is not None
+            and mmap_mode is None
+            and os.environ.get("BLOSC_LOCKING", "") not in ("", "0")
+        ):
+            raise NotImplementedError("Native EmbedStore locking is unavailable; use _c_api=False")
         self._mode = mode
         self._mmap_mode = mmap_mode
         self._chunksize = chunksize
@@ -618,7 +624,15 @@ class EmbedStoreC(stores_ext.EmbedStore):
         return value
 
     def set(self, key: str, value: Any):
-        if isinstance(value, blosc2.ObjectArray | blosc2.BatchArray):
+        from blosc2.b2objects import preflight_persistence
+
+        preflight_persistence(value)
+        if isinstance(value, blosc2.LazyArray | blosc2.RemoteArray):
+            value = blosc2.ndarray_from_cframe(value.to_cframe(), copy=True)
+        elif isinstance(value, blosc2.ListArray):
+            value.flush()
+            value = value.schunk
+        elif isinstance(value, blosc2.ObjectArray | blosc2.BatchArray):
             value = value.schunk
         super().set(key, value)  # This function checks the mode
         if not self._context_depth:
@@ -705,16 +719,17 @@ class EmbedStore(EmbedStorePythonBackend, metaclass=abc.ABCMeta):
     """Public factory for an embed store.
 
     ``EmbedStore(...)`` builds a :class:`EmbedStoreC` (the C-backed implementation) when
-    ``_c_api=True``, and the Python implementation otherwise.  ``EmbedStoreC`` is registered
+    ``_c_api=True`` (the default), and the Python implementation with ``_c_api=False``.
+    ``EmbedStoreC`` is registered
     as a virtual subclass, so ``isinstance(store, EmbedStore)`` is true for both backends.
     """
 
-    def __new__(cls, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
+    def __new__(cls, *args, _c_api: bool = True, _serialize_version: int = 1, **kwargs):
         if cls is EmbedStore and _c_api:
             return EmbedStoreC(*args, **kwargs)
         return super().__new__(cls)
 
-    def __init__(self, *args, _c_api: bool = False, _serialize_version: int = 1, **kwargs):
+    def __init__(self, *args, _c_api: bool = True, _serialize_version: int = 1, **kwargs):
         if _c_api and kwargs.get("_from_schunk") is not None:
             _serialize_version = 2
         # Only reached for the Python backend (the factory already consumed `_c_api`).
@@ -745,11 +760,11 @@ def estore_from_cframe(cframe: bytes, copy: bool = False, *, deserialize: str = 
     estore : EmbedStore
         The deserialized EmbedStore object.
     """
-    if kwargs.pop("_c_api", False):
+    if kwargs.pop("_c_api", True):
         kwargs.pop("_serialize_version", None)
         return EmbedStoreC(_from_cframe=cframe, _copy=copy, deserialize=deserialize, **kwargs)
     schunk = blosc2.schunk_from_cframe(cframe, copy=copy, deserialize=deserialize)
-    return EmbedStore(_from_schunk=schunk, deserialize=deserialize, **kwargs)
+    return EmbedStore(_from_schunk=schunk, deserialize=deserialize, _c_api=False, **kwargs)
 
 
 if __name__ == "__main__":

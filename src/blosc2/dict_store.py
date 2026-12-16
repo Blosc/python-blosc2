@@ -58,10 +58,7 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         See :class:`DictStore` for full documentation of parameters.
         """
         self._serialize_version = kwargs.get("_serialize_version", 1)
-        if localpath is None:
-            self.localpath = None
-        else:
-            self.localpath = localpath if isinstance(localpath, str | bytes) else str(localpath)
+        self.localpath = self._normalize_localpath(localpath)
         if mode not in ("r", "w", "a"):
             raise ValueError("For DictStore containers, mode must be 'r', 'w', or 'a'")
         if mmap_mode not in (None, "r"):
@@ -70,8 +67,18 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             raise ValueError("For DictStore containers, mmap_mode='r' requires mode='r'")
         if locking and mmap_mode is not None:
             raise ValueError("locking is not supported together with mmap_mode")
+        if locking or (storage is not None and storage.locking):
+            raise NotImplementedError("Native DictStore locking is unavailable; use _c_api=False")
+        if (
+            self.localpath is not None
+            and mmap_mode is None
+            and os.environ.get("BLOSC_LOCKING", "") not in ("", "0")
+        ):
+            raise NotImplementedError("Native DictStore locking is unavailable; use _c_api=False")
         if initial_mapping_size is not None and mmap_mode is None:
             raise ValueError("initial_mapping_size requires mmap_mode")
+        if tmpdir is not None:
+            raise NotImplementedError("Native DictStore uses its own temporary directory; use _c_api=False")
         if mode == "r" and self.localpath is None and _from_buffer is None:
             raise ValueError("A read-only DictStore requires a path or buffer")
 
@@ -102,6 +109,15 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             self.init_from_buffer(_from_buffer)
             return
         self._initialize_path(threshold, initial_mapping_size, existed)
+
+    @staticmethod
+    def _normalize_localpath(localpath):
+        if localpath is None:
+            return None
+        path = os.fsdecode(localpath)
+        if "\0" in path or not path.endswith((".b2d", ".b2z")):
+            raise ValueError("Native DictStore paths must end in '.b2d' or '.b2z'")
+        return path
 
     def _initialize_path(self, threshold, initial_mapping_size, existed):
         if self.localpath is None:
@@ -321,11 +337,27 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         return os.path.abspath(b2d_path)
 
     def set(self, key, value):
+        from blosc2.b2objects import preflight_persistence
+
         self._ensure_writable()
+        preflight_persistence(value)
+        if isinstance(value, blosc2.LazyArray | blosc2.RemoteArray):
+            value = blosc2.ndarray_from_cframe(value.to_cframe(), copy=True)
+        elif isinstance(value, blosc2.ListArray):
+            value.flush()
+            value = value.schunk
         super().set(key, value)
 
     def get(self, key, default=None):
-        return super().get(key, default)
+        self._ensure_open()
+        sentinel = object()
+        value = super().get(key, sentinel)
+        if value is sentinel:
+            return default
+        value = process_opened_object(value, deserialize=self.deserialize)
+        if self.localpath is not None:
+            value._blosc2_ref = blosc2.Ref.dictstore_key(self.localpath, key)
+        return value
 
     def remove(self, key):
         self._ensure_writable()
@@ -412,7 +444,12 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         return super().keys()
 
     def items(self):
-        return super().items()
+        for key in self:
+            yield key, self[key]
+
+    def values(self):
+        for _, value in self.items():
+            yield value
 
     # This property is useful to maintain certain level of compatibility with the previous implementation
     @property
@@ -684,6 +721,7 @@ class DictStorePython(DictStoreBase):
         set_deserialize(schunk, self._deserialize_mode)
         self._estore = EmbedStore(
             _from_schunk=schunk,
+            _c_api=False,
             deserialize=self._deserialize_mode,
             _serialize_version=self._serialize_version,
         )
@@ -857,6 +895,7 @@ class DictStorePython(DictStoreBase):
         estore_meta = {"b2embed": {"version": self._serialize_version}, **self.storage.meta}
         self._estore = EmbedStore(
             urlpath=self.estore_path,
+            _c_api=False,
             mode=self.mode,
             cparams=cparams,
             dparams=dparams,
@@ -1218,7 +1257,7 @@ class DictStorePython(DictStoreBase):
                         raise KeyError(f"File for key '{key}' not found in offsets or temporary directory.")
 
             # Fall back to EmbedStore
-            return self._estore[key]
+            return self._annotate_external_value(key, self._estore[key])
 
     def get(
         self, key: str, default: Any = None
@@ -1601,20 +1640,26 @@ class DictStore(DictStorePython, metaclass=abc.ABCMeta):
     """Public factory for a dictionary store.
 
     ``DictStore(...)`` builds a :class:`DictStoreC` (the C-backed implementation) when
-    ``_c_api=True``, and the Python implementation (:class:`DictStorePython`) otherwise.
+    ``_c_api=True`` (the default), and the Python implementation
+    (:class:`DictStorePython`) with ``_c_api=False``.
     ``DictStoreC`` is registered as a virtual subclass, so ``isinstance(store, DictStore)``
     is true for both backends.
     """
 
-    def __new__(cls, *args, _c_api: bool = False, **kwargs):
+    def __new__(cls, *args, _c_api: bool = True, **kwargs):
         # `_c_api` is captured here so it is never forwarded to a backend's __init__.
         if cls is DictStore and _c_api:
             return DictStoreC(*args, **kwargs)
         return super().__new__(cls)
 
-    def __init__(self, *args, _c_api: bool = False, **kwargs):
+    def __init__(self, *args, _c_api: bool = True, **kwargs):
         # Only reached for the Python backend (the factory already consumed `_c_api`).
         super().__init__(*args, **kwargs)
+
+    @classmethod
+    def from_buffer(cls, buffer, *, copy=True, deserialize="safe"):
+        """Open a read-only native DictStore ZIP buffer."""
+        return DictStoreC.from_buffer(buffer, copy=copy, deserialize=deserialize)
 
 
 DictStore.register(DictStoreC)

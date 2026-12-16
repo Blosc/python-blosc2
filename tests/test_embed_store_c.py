@@ -251,7 +251,7 @@ def test_from_readonly_schunk_preserves_access_mode(tmp_path):
 
 def test_legacy_read_and_native_write_upgrade(tmp_path):
     path = tmp_path / "legacy.b2e"
-    original = blosc2.EmbedStore(path, mode="w", _serialize_version=1)
+    original = blosc2.EmbedStore(path, mode="w", _c_api=False, _serialize_version=1)
     original["/first"] = np.arange(3)
     reader = EmbedStoreC(path, mode="r")
     assert reader.version() == 1
@@ -262,10 +262,24 @@ def test_legacy_read_and_native_write_upgrade(tmp_path):
     writer = EmbedStoreC(path, mode="a")
     writer["/second"] = np.arange(4)
     assert writer.version() == 2
-    for backend in (EmbedStoreC, blosc2.EmbedStore):
-        reopened = backend(str(path), mode="r")
+    for native in (False, True):
+        reopened = blosc2.EmbedStore(str(path), mode="r", _c_api=native)
         assert set(reopened) == {"/first", "/second"}
         np.testing.assert_array_equal(reopened["/second"][:], np.arange(4))
+
+
+def test_python_v2_index_records_remain_native_arrays(tmp_path, monkeypatch):
+    path = tmp_path / "python-v2.b2e"
+    monkeypatch.setattr(blosc2.c2array, "info", lambda *args, **kwargs: {"schunk": {"cparams": {}}})
+    remote = blosc2.C2Array("dataset/array.b2nd", urlbase="https://example.invalid/")
+    with blosc2.EmbedStore(path, mode="w", _c_api=False, _serialize_version=2) as writer:
+        writer["/array"] = np.arange(3)
+        writer["/remote"] = remote
+    with EmbedStoreC(path, mode="r") as reader:
+        assert set(reader) == {"/array", "/remote"}
+        np.testing.assert_array_equal(reader["/array"][:], np.arange(3))
+        with pytest.raises(blosc2.UnsafeDeserializationError):
+            reader["/remote"]
 
 
 def test_invalid_backing_schunk_does_not_consume_original():

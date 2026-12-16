@@ -15,6 +15,7 @@ import pytest
 import blosc2
 import blosc2.c2array as blosc2_c2array
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
+from blosc2.tree_store_ import TreeStore as NativeTreeStore
 
 
 @DSLKernel
@@ -212,10 +213,12 @@ def test_lazyudf_open_roundtrip(tmp_path):
     assert urlpath.read_bytes() == before
 
 
-def test_b2z_bundle_with_lazy_recipes_opens_read_only(tmp_path):
+@pytest.mark.parametrize("store_type", [blosc2.DictStore, NativeTreeStore])
+@pytest.mark.parametrize("threshold", [1, 2**30])
+def test_b2z_bundle_with_lazy_recipes_opens_read_only(tmp_path, store_type, threshold):
     bundle_path = tmp_path / "bundle.b2z"
 
-    with blosc2.DictStore(str(bundle_path), mode="w", threshold=1) as store:
+    with store_type(str(bundle_path), mode="w", threshold=threshold) as store:
         store["/data/a"] = np.arange(5, dtype=np.float64)
         store["/data/b"] = np.arange(5, dtype=np.float64) * 2
 

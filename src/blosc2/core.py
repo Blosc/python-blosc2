@@ -945,7 +945,9 @@ def localize_fsspec_url(
         with fsspec.filesystem("filecache", fs=fs, **opts).open(path, "rb") as f:
             return f.name
 
-    localdir = fsspec_cache_path(urlpath, cache_storage)
+    # Native stores identify directory containers by their .b2d suffix too.
+    suffix = ".b2d" if path.rstrip("/").endswith(".b2d") else ""
+    localdir = fsspec_cache_path(urlpath, cache_storage, suffix=suffix)
     manifest = pathlib.Path(localdir + ".json")
     # tokenize(info) is what fs.ukey() hashes, so this asks each backend what
     # identifies a file rather than guessing which fields it exposes -- size and

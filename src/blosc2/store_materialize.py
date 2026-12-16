@@ -101,19 +101,20 @@ def _copy_remote_group(store, target, path, active, depth, staging):
 
 
 def _copy_local_group(store, target, path, active, depth, staging):
+    from blosc2.tree_store_ import TreeStore as NativeTreeStore
+
     _copy_attrs(store.attrs, target, path)
     for child in store.get_children("/"):
         name = child.rsplit("/", 1)[-1]
         child_path = _join(path, name)
-        full = store._translate_key_to_full(child)
-        info = store._object_info(full)
-        if isinstance(info, dict) and info.get("kind") == "remote_store":
-            with store[child] as linked:
+        value = store[child]
+        if isinstance(value, blosc2.RemoteStore):
+            with value as linked:
                 _copy_remote_group(linked, target, child_path, active, depth + 1, staging)
-        elif isinstance(info, dict) and info.get("kind") == "ctable":
-            with contextlib.closing(store[child]) as table:
+        elif isinstance(value, blosc2.CTable):
+            with contextlib.closing(value) as table:
                 _copy_table(table, target, child_path)
-        elif isinstance(value := store[child], blosc2.TreeStore):
+        elif isinstance(value, blosc2.TreeStore | NativeTreeStore):
             _copy_local_group(value, target, child_path, active, depth, staging)
         else:
             if isinstance(value, blosc2.RemoteArray):

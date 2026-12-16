@@ -16,6 +16,7 @@ import numpy as np
 
 import blosc2
 from blosc2.dict_store import DictStore
+from blosc2.store_links import REMOTE_STORE_LEAF
 
 if TYPE_CHECKING:
     from blosc2.c2array import C2Array
@@ -251,12 +252,17 @@ class TreeStore(DictStore):
         """Return all registered object-root full keys."""
         return set(self._objects_registry().keys())
 
-    def _probed_object_roots(self) -> set:
-        """Return object roots discovered from physical CTable manifests."""
+    def _probed_object_roots(self, *, include_ctables=True) -> set:
+        """Return object roots discovered from CTable manifests and link carriers."""
         roots = set()
         candidates = set(self.map_tree.keys()) | set(self._estore.keys())
         for key in candidates:
-            if not key.endswith("/_meta"):
+            if key.endswith("/" + REMOTE_STORE_LEAF):
+                root = key.rsplit("/", 1)[0]
+                if root and self._probe_object_info(root) is not None:
+                    roots.add(root)
+                continue
+            if not include_ctables or not key.endswith("/_meta"):
                 continue
             root = key[: -len("/_meta")]
             if not root:
@@ -273,11 +279,8 @@ class TreeStore(DictStore):
             return set(self._known_object_roots_cache)
 
         registered = self._object_roots()
-        # Fast path: when registry is non-empty, avoid costly full-store probing.
-        if registered:
-            roots = registered
-        else:
-            roots = self._probed_object_roots()
+        # A nonempty registry avoids the extra CTable manifest probes.
+        roots = registered | self._probed_object_roots(include_ctables=not registered)
         self._known_object_roots_cache = set(roots)
         return set(roots)
 
@@ -308,16 +311,17 @@ class TreeStore(DictStore):
         return any(key != root and key.startswith(root + "/") for root in roots)
 
     def _probe_object_info(self, full_key: str) -> dict | None:
-        """Probe the physical store for a CTable manifest at *full_key*/_meta.
+        """Probe physical CTable manifests and Python-level RemoteStore links.
 
         Used as a fallback for stores written before the registry was introduced.
         """
+        info = self._probe_remote_store(full_key)
+        if info is not None:
+            return info
         meta_full_key = full_key + "/_meta"
         if meta_full_key not in self.map_tree and meta_full_key not in self._estore:
             return None
         try:
-            from blosc2.dict_store import DictStore
-
             meta_obj = DictStore.__getitem__(self, meta_full_key)
             if not isinstance(meta_obj, blosc2.SChunk):
                 return None
@@ -329,6 +333,33 @@ class TreeStore(DictStore):
         except Exception:
             pass
         return None
+
+    def _probe_remote_store(self, full_key):
+        from blosc2.store_links import remote_store_info
+
+        marker_key = full_key + "/" + REMOTE_STORE_LEAF
+        # Inspect raw carriers, never reconstruct active objects while probing.
+        if marker_key in self.map_tree:
+            filepath = self.map_tree[marker_key]
+            if filepath in self.offsets:
+                value = blosc2.blosc2_ext.open(
+                    self.b2z_path, mode="r", offset=self.offsets[filepath]["offset"]
+                )
+            else:
+                value = blosc2.blosc2_ext.open(os.path.join(self.working_dir, filepath), mode="r")
+        elif marker_key in self._estore:
+            entry = self._estore._embed_map[marker_key]
+            if "offset" not in entry:
+                raise ValueError("Invalid RemoteStore carrier")
+            start = entry["offset"]
+            frame = bytes(self._estore._store[start : start + entry["length"]])
+            value = blosc2.schunk_from_cframe(frame, copy=True, deserialize="safe")
+        else:
+            return None
+        info = remote_store_info(value)
+        if info is None:
+            raise ValueError("Invalid RemoteStore carrier")
+        return info
 
     def _is_vlmeta_key(self, key: str) -> bool:
         """Check if a key is a vlmeta key that should be hidden from regular access."""
@@ -385,6 +416,8 @@ class TreeStore(DictStore):
 
         if "//" in key:
             raise ValueError(f"Key cannot contain empty path segments '//', got: {key}")
+        if REMOTE_STORE_LEAF in key.split("/"):
+            raise ValueError(f"{REMOTE_STORE_LEAF!r} is reserved for RemoteStore links")
 
         # Additional validation for special characters that might cause issues
         invalid_chars = ["\0", "\n", "\r", "\t"]
@@ -491,11 +524,13 @@ class TreeStore(DictStore):
 
     def _set_remote_store_reference(self, key: str, value: blosc2.RemoteStore) -> None:
         """Persist a lazy reference to a remote group at an explicit object root."""
-        from blosc2.remote_store import validate_remote_store_reference
+        from blosc2.store_links import remote_store_carrier
 
         if self.mode == "r":
             raise ValueError("TreeStore is in read-only mode")
         full_key = self._translate_key_to_full(key)
+        if key == "/":
+            raise ValueError("Cannot replace the TreeStore root with a RemoteStore link")
         if (self._object_info(full_key) or self._probe_object_info(full_key)) is not None:
             raise ValueError(f"'{key}' already exists as an object root. Delete it first.")
         if super().__contains__(full_key):
@@ -503,26 +538,17 @@ class TreeStore(DictStore):
         if self._is_object_internal_key(key):
             raise ValueError(f"Cannot assign to '{key}': it is inside an existing object root.")
         children = self.get_children(key)
-        if children:
+        if children or DictStore.__contains__(self, full_key + "/__vlmeta__"):
             raise ValueError(
                 f"Cannot assign RemoteStore to '{key}': structural children already exist: {children}."
             )
-        source = value.source
-        descriptor = validate_remote_store_reference(
-            {
-                **source,
-                "cache_policy": value.cache_policy.value,
-                "max_cache_bytes": value.max_cache_bytes,
-            }
-        )
-        self._register_object(
-            full_key,
-            kind="remote_store",
-            version=1,
-            layout="reference",
-            source=descriptor,
-            strict=True,
-        )
+        parts = full_key.strip("/").split("/")
+        if any(DictStore.__contains__(self, "/" + "/".join(parts[:i])) for i in range(1, len(parts))):
+            raise ValueError(f"Cannot assign RemoteStore to '{key}': an ancestor is a data leaf")
+        carrier = remote_store_carrier(value)
+        # Bypass the externalization threshold: only the descriptor is stored.
+        self._estore[full_key + "/" + REMOTE_STORE_LEAF] = carrier
+        self._invalidate_object_roots_cache()
         self._modified = True
 
     def open_remote(
@@ -536,7 +562,8 @@ class TreeStore(DictStore):
     ) -> blosc2.RemoteStore:
         """Open a stored RemoteStore reference with runtime-specific options."""
         key = self._validate_key(key)
-        info = self._object_info(self._translate_key_to_full(key))
+        full_key = self._translate_key_to_full(key)
+        info = self._object_info(full_key) or self._probe_object_info(full_key)
         if not isinstance(info, dict) or info.get("kind") != "remote_store":
             raise KeyError(f"Key '{key}' is not a RemoteStore reference")
         runtime = {"storage_options": storage_options}

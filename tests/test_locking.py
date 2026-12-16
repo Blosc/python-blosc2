@@ -1346,13 +1346,14 @@ def test_cross_process_copies_both_ways(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# EmbedStore under locking: transactional writes + key-map re-sync
+# Python EmbedStore under locking: transactional writes + key-map re-sync.
+# Native store wrappers reject locking until index synchronization is supported.
 # ---------------------------------------------------------------------------
 
 
 def open_estore(path, mode):
     storage = blosc2.Storage(contiguous=True, urlpath=str(path), mode=mode, locking=True)
-    return blosc2.EmbedStore(urlpath=str(path), mode=mode, storage=storage)
+    return blosc2.EmbedStore(urlpath=str(path), mode=mode, storage=storage, _c_api=False)
 
 
 def test_embed_store_two_handles(tmp_path):
@@ -1383,7 +1384,7 @@ import sys
 import blosc2
 import numpy as np
 
-estore = blosc2.EmbedStore(urlpath=sys.argv[1], mode="w")
+estore = blosc2.EmbedStore(urlpath=sys.argv[1], mode="w", _c_api=False)
 estore["/a"] = np.arange(5)
 assert estore._shared, "BLOSC_LOCKING did not mark the store as shared"
 """
@@ -1400,7 +1401,7 @@ import blosc2
 
 path, tag, nkeys = sys.argv[1], sys.argv[2], int(sys.argv[3])
 storage = blosc2.Storage(contiguous=True, urlpath=path, mode="a", locking=True)
-estore = blosc2.EmbedStore(urlpath=path, mode="a", storage=storage)
+estore = blosc2.EmbedStore(urlpath=path, mode="a", storage=storage, _c_api=False)
 for i in range(nkeys):
     estore[f"/{tag}/{i}"] = np.arange(i, i + 10)
 """
@@ -1456,10 +1457,10 @@ def test_dict_store_two_handles(tmp_path):
     # A second locked handle follows keys added/removed through the first one,
     # both for external leaves (threshold=0 default) and embedded values
     path = str(tmp_path / "shared.b2d")
-    h1 = blosc2.DictStore(path, mode="w", locking=True)
+    h1 = blosc2.DictStore(path, mode="w", locking=True, _c_api=False)
     h1["/ext"] = np.arange(100)  # external leaf (above default threshold)
 
-    h2 = blosc2.DictStore(path, mode="a", locking=True)
+    h2 = blosc2.DictStore(path, mode="a", locking=True, _c_api=False)
     assert set(h2.keys()) == {"/ext"}
 
     h1["/dir/other"] = np.arange(50)
@@ -1476,9 +1477,9 @@ def test_dict_store_two_handles(tmp_path):
 
 def test_dict_store_locking_validation(tmp_path):
     with pytest.raises(ValueError, match="zip"):
-        blosc2.DictStore(str(tmp_path / "s.b2z"), mode="w", locking=True)
+        blosc2.DictStore(str(tmp_path / "s.b2z"), mode="w", locking=True, _c_api=False)
     with pytest.raises(ValueError, match="mmap_mode"):
-        blosc2.DictStore(str(tmp_path / "s.b2d"), mode="r", mmap_mode="r", locking=True)
+        blosc2.DictStore(str(tmp_path / "s.b2d"), mode="r", mmap_mode="r", locking=True, _c_api=False)
 
 
 DSTORE_WRITER = """
@@ -1488,7 +1489,7 @@ import blosc2
 
 path, tag, nkeys = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # threshold=500: the 800-byte arrays become external leaves, the 40-byte ones embedded
-dstore = blosc2.DictStore(path, mode="a", threshold=500, locking=True)
+dstore = blosc2.DictStore(path, mode="a", threshold=500, locking=True, _c_api=False)
 for i in range(nkeys):
     dstore[f"/{tag}/ext{i}"] = np.arange(i, i + 100)
     dstore[f"/{tag}/emb{i}"] = np.arange(5)
@@ -1500,7 +1501,7 @@ def test_dict_store_cross_process_writers(tmp_path):
     # Two writer processes adding disjoint keys concurrently, while this
     # process keeps reading: no lost updates, and directory + maps agree
     path = str(tmp_path / "hammer.b2d")
-    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True)
+    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True, _c_api=False)
     dstore["/seed"] = np.arange(100)
 
     nkeys = 8
@@ -1550,7 +1551,7 @@ import numpy as np
 import blosc2
 
 path, nrounds = sys.argv[1], int(sys.argv[2])
-dstore = blosc2.DictStore(path, mode="a", threshold=500, locking=True)
+dstore = blosc2.DictStore(path, mode="a", threshold=500, locking=True, _c_api=False)
 for i in range(nrounds):
     dstore["/hot"] = np.arange(i, i + 100)
     time.sleep(0.005)
@@ -1586,7 +1587,7 @@ def test_dict_store_read_during_overwrite(tmp_path, monkeypatch, writer_cycles, 
     monkeypatch.setattr(blosc2.DictStore, "_sync_store", slow_sync)
 
     path = str(tmp_path / "hot.b2d")
-    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True)
+    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True, _c_api=False)
     dstore["/hot"] = np.arange(100)
 
     writer = subprocess.Popen([sys.executable, "-c", DSTORE_OVERWRITER, path, str(writer_cycles)])
@@ -1615,7 +1616,7 @@ def test_dict_store_overwrite_never_writes_the_live_leaf(tmp_path, monkeypatch):
     # The new leaf must be built beside its final name and swapped in, so the
     # live path only ever holds a complete cframe.
     path = str(tmp_path / "atomic.b2d")
-    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True)
+    dstore = blosc2.DictStore(path, mode="w", threshold=500, locking=True, _c_api=False)
     dstore["/hot"] = np.arange(100)
     leaf = os.path.join(dstore.working_dir, dstore.map_tree["/hot"])
 

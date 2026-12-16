@@ -17,6 +17,7 @@ from blosc2.deserialization import normalize_deserialize
 from blosc2.info import InfoReporter, format_store_tree
 from blosc2.schunk import process_opened_object
 from blosc2.store_attrs import StoreAttrs
+from blosc2.store_links import REMOTE_STORE_LEAF, remote_store_carrier, remote_store_info
 
 
 class TreeStoreAttrs(StoreAttrs):
@@ -60,11 +61,18 @@ class TreeStore(blosc2.stores_ext.TreeStore):
             raise ValueError("initial_mapping_size requires mmap_mode")
         if tmpdir is not None:
             raise NotImplementedError("The C TreeStore does not support a custom tmpdir")
-        if locking:
+        if locking or (storage is not None and storage.locking):
             raise NotImplementedError("The C TreeStore does not support locking")
         if storage is not None and storage.meta:
             raise NotImplementedError("The C TreeStore does not expose custom store metadata")
         self.localpath = self._normalize_localpath(localpath, mode, mmap_mode)
+        if (
+            self.localpath is not None
+            and mmap_mode is None
+            and os.environ.get("BLOSC_LOCKING", "") not in ("", "0")
+        ):
+            raise NotImplementedError("The C TreeStore does not support locking")
+        self.subtree_path = ""
         existed = self.localpath is not None and os.path.exists(self.localpath)
         default_deserialize = "safe" if mode == "r" or (mode == "a" and existed) else "full"
         self.deserialize = normalize_deserialize(default_deserialize if deserialize is None else deserialize)
@@ -120,6 +128,8 @@ class TreeStore(blosc2.stores_ext.TreeStore):
             raise ValueError("Keys cannot contain empty path segments")
         if any(part in (".", "..") for part in key.split("/")):
             raise ValueError("Keys cannot contain '.' or '..' segments")
+        if REMOTE_STORE_LEAF in key.split("/"):
+            raise ValueError(f"{REMOTE_STORE_LEAF!r} is reserved for RemoteStore links")
         return key if key.startswith("/") else "/" + key
 
     def _ensure_open(self):
@@ -132,6 +142,73 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         self._ensure_open()
         if self.mode == "r":
             raise ValueError("TreeStore is in read-only mode")
+
+    def _link_at_or_above(self, key):
+        """Find a link boundary, including ancestors of a pre-existing view."""
+        root = self
+        while root._view_owner is not None:
+            root = root._view_owner
+        full = self.subtree_path + ("" if key == "/" else key)
+        parts = full.strip("/").split("/") if full else []
+        for i in range(1, len(parts) + 1):
+            path = "/" + "/".join(parts[:i])
+            marker = path + "/" + REMOTE_STORE_LEAF
+            if not blosc2.stores_ext.TreeStore.contains(root, marker):
+                continue
+            value = blosc2.stores_ext.TreeStore.get(root, marker)
+            info = remote_store_info(value)
+            if info is None:
+                raise ValueError("Invalid RemoteStore carrier")
+            return path, info
+        return None
+
+    def _require_local(self, key):
+        link = self._link_at_or_above(key)
+        if link is not None:
+            raise ValueError(f"'{link[0]}' is a RemoteStore link, not a local subtree")
+
+    def _remote_info(self, key):
+        link = self._link_at_or_above(key)
+        full = self.subtree_path + ("" if key == "/" else key)
+        return link[1] if link is not None and link[0] == full else None
+
+    def _set_remote_store_reference(self, key, value):
+        self._require_local(key)
+        if key == "/" or key in self:
+            raise ValueError(f"'{key}' already exists. Delete it before assigning a RemoteStore link.")
+        carrier = remote_store_carrier(value)
+        threshold = self.threshold
+        try:
+            # Only this zero-byte value is forced into the EmbedStore.
+            super().set_threshold(1)
+            super().set(key + "/" + REMOTE_STORE_LEAF, carrier)
+        finally:
+            super().set_threshold(-1 if threshold is None else threshold)
+
+    def open_remote(
+        self, key, *, storage_options=None, cache_policy=None, max_cache_bytes=None, cache_dir=None
+    ):
+        """Open a deferred link with runtime-only credentials and cache options."""
+        self._ensure_open()
+        info = self._remote_info(self._validate_key(key))
+        if info is None:
+            raise KeyError(f"Key '{key}' is not a RemoteStore reference")
+        runtime = {"storage_options": storage_options}
+        if cache_policy is not None:
+            runtime["cache_policy"] = cache_policy
+        if max_cache_bytes is not None:
+            runtime["max_cache_bytes"] = max_cache_bytes
+        if cache_dir is not None:
+            runtime["cache_dir"] = cache_dir
+        return blosc2.RemoteStore._from_reference(info["source"], **runtime)
+
+    def materialize(self, destination, *, overwrite=False):
+        """Copy this subtree and reachable remote links into a local TreeStore."""
+        from blosc2.store_materialize import materialize_store
+
+        self._ensure_open()
+        self._require_local("/")
+        return materialize_store(self, destination, overwrite=overwrite)
 
     @classmethod
     def from_buffer(cls, buffer, *, copy=True, deserialize="safe"):
@@ -149,6 +226,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         result._view_owner = None
         result.init_from_buffer(source)
         result.localpath = None
+        result.subtree_path = ""
         result.mode = "r"
         result.mmap_mode = None
         result.deserialize = policy
@@ -163,6 +241,16 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         Disk stores, subtree views and buffer-backed stores are rejected by C.
         """
         self._ensure_open()
+        if (
+            self.localpath is None
+            and self._view_owner is None
+            and self.mode != "r"
+            and self._remote_link_paths()
+        ):
+            with tempfile.TemporaryDirectory(prefix="tree-links-") as directory:
+                path = self._export(os.path.join(directory, "tree.b2z"), ".b2z", False)
+                with open(path, "rb") as source:
+                    return source.read()
         return super().to_buffer()
 
     def _is_group(self, key):
@@ -172,6 +260,11 @@ class TreeStore(blosc2.stores_ext.TreeStore):
             return False
         return True
 
+    def _metadata(self):
+        self._ensure_open()
+        self._require_local("/")
+        return super()._metadata()
+
     @property
     def attrs(self):
         """User attributes of this root/subtree; ``[:]`` reads or merges a dict.
@@ -180,6 +273,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         Updates are saved on close or export; ``[:] = {}`` is a no-op.
         """
         self._ensure_open()
+        self._require_local("/")
         return TreeStoreAttrs(self)
 
     @property
@@ -193,6 +287,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
 
     @property
     def threshold(self):
+        self._ensure_open()
         value = super().get_threshold()
         return None if value < 0 else value
 
@@ -202,9 +297,23 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         super().set_threshold(-1 if value is None else value)
 
     def set(self, key, value):
+        from blosc2.b2objects import preflight_persistence
+
         self._ensure_writable()
         key = self._validate_key(key)
-        if isinstance(value, blosc2.ObjectArray | blosc2.BatchArray):
+        if isinstance(value, blosc2.RemoteStore):
+            self._set_remote_store_reference(key, value)
+            return
+        self._require_local(key)
+        if isinstance(value, blosc2.CTable):
+            raise NotImplementedError("The C TreeStore does not support inline CTable")
+        preflight_persistence(value)
+        if isinstance(value, blosc2.LazyArray | blosc2.RemoteArray):
+            value = blosc2.ndarray_from_cframe(value.to_cframe(), copy=True)
+        elif isinstance(value, blosc2.ListArray):
+            value.flush()
+            value = value.schunk
+        elif isinstance(value, blosc2.ObjectArray | blosc2.BatchArray):
             value = value.schunk
         super().set(key, value)
 
@@ -214,9 +323,19 @@ class TreeStore(blosc2.stores_ext.TreeStore):
     def __getitem__(self, key):
         self._ensure_open()
         key = self._validate_key(key)
+        link = self._link_at_or_above(key)
+        if link is not None:
+            if link[0] == self.subtree_path + ("" if key == "/" else key):
+                return blosc2.RemoteStore._from_reference(link[1]["source"])
+            raise KeyError(f"Key '{key}' is inside a RemoteStore link; open the link first")
         value = super().get(key)
         if value is not None:
-            return process_opened_object(value, deserialize=self.deserialize)
+            value = process_opened_object(value, deserialize=self.deserialize)
+            if self.localpath is not None:
+                value._blosc2_ref = blosc2.Ref.dictstore_key(
+                    os.path.abspath(self.localpath), self.subtree_path + key
+                )
+            return value
         if self._is_group(key):
             return self.get_subtree(key)
         raise KeyError(f"Key '{key}' not found")
@@ -229,26 +348,38 @@ class TreeStore(blosc2.stores_ext.TreeStore):
 
     def get_children(self, path="/"):
         self._ensure_open()
+        path = self._validate_key(path)
+        if self._link_at_or_above(path) is not None:
+            return []
         try:
-            return sorted(super().get_children(self._validate_key(path)))
+            return sorted(super().get_children(path))
         except KeyError:
             return []
 
     def get_descendants(self, path="/"):
         self._ensure_open()
         path = self._validate_key(path)
+        if self._link_at_or_above(path) is not None:
+            return []
         try:
-            return sorted(key for key in super().get_descendants(path) if key != path)
+            return sorted(
+                key
+                for key in super().get_descendants(path)
+                if key != path and key.rsplit("/", 1)[-1] != REMOTE_STORE_LEAF
+            )
         except KeyError:
             return []
 
     def get_subtree(self, path):
         self._ensure_open()
+        path = self._validate_key(path)
+        self._require_local(path)
         view = type(self).__new__(type(self))
-        view.init_from_store(self, self._validate_key(path))
+        view.init_from_store(self, path)
         view._view_owner = self
         view._closed = False
         view.localpath = self.localpath
+        view.subtree_path = self.subtree_path + path.rstrip("/")
         view.mode = self.mode
         view.mmap_mode = self.mmap_mode
         view.deserialize = self.deserialize
@@ -257,6 +388,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
 
     def keys(self):
         self._ensure_open()
+        self._require_local("/")
         if super().contains("/"):
             return iter(("/",))
         return iter(self.get_descendants("/"))
@@ -266,6 +398,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
 
     def __len__(self):
         self._ensure_open()
+        self._require_local("/")
         return super().__len__()
 
     def items(self):
@@ -280,13 +413,31 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         self._ensure_open()
         try:
             key = self._validate_key(key)
+            link = self._link_at_or_above(key)
+            if link is not None:
+                return link[0] == self.subtree_path + ("" if key == "/" else key)
             return super().contains(key) or self._is_group(key)
         except (TypeError, ValueError):
             return False
 
+    def contains(self, key):
+        """Return whether a leaf or group exists, using public key validation."""
+        return key in self
+
+    def member_window(self, key):
+        """Return an external leaf's ZIP window relative to this subtree."""
+        self._ensure_open()
+        key = self._validate_key(key)
+        if self._link_at_or_above(key) is not None:
+            return None
+        return super().member_window(key)
+
     def remove(self, key):
         self._ensure_writable()
         key = self._validate_key(key)
+        link = self._link_at_or_above(key)
+        if link is not None and link[0] != self.subtree_path + ("" if key == "/" else key):
+            raise ValueError(f"Cannot delete inside RemoteStore link '{link[0]}'")
         if key not in self:
             raise KeyError(f"Key '{key}' not found")
         super().remove(key)
@@ -297,11 +448,17 @@ class TreeStore(blosc2.stores_ext.TreeStore):
     def walk(self, path="/", topdown=True):
         self._ensure_open()
         path = self._validate_key(path)
+        if self._link_at_or_above(path) is not None:
+            return
         children = self.get_children(path)
         if not children and path not in self and path != "/":
             return
-        groups = [child for child in children if not super(TreeStore, self).contains(child)]
-        leaves = [child for child in children if super(TreeStore, self).contains(child)]
+        leaves = [
+            child
+            for child in children
+            if super(TreeStore, self).contains(child) or self._remote_info(child) is not None
+        ]
+        groups = [child for child in children if child not in leaves]
         result = (
             path,
             [child.rsplit("/", 1)[-1] for child in groups],
@@ -316,6 +473,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
 
     def _export(self, destination, suffix, overwrite):
         self._ensure_open()
+        self._require_local("/")
         destination = os.path.abspath(os.fsdecode(destination))
         if not destination.endswith(suffix):
             raise ValueError(f"Destination must have a {suffix} extension")
@@ -333,6 +491,15 @@ class TreeStore(blosc2.stores_ext.TreeStore):
                 super().to_b2z(staging)
             else:
                 super().to_b2d(staging)
+            links = self._remote_link_paths()
+            if links:
+                with type(self)(staging, mode="a") as exported:
+                    for key in links:
+                        # Native snapshot export may externalize zero-byte SChunks.
+                        # Reinsert only link carriers with the Python embedding policy.
+                        super(TreeStore, exported).remove(key)
+                        with self[key] as linked:
+                            exported[key] = linked
             if os.path.lexists(destination) and (suffix == ".b2d" or os.path.isdir(destination)):
                 self._remove_path(destination)
             os.replace(staging, destination)
@@ -340,6 +507,13 @@ class TreeStore(blosc2.stores_ext.TreeStore):
             if os.path.lexists(staging):
                 self._remove_path(staging)
         return destination
+
+    def _remote_link_paths(self):
+        return [
+            key.rsplit("/", 1)[0]
+            for key in super().get_descendants("/")
+            if key.rsplit("/", 1)[-1] == REMOTE_STORE_LEAF
+        ]
 
     def to_b2z(self, overwrite=False, filename=None):
         if isinstance(overwrite, str | bytes | os.PathLike) and filename is None:

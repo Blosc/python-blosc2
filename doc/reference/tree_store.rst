@@ -98,6 +98,91 @@ initial group's metadata; the owner's root remains reusable. In sparse memory
 stores, Python references are released once per removed leaf, preserving aliases
 outside the removed subtree and objects already returned to the caller.
 
+C-backed compatibility
+----------------------
+
+The opt-in wrapper in ``blosc2.tree_store_`` does not replace the public
+``blosc2.TreeStore`` or change ``blosc2.open()`` dispatch.
+
+Besides arrays and SChunks, native leaves support ObjectArray, BatchArray,
+ListArray, lazy recipes and RemoteArray carriers. Pending ListArray batch rows
+are flushed before insertion. Persistence preflight runs before an existing
+leaf is replaced, and loading honors ``deserialize``: RemoteArray reconstruction
+requires ``deserialize="full"``.
+
+Leaves read from persistent native stores carry durable references to the store
+and their full logical path, including when accessed through nested subtree
+views. Embedded leaves read by the Python backend also retain their store
+identity, allowing lazy recipes to be reconstructed and saved again.
+
+Both backends can read ordinary leaves and scoped attributes written by the
+other. The Python backend can append to a native V2 store. Native modification
+of a legacy V1 EmbedStore index is not yet a supported migration: the native
+flush writes V2 index records without updating the V1 version marker.
+Keep using the Python backend to modify such stores.
+
+The following features remain unsupported by the native wrapper:
+
+* Inline CTable objects, their object registry and internal-path protection.
+* Inter-process locking and index synchronization. Explicit ``locking=True``,
+  ``storage.locking=True`` and persistent non-mmap opens with ``BLOSC_LOCKING``
+  enabled are rejected rather than ignored.
+* Custom ``tmpdir`` and fixed ``storage.meta`` metadata. Use ``attrs`` for
+  supported variable-length root/group metadata.
+
+``len(store)`` counts leaves, whereas iteration also includes implicit groups.
+``contains()`` follows the same key validation and group membership rules as
+``in``; ``member_window()`` resolves keys relative to the current subtree and
+rejects closed handles.
+
+Python-level RemoteStore links
+------------------------------
+
+Both TreeStore wrappers can store a reference to a remote group without copying
+its contents:
+
+.. code-block:: python
+
+   from blosc2.tree_store_ import TreeStore
+
+   with blosc2.RemoteStore(
+       "https://example.org/data.b2z", dataset="measurements"
+   ) as remote:
+       with TreeStore("catalog.b2z", mode="w") as tree:
+           tree["/weather"] = remote
+
+   with TreeStore("catalog.b2z", mode="r") as tree:
+       with tree.open_remote(
+           "/weather", storage_options={"headers": {"Authorization": "..."}}
+       ) as remote:
+           print(remote.keys())
+       tree.materialize("local-copy.b2d")
+
+Looking up a link returns a deferred RemoteStore; listing the local tree does
+not open the remote source. Use the returned RemoteStore to navigate its
+children. Local children, subtree views and overwrites at a link boundary are
+rejected; delete the link first to replace it. Deleting a link or its containing
+group never modifies the remote destination.
+
+The Python-only layout uses a data-free SChunk at
+``<link>/__remote_store__``, carrying a fixed ``b2remote`` version marker and a
+versioned source descriptor in variable-length metadata. This private leaf is
+hidden by both Python wrappers and is reserved for links. The descriptor is
+always embedded, independently of the normal embedding threshold; exports and
+native ZIP buffers preserve this rule. Native buffer serialization with links
+uses a temporary ZIP snapshot.
+
+Descriptors identify B2Z, HDF5 or Zarr sources and their selected group. They
+contain portable cache preferences, not credentials, local cache paths or
+connections. Runtime credentials/cache options are supplied to ``open_remote``.
+This layout changes neither the C API nor the EmbedStore index format.
+
+The public Python wrapper continues to read older registry-only links. The
+opt-in native wrapper reads the new carrier layout; older registry-only links
+still require the Python wrapper. Current RemoteStore B2Z discovery recognizes
+both layouts, including nested links. Materialization resolves reachable links,
+copies metadata and detects cycles before publishing the destination.
+
 Native ZIP buffers
 ------------------
 

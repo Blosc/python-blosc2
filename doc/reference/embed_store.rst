@@ -19,6 +19,20 @@ Typical use cases include bundling several small/medium arrays together, shippin
 For read-only access, EmbedStore supports memory-mapped opens via
 ``mmap_mode="r"`` (constructor or :func:`blosc2.open`) for ``.b2e`` files.
 
+Backend selection
+-----------------
+
+``blosc2.EmbedStore()`` uses the C-backed implementation by default.
+``blosc2.open()``, ``blosc2.estore_from_cframe()`` and ``blosc2.from_cframe()``
+also select it when opening an EmbedStore.
+
+Pass ``_c_api=False`` to explicitly use the Python implementation, including
+when writing legacy V1 indexes with ``_serialize_version=1``. The native backend
+reads V1 and V2 indexes and writes V2. Inter-process locking and index
+synchronization still require the Python backend; native wrappers reject
+``storage.locking=True`` and persistent ``BLOSC_LOCKING`` opens rather than
+silently ignoring them. Native key iteration order is unspecified.
+
 Quickstart
 ----------
 
@@ -41,12 +55,12 @@ Quickstart
         url, mode="r"
     )  # remote C2Array (stored as a lightweight reference)
 
-    print(list(estore.keys()))
+    print(sorted(estore.keys()))
     # ['/node1', '/node2', '/node3', '/node4']
 
     # Reopen using blosc2.open
     estore = blosc2.open("example_estore.b2e", mode="r")
-    print(list(estore.keys()))
+    print(sorted(estore.keys()))
 
     # Reopen in read-only mmap mode
     estore_mmap = blosc2.open("example_estore.b2e", mmap_mode="r")

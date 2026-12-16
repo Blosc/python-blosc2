@@ -932,25 +932,35 @@ cdef class DictStore:
         cdef blosc2_schunk* schunk = NULL
         cdef blosc2_store_value previous
         cdef int previous_rc = BLOSC2_ERROR_NOT_FOUND
-        if self.value_owners is not None:
-            previous_rc = blosc2_dict_store_get(self.dstore, encoded_key, &previous)
-            if previous_rc != BLOSC2_ERROR_NOT_FOUND:
-                check_no_error(previous_rc, "Could not get the previous DictStore value")
-        if isinstance(value, blosc2.C2Array):
-            self._set_remote(key, value.urlbase, value.path)
-        else:
-            schunk = store_value_schunk(value)
+        cdef bint retain = False
+        try:
             if self.value_owners is not None:
-                self.value_owners.retain(schunk, value)
-            try:
-                self._set_schunk(key, schunk)
-            except:
-                if self.value_owners is not None:
-                    self.value_owners.release(schunk)
-                raise
-        if (self.value_owners is not None and previous_rc == BLOSC2_ERROR_SUCCESS and
-                previous.tag == BLOSC2_STORE_VALUE_SCHUNK):
-            self.value_owners.release(previous.schunk)
+                previous_rc = blosc2_dict_store_get(self.dstore, encoded_key, &previous)
+                if previous_rc != BLOSC2_ERROR_NOT_FOUND:
+                    check_no_error(previous_rc, "Could not get the previous DictStore value")
+            if isinstance(value, blosc2.C2Array):
+                self._set_remote(key, value.urlbase, value.path)
+            else:
+                schunk = store_value_schunk(value)
+                # C borrows sparse values only when they are not embedded.
+                # Match its strict nbytes < threshold test; retain before I/O
+                # so an allocation failure cannot leave a dangling C pointer.
+                retain = (self.value_owners is not None and
+                          schunk.nbytes >= blosc2_dict_store_get_threshold(self.dstore))
+                if retain:
+                    self.value_owners.retain(schunk, value)
+                try:
+                    self._set_schunk(key, schunk)
+                except:
+                    if retain:
+                        self.value_owners.release(schunk)
+                    raise
+            if (self.value_owners is not None and previous_rc == BLOSC2_ERROR_SUCCESS and
+                    previous.tag == BLOSC2_STORE_VALUE_SCHUNK and not previous.needs_free):
+                self.value_owners.release(previous.schunk)
+        finally:
+            if previous_rc == BLOSC2_ERROR_SUCCESS:
+                blosc2_store_value_free(&previous)
 
     def get(self, key, default=None):
         self._require_initialized()
@@ -1017,14 +1027,18 @@ cdef class DictStore:
         cdef bytes encoded_key = key.encode("utf-8")
         cdef blosc2_store_value previous
         cdef int rc = BLOSC2_ERROR_NOT_FOUND
-        if self.value_owners is not None:
-            rc = blosc2_dict_store_get(self.dstore, encoded_key, &previous)
-            if rc != BLOSC2_ERROR_NOT_FOUND:
-                check_no_error(rc, "Could not get the DictStore value to remove")
-        check_no_error( blosc2_dict_store_remove(self.dstore, encoded_key), f"Could not remove pair with key {key}" )
-        if (self.value_owners is not None and rc == BLOSC2_ERROR_SUCCESS and
-                previous.tag == BLOSC2_STORE_VALUE_SCHUNK):
-            self.value_owners.release(previous.schunk)
+        try:
+            if self.value_owners is not None:
+                rc = blosc2_dict_store_get(self.dstore, encoded_key, &previous)
+                if rc != BLOSC2_ERROR_NOT_FOUND:
+                    check_no_error(rc, "Could not get the DictStore value to remove")
+            check_no_error( blosc2_dict_store_remove(self.dstore, encoded_key), f"Could not remove pair with key {key}" )
+            if (self.value_owners is not None and rc == BLOSC2_ERROR_SUCCESS and
+                    previous.tag == BLOSC2_STORE_VALUE_SCHUNK and not previous.needs_free):
+                self.value_owners.release(previous.schunk)
+        finally:
+            if rc == BLOSC2_ERROR_SUCCESS:
+                blosc2_store_value_free(&previous)
 
     def _metadata(self):
         self._require_initialized()

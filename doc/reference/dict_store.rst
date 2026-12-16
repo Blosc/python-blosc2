@@ -46,10 +46,21 @@ Quick example
    For store containers, only ``mmap_mode="r"`` is currently supported, and it
    requires ``mode="r"``.
 
-C-backed APIs
--------------
+Backend selection and native APIs
+---------------------------------
 
-For the C-backed implementation (``DictStore(..., _c_api=True)``, or
+``blosc2.DictStore()`` and ``blosc2.open()`` now select the C-backed
+implementation by default. Pass ``_c_api=False`` for the Python backend.
+``TreeStore`` continues to use its original Python implementation and explicitly
+keeps its Python EmbedStore, independently of these defaults.
+
+Native persistent DictStore paths must end in ``.b2d`` or ``.b2z``.
+Custom ``tmpdir`` and inter-process locking require ``_c_api=False``; native
+wrappers reject these options instead of ignoring them. The same applies to
+persistent opens with ``BLOSC_LOCKING`` enabled.
+Native key iteration order is unspecified.
+
+For the C-backed implementation (also available as
 ``from blosc2.dict_store import DictStoreC``), ``mmap_mode="r"`` is forwarded
 to the native I/O API when opening a disk store. It requires ``mode="r"``;
 ``initial_mapping_size`` is accepted only together with mmap. The native

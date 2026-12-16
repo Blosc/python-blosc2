@@ -234,16 +234,16 @@ def test_extensionless_path_policy(tmp_path, c_api):
             assert not path.exists()
         return
 
-    with DictStore(str(path), mode="w") as dstore:
+    with make_dict_store(str(path), c_api, mode="w") as dstore:
         dstore["/node1"] = np.arange(4)
 
     assert path.is_dir()
     assert (path / "embed.b2e").exists()
 
-    with DictStore(str(path), mode="r") as dstore:
+    with make_dict_store(str(path), c_api, mode="r") as dstore:
         assert np.array_equal(dstore["/node1"][:], np.arange(4))
 
-    opened = blosc2.open(str(path), mode="r")
+    opened = blosc2.open(str(path), mode="r", _c_api=c_api)
     assert isinstance(opened, DictStore)
     assert np.array_equal(opened["/node1"][:], np.arange(4))
 
@@ -328,7 +328,7 @@ def test_to_b2d_accepts_non_b2z_urlpath_extension(tmp_path, c_api):
         unpacked = dstore.to_b2d(str(b2d_path))
         assert unpacked == os.path.abspath(b2d_path)
 
-    with DictStore(str(b2d_path), mode="r") as dstore:
+    with make_dict_store(str(b2d_path), c_api, mode="r") as dstore:
         assert np.all(dstore["/nodeA"][:] == np.arange(5))
 
 
@@ -392,7 +392,7 @@ def test_without_embed(populated_dict_store, c_api):
         shutil.rmtree(path)
 
     # Create a DictStore without embed files
-    with DictStore(path, mode="w", threshold=None) as dstore_new:
+    with make_dict_store(path, c_api, mode="w", threshold=None) as dstore_new:
         ext_path = "ext_node3.b2nd"
         arr_external = blosc2.arange(3, urlpath=ext_path, mode="w")
         arr_external.vlmeta["description"] = "This is vlmeta for /dir1/node3"
@@ -405,7 +405,7 @@ def test_without_embed(populated_dict_store, c_api):
             assert "-dir1-node3.b2nd" in zf.namelist()
 
     # Reopen and check vlmeta
-    with DictStore(path, mode="r") as dstore_read:
+    with make_dict_store(path, c_api, mode="r") as dstore_read:
         assert list(dstore_read.keys()) == ["/dir1/node3"]
         node3 = dstore_read["/dir1/node3"]
         assert node3.vlmeta["description"] == "This is vlmeta for /dir1/node3"

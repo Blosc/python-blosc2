@@ -697,7 +697,47 @@ class RemoteDiscovery:
                 references[path] = ("remote_store", validate_remote_store_reference(value.get("source")))
             except ValueError as exc:
                 references[path] = ("unsupported", f"Invalid RemoteStore reference: {exc}")
+        carriers, embedded_reader = self._find_b2z_link_carriers(members, embedded, embedded_reader)
+        if references.keys() & carriers.keys():
+            raise ValueError("Duplicate RemoteStore reference")
+        references.update(carriers)
         return roots, references, embedded_reader
+
+    def _find_b2z_link_carriers(self, members, embedded, embedded_reader):
+        from blosc2.b2z_source import B2ZEmbeddedMetadata, member_vlmeta
+        from blosc2.store_links import REMOTE_STORE_LEAF
+
+        references = {}
+        carriers = [
+            (name.rpartition("/")[0], info)
+            for name, info in members.items()
+            if name.endswith("/" + REMOTE_STORE_LEAF + ".b2f")
+        ]
+        for path, info in carriers:
+            references[path] = self._b2z_link_info(member_vlmeta(self.archive, info))
+        for key, entry in embedded.items():
+            if not key.endswith("/" + REMOTE_STORE_LEAF):
+                continue
+            path = key.rpartition("/")[0].strip("/")
+            if path in references:
+                raise ValueError("Duplicate RemoteStore reference")
+            try:
+                if embedded_reader is None:
+                    embedded_reader = B2ZEmbeddedMetadata(self.archive, members["embed.b2e"])
+                attrs = embedded_reader.attrs(entry)
+                references[path] = self._b2z_link_info(attrs)
+            except (KeyError, ValueError, NotImplementedError) as exc:
+                references[path] = ("unsupported", f"Invalid RemoteStore reference: {exc}")
+        return references, embedded_reader
+
+    @staticmethod
+    def _b2z_link_info(attrs):
+        from blosc2.store_links import remote_store_info_from_attrs
+
+        try:
+            return "remote_store", remote_store_info_from_attrs(attrs)["source"]
+        except (KeyError, ValueError) as exc:
+            return "unsupported", f"Invalid RemoteStore reference: {exc}"
 
     def _b2z_key_decoder(self, members, fixed=None):
         from blosc2.b2z_source import member_meta
