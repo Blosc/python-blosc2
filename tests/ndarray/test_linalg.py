@@ -1575,16 +1575,18 @@ def test_set_pref_matmul_rejects_frame_backed_operands(storage, tmp_path):
             out._set_pref_matmul(inputs, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
 
 
-def test_bf16_nf12_gemv(tmp_path):
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires the native NF12 codec")
+def test_bf16_blosc2lz_gemv(tmp_path):
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
     rng = np.random.default_rng(42)
     a = rng.standard_normal((513, 128)).astype(dtype)
     x = rng.standard_normal(128).astype(dtype)
     path = tmp_path / "weights.b2nd"
     aa = blosc2.asarray(
-        a, chunks=(128, 128), blocks=(8, 128), urlpath=path, cparams=blosc2.CParams(codec=blosc2.Codec.NF12)
+        a,
+        chunks=(128, 128),
+        blocks=(8, 128),
+        urlpath=path,
+        cparams=blosc2.CParams(codec=blosc2.Codec.BLOSC2LZ),
     )
     del aa
     aa = blosc2.open(path, mode="r")
@@ -1614,26 +1616,36 @@ def test_bf16_nf12_gemv(tmp_path):
         np.testing.assert_array_equal(outputs[0], outputs[1])
         np.testing.assert_array_equal(outputs[0], outputs[2])
     np.testing.assert_array_equal(reference.view("u4"), fused.view("u4"))
+    high = blosc2.asarray(
+        a, chunks=aa.chunks, blocks=aa.blocks, cparams={"codec": blosc2.Codec.BLOSC2LZ, "clevel": 6}
+    )
+    buffered = np.empty_like(reference)
+    report = blosc2_ext._matmul_float(high, x, buffered, output_shape=(len(a), 1), bf16_fused=True)
+    assert not report["fused_blocks"]
+    assert report["buffered_blocks"]
+    np.testing.assert_array_equal(buffered.view("u4"), reference.view("u4"))
     np.testing.assert_array_equal(stored[:].view("u2"), fused.astype(dtype).view("u2"))
     np.testing.assert_allclose(fused, a.astype("f8") @ x.astype("f8"), rtol=2e-5, atol=1e-5)
     result_path = tmp_path / "output.b2nd"
-    out = blosc2.matmul(aa, x, urlpath=result_path, cparams={"codec": blosc2.Codec.NF12})
+    out = blosc2.matmul(aa, x, urlpath=result_path, cparams={"codec": blosc2.Codec.BLOSC2LZ})
     assert out._native_execution_report["route"] == "native-bf16-gemv"
     del out
     np.testing.assert_array_equal(blosc2.open(result_path)[:].view("u2"), stored[:].view("u2"))
 
     swapped = a.byteswap().view(a.dtype.newbyteorder())
-    swapped_array = blosc2.asarray(swapped, cparams={"codec": blosc2.Codec.NF12})
+    swapped_array = blosc2.asarray(swapped, cparams={"codec": blosc2.Codec.BLOSC2LZ})
     assert swapped_array.dtype == swapped.dtype
     assert swapped_array[:].tobytes() == swapped.tobytes()
-    with pytest.raises(ValueError, match="requires a bfloat16"):
-        blosc2.asarray(a.view("u2"), cparams={"codec": blosc2.Codec.NF12})
+    words = blosc2.asarray(a.view("u2"), cparams={"codec": blosc2.Codec.BLOSC2LZ})
+    np.testing.assert_array_equal(words[:], a.view("u2"))
 
     # Alternate dense, verbatim and zero chunks in one ordinary frame.
     wide = rng.integers(0, 65536, size=(128, 128), dtype="u2")
     wide = ((wide & 0x807F) | (((wide >> 7) % 120 + 60) << 7)).view(dtype)
     mixed = np.concatenate((a[:128], wide, np.zeros_like(wide)))
-    bands = blosc2.asarray(mixed, chunks=(128, 128), blocks=(8, 128), cparams={"codec": blosc2.Codec.NF12})
+    bands = blosc2.asarray(
+        mixed, chunks=(128, 128), blocks=(8, 128), cparams={"codec": blosc2.Codec.BLOSC2LZ}
+    )
     y = np.empty(len(mixed), dtype="f4")
     report = blosc2_ext._matmul_float(bands, x, y, output_shape=(len(y), 1), bf16_fused=True)
     assert report["fused_blocks"]
@@ -1653,11 +1665,9 @@ def test_bf16_nf12_gemv(tmp_path):
 
 
 def test_bf16_contractions(tmp_path):
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires native NF12")
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
     rng = np.random.default_rng(3584)
-    cp = {"codec": blosc2.Codec.NF12}
+    cp = {"codec": blosc2.Codec.BLOSC2LZ}
 
     def values(shape):
         return (rng.integers(-15, 16, size=shape) / 8).astype(dtype)
@@ -1673,7 +1683,8 @@ def test_bf16_contractions(tmp_path):
         blosc2.matmul(aa, blosc2.asarray(b.swapaxes(-1, -2)), transpose_b=True, dtype="f4")[:], expected
     )
 
-    w, rhs = values((33, 72)), values((72, 7))
+    w = (rng.integers(-511, 512, size=(33, 72)) / 512).astype(dtype)
+    rhs = values((72, 7))
     stored = blosc2.asarray(w, chunks=(16, 72), blocks=(4, 72), cparams=cp)
     for fused in (True, False):
         dst = np.empty((33, 7), dtype="f4")
@@ -1723,12 +1734,10 @@ def test_bf16_single_rounding_fallback(monkeypatch):
 
 
 def test_bf16_native_vector_reuse():
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires native NF12")
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
-    cp = {"codec": blosc2.Codec.NF12}
-    dense = np.linspace(-1, 1, 2048, dtype="f4").astype(dtype)
-    w = blosc2.asarray(np.tile(dense, (17, 1)), chunks=(8, 2048), blocks=(2, 2048), cparams=cp)
+    cp = {"codec": blosc2.Codec.BLOSC2LZ}
+    dense = np.random.default_rng(42).standard_normal(2048).astype(dtype)
+    w = blosc2.asarray(np.tile(dense, (17, 1)), chunks=(8, 2048), blocks=(1, 2048), cparams=cp)
     rhs = blosc2.asarray(dense, chunks=(128,), cparams=cp)
     out = blosc2.matmul(w, rhs, dtype="f4")
     report = out._native_execution_report
@@ -1738,8 +1747,6 @@ def test_bf16_native_vector_reuse():
 
 
 def test_bf16_paired_dot_extreme_exponents():
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires native NF12")
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
     words = np.zeros((3, 104), dtype="u2")
     rhs = np.zeros((104, 3), dtype="u2")
@@ -1748,7 +1755,7 @@ def test_bf16_paired_dot_extreme_exponents():
     words[2, 102] = 0x4E80
     rhs[102, 2] = 1
     w = blosc2.asarray(
-        words.view(dtype), chunks=(3, 104), blocks=(1, 104), cparams={"codec": blosc2.Codec.NF12}
+        words.view(dtype), chunks=(3, 104), blocks=(1, 104), cparams={"codec": blosc2.Codec.BLOSC2LZ}
     )
     for cols in (2, 3):
         x = rhs[:, :cols].copy().view(dtype)
@@ -1759,11 +1766,9 @@ def test_bf16_paired_dot_extreme_exponents():
 
 @pytest.mark.parametrize("batch", [1, 7])
 def test_bf16_projection_output_chunks(tmp_path, batch):
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires native NF12")
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
     rng = np.random.default_rng(42)
-    cp = {"codec": blosc2.Codec.NF12, "nthreads": 4}
+    cp = {"codec": blosc2.Codec.BLOSC2LZ, "nthreads": 4}
     w = rng.standard_normal((1031, 72), dtype=np.float32).astype(dtype)
     x = rng.standard_normal((batch, 72), dtype=np.float32).astype(dtype)
     weights = blosc2.asarray(

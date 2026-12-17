@@ -1425,11 +1425,13 @@ def compressor_list(plugins: bool = False) -> list:
     :func:`~blosc2.set_compressor`
 
     """
-    cap = blosc2.GLOBAL_REGISTERED_CODECS_STOP if plugins else blosc2.DEFINED_CODECS_STOP
+    # Older extensions do not expose the native compressor list.
+    builtin = getattr(blosc2_ext, "BUILTIN_CODECS", ("BLOSCLZ", "LZ4", "LZ4HC", "ZLIB", "ZSTD"))
     return [
         key
         for key in blosc2.Codec
-        if key.value <= cap and (key != blosc2.Codec.NF12 or blosc2_ext._has_nf12())
+        if key.name in builtin
+        or (plugins and blosc2.DEFINED_CODECS_STOP < key.value <= blosc2.GLOBAL_REGISTERED_CODECS_STOP)
     ]
 
 

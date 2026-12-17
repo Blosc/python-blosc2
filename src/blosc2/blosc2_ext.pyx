@@ -294,8 +294,6 @@ cdef extern from "blosc2.h":
 
     void blosc2_set_delta(int dodelta)
 
-    int blosc2_compcode_to_compname(int compcode, const char** compname)
-
     int blosc2_compname_to_compcode(const char* compname)
 
     const char* blosc2_list_compressors()
@@ -933,6 +931,7 @@ cdef _check_comp_length(comp_name, comp_len):
 
 
 blosc2_init()
+BUILTIN_CODECS = blosc2_list_compressors().decode("ascii").upper().split(",")
 
 @atexit.register
 def destroy():
@@ -4511,6 +4510,8 @@ cpdef compress(src, int32_t typesize=8, int clevel=9, filter=blosc2.Filter.SHUFF
     cdef int32_t len_dest =  <int32_t> len(dest)
     cdef int size
     cdef int filter_ = filter.value if isinstance(filter, Enum) else 0
+    if codec == blosc2.Codec.BLOSC2LZ and filter == blosc2.Filter.SHUFFLE:
+        filter_ = 0
     _dest = <void*> <char *> dest
     if _nogil_enter(RELEASEGIL):
         with nogil:
@@ -4631,6 +4632,8 @@ def clib_info(codec):
     cdef char* clib
     cdef char* version
     codec = codec.name.lower().encode("utf-8")
+    if blosc2_compname_to_compcode(codec) < 0:
+        raise ValueError("The compression library is not supported.")
     rc = blosc2_get_complib_info(codec, &clib, &version)
     if rc >= 0:
         return clib, version
@@ -4884,6 +4887,9 @@ cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
         cparams.nthreads = 1
     cparams.blocksize = kwargs.get('blocksize', blosc2.cparams_dflts['blocksize'])
     splitmode = kwargs.get('splitmode', blosc2.cparams_dflts['splitmode'])
+    if cparams.compcode == blosc2.Codec.BLOSC2LZ.value:
+        if splitmode in (blosc2.SplitMode.AUTO_SPLIT, blosc2.SplitMode.FORWARD_COMPAT_SPLIT):
+            splitmode = blosc2.SplitMode.NEVER_SPLIT
     cparams.splitmode = splitmode.value
     # TODO: support the commented ones in the future
     #schunk_c = kwargs.get('schunk', blosc2.cparams_dflts['schunk'])
@@ -4894,6 +4900,8 @@ cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
         cparams.filters_meta[i] = 0
 
     filters = kwargs.get('filters', blosc2.cparams_dflts['filters'])
+    if cparams.compcode == blosc2.Codec.BLOSC2LZ.value and 'filters' not in kwargs:
+        filters = [blosc2.Filter.NOFILTER] * BLOSC2_MAX_FILTERS
     if len(filters) > BLOSC2_MAX_FILTERS:
         raise ValueError(f"filters list cannot exceed {BLOSC2_MAX_FILTERS}")
     # Looked up once: an enum's value is a slow descriptor
@@ -7277,11 +7285,6 @@ def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape
                         fused_blocks=counts[0], raw_blocks=counts[1],
                         buffered_blocks=counts[2], special_blocks=counts[3], encoded_bytes=counts[4])
         return info
-
-
-def _has_nf12():
-    cdef const char *name = NULL
-    return blosc2_compcode_to_compname(blosc2.Codec.NF12.value, &name) >= 0 and name != NULL and name == b"nf12"
 
 
 def _matmul_integer_available():
@@ -9783,14 +9786,6 @@ cdef _B2ndContext create_b2nd_context(shape, chunks, blocks, dtype, kwargs):
         if isinstance(dtype, np.dtypes.StrDType) or dtype == np.str_:
             kwargs['cparams']['filters'] = [blosc2.Filter.NOFILTER] * 5 + [blosc2.Filter.SHUFFLE]
             kwargs['cparams']['filters_meta'] = [0] * 5 + [4] # unicode char bytesize
-    if kwargs['cparams'].get('codec') in (blosc2.Codec.NF12, blosc2.Codec.NF12.value):
-        if not _has_nf12():
-            raise ValueError("This C-Blosc2 build does not provide the NF12 codec")
-        if dtype.name != "bfloat16":
-            raise ValueError("NF12 requires a bfloat16 array")
-        params = kwargs['cparams']
-        params.setdefault("filters", [blosc2.Filter.NOFILTER] * BLOSC2_MAX_FILTERS)
-        params.setdefault("splitmode", blosc2.SplitMode.NEVER_SPLIT)
     if dtype.name == "bfloat16":
         little = np.little_endian if dtype.byteorder in ("=", "|") else dtype.byteorder == "<"
         str_dtype = "<bfloat16" if little else ">bfloat16"

@@ -153,13 +153,28 @@ def test_cparams_defaults():
     assert cparams.nthreads == blosc2.nthreads
 
 
+def test_blosc2lz_defaults():
+    assert blosc2.Codec.BLOSC2LZ.value == 6
+    assert blosc2.Codec.BLOSC2LZ in blosc2.compressor_list()
+    data = b"Blosc2LZ" * 100
+    assert blosc2.decompress(blosc2.compress(data, codec=blosc2.Codec.BLOSC2LZ)) == data
+    with pytest.raises(ValueError, match="Cannot compress"):
+        blosc2.compress(data, codec=blosc2.Codec.BLOSC2LZ, filter=blosc2.Filter.BITSHUFFLE)
+    params = blosc2.CParams(codec=6)
+    assert params.filters == [blosc2.Filter.NOFILTER] * 6
+    assert params.splitmode is blosc2.SplitMode.NEVER_SPLIT
+    data = np.arange(1024, dtype=np.int32)
+    for codec in (6, blosc2.Codec.BLOSC2LZ):
+        chunk = blosc2.compress2(data, codec=codec)
+        assert blosc2.decompress2(chunk) == data.tobytes()
+
+
 def test_second_codec_chunks(tmp_path):
-    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
-        pytest.skip("requires NF12")
-    # Repeating BF16 bit patterns give the secondary compressor something to compress.
-    bits = (0x3F00 + np.arange(16384) % 40).astype("uint16")
+    # Repeat a packed group of noisy BF16 weights so a second codec can shrink it.
+    words = np.random.default_rng(42).integers(0, 65536, 64, dtype="<u2")
+    bits = np.tile((words & 0x83FF) | 0x3C00, 256).astype("<u2")
     params = {
-        "codec": blosc2.Codec.NF12,
+        "codec": blosc2.Codec.BLOSC2LZ,
         "typesize": 2,
         "filters": [],
         "splitmode": blosc2.SplitMode.NEVER_SPLIT,
@@ -176,7 +191,7 @@ def test_second_codec_chunks(tmp_path):
     assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
     schunk.append_data(raw)
     with pytest.raises(ValueError, match="second codec"):
-        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.NF12)
+        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.BLOSC2LZ)
     assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
     schunk.append_data(raw)
     schunk.cparams = blosc2.CParams(**params, second_codec=None)

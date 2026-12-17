@@ -1,6 +1,6 @@
 # BF16 storage and lossless NF12 for CPU GEMV
 
-**Decision to make.** Does streaming an NF12-encoded BF16 matrix into a CPU matrix–vector product save enough memory traffic to beat the same GEMV on raw BF16? Start with `y = A @ x`, a row-major matrix, one contiguous vector, and FP32 accumulation. Keep BF16 as the logical array dtype. NF12 is an optional lossless storage codec. Shuffle + LZ4 is a separate benchmark arm.
+**Decision to make.** Does streaming an NF12-encoded BF16 matrix into a CPU matrix–vector product save enough memory traffic to beat the same GEMV on raw BF16? Start with `y = A @ x`, a row-major matrix, one contiguous vector, and FP32 accumulation. Keep BF16 as the logical array dtype. NF12 is a lossless block representation inside Blosc2LZ. Shuffle + LZ4 is a separate benchmark arm.
 
 **Dependencies.** Two pieces can start independently. A C codec can encode, decode and test blocks of BF16 bit patterns using `uint16_t` as a carrier. In parallel, give b2nd a BF16 dtype and implement raw BF16 GEMV. Bring the two together first through ordinary decompression, then through fused decoding in GEMV. A native NumPy dtype, general miniexpr BF16 arithmetic and GEMM can all come later.
 
@@ -8,7 +8,7 @@ Implement the native dtype, codec and GEMV in `../c-blosc2.codeberg` on `bf16-nf
 
 ## Implementation outcome, December 2026
 
-The native branch assigns NF12 version 1 codec ID 41. The experimental ID 246 requires a word-preserving export and rewrite with the two builds. An old and a new Qwen frame decoded to the same SHA-256. BF16 storage remains selectable independently of the compute route. For weights already stored in NF12, automatic dispatch compares direct consumption with the cost of ordinary NF12 decoding. Raw BF16 remains a separate storage and performance baseline. This supersedes the original fused/raw promotion criterion in section 6.
+On `compute-migration`, select `blosc2.Codec.BLOSC2LZ`. At levels 1–5 it can pack suitable BF16 blocks as NF12. The matrix reader checks each block tag before using the fused path. Levels 6–9 use ordinary Blosc2LZ compression. The measurements below describe the original experiment.
 
 The C implementation now covers GEMV, multi-column GEMM, batched and broadcasted matmul, strided weight transposes, vector dot, and arbitrary paired tensor axes. All accumulate in FP32 and support a single final BF16 rounding. For an existing row-major weight matrix, `blosc2.matmul(X, W, transpose_b=True)` reads the last-two-axis transpose as a view. For rank-two inputs, `blosc2.tensordot(X, W, axes=([-1], [-1]))` expresses the same contraction. The Qwen width sweep and reproduction commands are in the [operation ledger](compute-operation-ledger.md#bf16nf12-matrix-and-tensor-contractions).
 

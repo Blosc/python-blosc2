@@ -112,6 +112,7 @@ class Codec(Enum):
     LZ4HC = 2
     ZLIB = 4
     ZSTD = 5
+    BLOSC2LZ = 6  #: Adaptive lossless compression with internal filters and BF16 packing.
     NDLZ = 32
     ZFP_ACC = 33
     ZFP_PREC = 34
@@ -126,7 +127,6 @@ class Codec(Enum):
     J2K = 39
     #: Needs to be installed with ``pip install blosc2-htj2k``
     HTJ2K = 40
-    NF12 = 41  #: Lossless codec for BF16 arrays.
 
 
 class Filter(Enum):
