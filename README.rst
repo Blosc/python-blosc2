@@ -30,6 +30,8 @@ Python-Blosc2 is a high-performance compressor, compute engine, and format for b
 
 `C-Blosc2 <https://www.blosc.org/c-blosc2/c-blosc2.html>`_ is used under the hood as its compression backend. Written in C, and building on its predecessor `C-Blosc <https://github.com/Blosc/c-blosc>`_, C-Blosc2 aims to be an extremely fast meta-compressor for binary data, supporting a diverse set of strategies, and with an extensible plugin architecture for a wide range of codecs and filters.
 
+`miniexpr <https://github.com/Blosc/miniexpr>`_ is embedded as the compute engine backend. It delivers fast multithreaded evaluation for lazy expressions directly over compressed chunks, and powers **Menudet**, a little language for portable, JIT-accelerated array (and table columns) kernels that can be serialized on a architecture-independent way.
+
 More info: https://www.blosc.org/python-blosc2/getting_started/overview.html
 
 Installing
@@ -47,6 +49,10 @@ Conda users can install from conda-forge:
 .. code-block:: console
 
     conda install -c conda-forge python-blosc2
+
+Python-Blosc2 4.16 requires C-Blosc2 3.7.0 or newer. Wheels bundle the native
+library; source builds using ``USE_SYSTEM_BLOSC2`` must provide compatible
+headers and libraries.
 
 Command line tools
 ==================

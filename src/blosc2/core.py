@@ -8,6 +8,7 @@
 # Avoid checking the name of type annotations at run time
 from __future__ import annotations
 
+import contextlib
 import copy
 import ctypes
 import ctypes.util
@@ -20,10 +21,13 @@ import pickle
 import platform
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import threading
 import urllib.parse
 import urllib.request
+import uuid
 from dataclasses import asdict, fields
 from functools import cache, lru_cache
 from typing import TYPE_CHECKING, ClassVar
@@ -40,6 +44,7 @@ if TYPE_CHECKING:
     import torch
 
 _wasm_releasegil_state = False
+_nthreads_lock = threading.Lock()
 
 
 def _check_typesize(typesize):
@@ -169,7 +174,7 @@ def decompress(
     dst: NumPy object or bytearray
         The destination NumPy object or bytearray to fill,
         the length of which must be greater than 0.
-        The user must ensure it has enough capacity to hold
+        It must be writable and have enough capacity to hold
         the decompressed data.
         Default is None, meaning that a new `bytes` or `bytearray` object
         is created, filled and returned.
@@ -188,6 +193,8 @@ def decompress(
 
     Raises
     ------
+    BufferError
+        Raised if :paramref:`dst` is read-only, like a `bytes` object or a read-only memoryview.
     RuntimeError
         Raised if the compressed data is corrupted or the output buffer is not large enough.
         Also raised if a `bytes` object could not be obtained.
@@ -195,7 +202,7 @@ def decompress(
         Raised if :paramref:`src` does not support the Buffer Protocol.
     ValueError
         Raised if the length of :paramref:`src` is smaller than the minimum required length.
-        Also raised if `dst` is not `None` and its length is 0.
+        Also raised if `dst` is not `None` and its length is 0, or if it is a read-only NumPy array.
 
     Examples
     --------
@@ -1323,8 +1330,9 @@ def set_nthreads(nthreads: int) -> int:
             raise ValueError("nthreads must be a positive integer.")
         nthreads = 1
 
-    rc = blosc2_ext.set_nthreads(nthreads)
-    blosc2.nthreads = nthreads
+    with _nthreads_lock:
+        rc = blosc2_ext.set_nthreads(nthreads)
+        blosc2.nthreads = nthreads
     return rc
 
 
@@ -1534,8 +1542,8 @@ def set_releasegil(gilstate: bool) -> bool:
 
     Compressing keeps the GIL regardless of this setting when a Python callback
     (a prefilter, a filler, or a codec or filter registered from Python) could
-    run.  Decompressing a chunk keeps it while any codec or filter is registered
-    from Python, as the chunk may use one.
+    run.  :func:`decompress2` keeps it when the chunk uses a codec or filter
+    registered from Python.
 
     Examples
     --------
@@ -1597,9 +1605,8 @@ def print_versions():
     print("Main codec library versions:")
     for clib in sorted(clib_versions.keys()):
         print(f"  {clib}: {clib_versions[clib]}")
+    print(f"miniexpr version: {blosc2_ext.MINIEXPR_VERSION_STRING}")
     print(f"NumPy version: {np.__version__}")
-    if not blosc2.IS_WASM:
-        print("expression engines: miniexpr (interpreter/JIT), NumPy fallback")
     import httpx
 
     print(f"httpx version: {httpx.__version__}")
@@ -1933,7 +1940,8 @@ def nearest_divisor(a, b, strict=False):
     b : int
         The reference value to compare divisors against.
     strict : bool, optional
-        If True, always use the downward search algorithm.
+        If True, return the largest divisor not exceeding `b`.  This is also
+        the behavior for `a > 100_000`.
 
     Returns
     -------
@@ -1946,13 +1954,7 @@ def nearest_divisor(a, b, strict=False):
     that is *way* faster.
     """
     if a > 100_000 or strict:
-        # When `a` is largish, or we require `b` strictly less than `a`,
-        # use a (faster) algorithm that only goes downwards.
-        # This is quite brute force, and tried to optimize this, but I have not found a faster way.
-        for i in range(b, 0, -1):
-            if a % i == 0:
-                return i
-        return 1  # Fallback to 1, which is always a divisor
+        return blosc2_ext.divisor_at_most(a, b)
 
     # When `a` is smallish, use a more general algorithm that can find forwards and backwards
     # Get all divisors of `a`; use a generator to avoid creating a list
@@ -1987,12 +1989,10 @@ def compute_partition(nitems, maxshape, minpart=None):
             break
         rsize = max(size, minsize)
         if rsize <= max_items:
-            # rsize = rsize if size % rsize == 0 else nearest_divisor(size, rsize)
             rsize = rsize if size % rsize == 0 else blosc2_ext.nearest_divisor(size, rsize)
         else:
             rsize = max(max_items, minsize)
-            # new_rsize = rsize if size % rsize == 0 else nearest_divisor(size, rsize, strict=True)
-            new_rsize = rsize if size % rsize == 0 else blosc2_ext.nearest_divisor(size, rsize, strict=True)
+            new_rsize = rsize if size % rsize == 0 else blosc2_ext.divisor_at_most(size, rsize)
             # If the new rsize is not too far from the original rsize, use it
             if rsize // 2 < new_rsize < rsize * 2:
                 rsize = new_rsize
@@ -2000,6 +2000,65 @@ def compute_partition(nitems, maxshape, minpart=None):
         max_items //= rsize
 
     return partition
+
+
+def _frame_safe_chunks(shape, chunks, blocks, dtype, automatic, **kwargs):
+    """Keep a frame's logical int64 offsets payload within native buffer limits."""
+    storage = kwargs.get("storage")
+    if isinstance(storage, blosc2.Storage):
+        urlpath, contiguous = storage.urlpath, storage.contiguous
+    elif storage is not None:
+        urlpath, contiguous = storage.get("urlpath"), storage.get("contiguous")
+    else:
+        urlpath, contiguous = kwargs.get("urlpath"), kwargs.get("contiguous")
+    # On-disk sparse storage also has a frame (for its index).
+    if not (contiguous or urlpath is not None) or 0 in shape:
+        return chunks
+
+    # Python-only counterpart of C-Blosc2's int32 offsets-length constraint.
+    # MAX_BUFFERSIZE also leaves room for the offsets chunk's Blosc header.
+    max_chunks = blosc2.MAX_BUFFERSIZE // 8
+    shape, chunks, blocks = ([int(x) for x in values] for values in (shape, chunks, blocks))
+    grid = [(s + c - 1) // c for s, c in zip(shape, chunks, strict=True)]
+    nchunks = math.prod(grid)
+    if nchunks <= max_chunks:
+        return chunks
+    if not automatic:
+        raise ValueError(
+            f"Frame requires {nchunks:,} chunks, exceeding the offsets limit of "
+            f"{max_chunks:,} chunks (8 bytes per offset; MAX_BUFFERSIZE="
+            f"{blosc2.MAX_BUFFERSIZE:,} bytes). Increase chunks or reduce the array shape."
+        )
+
+    itemsize = np.dtype(dtype).itemsize
+    while nchunks > max_chunks:
+        padded = [(c + b - 1) // b * b for c, b in zip(chunks, blocks, strict=True)]
+        chunk_bytes = math.prod(padded) * itemsize
+        # Grow dimensions with the most remaining chunks first.  Cap growth
+        # by the padded byte budget, not just the logical chunk volume.
+        for axis in sorted(range(len(shape)), key=grid.__getitem__, reverse=True):
+            block = blocks[axis]
+            other_bytes = chunk_bytes // padded[axis]
+            max_axis = blosc2.MAX_BUFFERSIZE // other_bytes // block * block
+            candidate = min(shape[axis], (2 * chunks[axis] + block - 1) // block * block, max_axis)
+            if candidate <= chunks[axis]:
+                continue
+            new_grid = (shape[axis] + candidate - 1) // candidate
+            if new_grid >= grid[axis]:
+                continue
+            chunks[axis] = candidate
+            grid[axis] = new_grid
+            nchunks = math.prod(grid)
+            break
+        else:
+            raise ValueError(
+                f"Cannot select automatic chunks within the frame offsets limit of "
+                f"{max_chunks:,} chunks and the padded chunk size limit "
+                f"MAX_BUFFERSIZE={blosc2.MAX_BUFFERSIZE:,} bytes. Specify chunks or "
+                "smaller blocks, or reduce the array shape."
+            )
+
+    return chunks
 
 
 def compute_chunks_blocks(  # noqa: C901
@@ -2020,8 +2079,9 @@ def compute_chunks_blocks(  # noqa: C901
         The shape of the chunk.  If None, a guess is computed based on cache sizes
         and heuristics.
     blocks: tuple or list
-        The shape of the block.  If None, a guess is computed based on cache sizes
-        and heuristics.
+        The shape of the block. Explicit values are preserved, and automatic
+        chunks are chosen as multiples of these blocks. If None, a guess is
+        computed based on cache sizes and heuristics.
     dtype: np.dtype
         The dtype of the array. Default is np.uint8.
     kwargs: dict
@@ -2032,6 +2092,15 @@ def compute_chunks_blocks(  # noqa: C901
     -------
     tuple
         A (chunks, blocks) tuple containing the computed chunk and block sizes.
+
+    Notes
+    -----
+    For frame-backed storage (contiguous in-memory storage or any on-disk
+    storage), automatic chunks are enlarged if necessary to keep the chunk
+    offsets payload within the native buffer size limit. Blocks are unchanged.
+    Explicit chunks are never enlarged; an oversized offsets payload raises
+    ``ValueError`` instead. Padded chunk sizes must also fit within
+    :data:`blosc2.MAX_BUFFERSIZE`.
     """
 
     # Return an arbitrary value for chunks and blocks when shape has any 0 dim
@@ -2059,8 +2128,11 @@ def compute_chunks_blocks(  # noqa: C901
         for block, chunk in zip(blocks, chunks, strict=True):
             if block > chunk:
                 raise ValueError("blocks cannot be greater than chunks")
+        _frame_safe_chunks(shape, chunks, blocks, dtype, False, **kwargs)
         return chunks, blocks
 
+    automatic_chunks = chunks is None
+    explicit_blocks = blocks is not None
     cparams = kwargs.get("cparams") or blosc2.CParams()  # just get defaults
     if isinstance(cparams, blosc2.CParams):
         # Shallow is enough (only keys are set below, filters only on a deep copy), and asdict()
@@ -2146,7 +2218,12 @@ def compute_chunks_blocks(  # noqa: C901
         maxshape = shape
     else:
         maxshape = chunks
-    blocks = compute_partition(blocksize // itemsize, maxshape)
+    if blocks is None:
+        blocks = compute_partition(blocksize // itemsize, maxshape)
+    else:
+        # Keep explicit blocks, even when they do not divide the array shape.
+        # The partition helper would snap them to divisors of maxshape.
+        blocks = tuple(blocks)
 
     # Finally, the chunks
     if chunks is None:
@@ -2158,17 +2235,28 @@ def compute_chunks_blocks(  # noqa: C901
         # 2. Avoid exceeding the maximum buffer size (see #392)
         if chunksize % blocksize != 0:
             chunksize = chunksize // blocksize * blocksize
-        chunks = compute_partition(chunksize // itemsize, shape, blocks)
-        # compute_partition snaps to a divisor of shape, which can break the
-        # "chunks is a multiple of blocks" invariant established above.  Restore
-        # it by rounding each chunks dimension up to the next multiple of the
-        # corresponding blocks dimension, capped at the shape dimension so that
-        # chunks never exceed the array size.
-        chunks = [
-            min(s, c if c % b == 0 else (c // b + 1) * b)
-            for s, c, b in zip(shape, chunks, blocks, strict=False)
-        ]
+        if explicit_blocks:
+            # Distribute the cache budget over whole blocks, without snapping
+            # chunk dimensions to divisors of the array shape.
+            remaining = chunksize // blocksize
+            chunks = list(blocks)
+            for axis in reversed(range(len(shape))):
+                count = min(max(1, shape[axis] // blocks[axis]), remaining)
+                chunks[axis] *= count
+                remaining //= count
+        else:
+            chunks = compute_partition(chunksize // itemsize, shape, blocks)
+            # compute_partition snaps to a divisor of shape, which can break the
+            # "chunks is a multiple of blocks" invariant established above.  Restore
+            # it by rounding each chunks dimension up to the next multiple of the
+            # corresponding blocks dimension, capped at the shape dimension so that
+            # chunks never exceed the array size.
+            chunks = [
+                min(s, c if c % b == 0 else (c // b + 1) * b)
+                for s, c, b in zip(shape, chunks, blocks, strict=False)
+            ]
 
+    chunks = _frame_safe_chunks(shape, chunks, blocks, dtype, automatic_chunks, **kwargs)
     return tuple(chunks), tuple(blocks)
 
 
@@ -2252,10 +2340,9 @@ def decompress2(src: object, dst: object | bytearray = None, **kwargs: dict) -> 
         bytearray, memoryview, or numpy.ndarray.
     dst: NumPy object or bytearray, optional
         The destination NumPy object or bytearray to fill. The length
-        must be greater than 0. The user must ensure
-        it has enough capacity for the decompressed
-        data. Default is `None`, meaning a new bytes object
-        is created, filled and returned.
+        must be greater than 0. It must be writable and have enough
+        capacity for the decompressed data. Default is `None`,
+        meaning a new bytes object is created, filled and returned.
 
     kwargs: dict, optional
         Decompression parameters. The default values are in :class:`blosc2.DParams`.
@@ -2277,15 +2364,17 @@ def decompress2(src: object, dst: object | bytearray = None, **kwargs: dict) -> 
 
     Raises
     ------
+    BufferError
+        If :paramref:`dst` is read-only, like a `bytes` object or a read-only memoryview.
     RuntimeError
-        If the data cannot be compressed into :paramref:`dst`.
+        If the data cannot be decompressed into :paramref:`dst`.
         If an internal error occurs, likely due to an invalid parameter
         If :paramref:`dst` is `None` and a bytes object could not be created to store the result.
     TypeError
         If :paramref:`src` does not support the Buffer Protocol.
     ValueError
         If the length of :paramref:`src` is smaller than the minimum.
-        If :paramref:`dst` is not None and its length is 0.
+        If :paramref:`dst` is not None and its length is 0, or if it is a read-only NumPy array.
     """
     if kwargs is not None and "dparams" in kwargs:
         if len(kwargs) > 1:
@@ -2322,6 +2411,39 @@ def remove_urlpath(path: str) -> None:
             path = str(path)
         path = path.encode("utf-8") if isinstance(path, str) else path
         blosc2_ext.remove_urlpath(path)
+
+
+def mkstemp_for_replace(target: str | os.PathLike, *, prefix: str = "", suffix: str = "") -> tuple[int, str]:
+    """Create a temporary file next to *target*, to be ``os.replace()``-d onto it.
+
+    Returns ``(fd, path)`` like ``tempfile.mkstemp()``, but the file gets the
+    permissions that writing *target* in place would leave, not mkstemp's
+    0o600: an existing *target* keeps its permission bits, a new one gets
+    0o666 less the umask (or the directory's default ACL).  The kernel applies
+    the umask at creation, so it is never read: ``os.umask()`` can only be read
+    by setting it, process-wide, which races with other threads.
+    """
+    target = os.path.abspath(target)
+    # 122 random bits: unlike mkstemp's short names, no retry loop is needed.
+    path = os.path.join(os.path.dirname(target), f"{prefix}{uuid.uuid4().hex}{suffix}")
+    mode = None
+    # Windows only has a read-only flag (and a read-only target cannot be replaced).
+    if os.name != "nt":
+        with contextlib.suppress(OSError):  # no target: a new file
+            mode = stat.S_IMODE(os.stat(target).st_mode)
+    # Never more open than the target, not even until the chmod below: whoever
+    # opened the file meanwhile could read what is written to it later.
+    fd = os.open(
+        path,
+        os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0),
+        0o666 if mode is None else mode & 0o666,
+    )
+    if mode is not None:
+        # Through the fd, so a symlink swapped in for path cannot redirect it.
+        # Best effort: some filesystems (e.g. vfat) refuse chmod.
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, mode)
+    return fd, path
 
 
 def schunk_from_cframe(
@@ -2411,12 +2533,9 @@ def ndarray_from_cframe(
     """
     from blosc2.deserialization import set_deserialize
 
+    # copy=False: the array pins `cframe` with its C memory (see blosc2_ext.ndarray_from_cframe)
     arr = blosc2_ext.ndarray_from_cframe(cframe, copy)
     set_deserialize(arr, deserialize)
-    if not copy:
-        # Same zero-copy pin as schunk_from_cframe; on the inner SChunk so
-        # both `arr` and a handed-out `arr.schunk` reach it.
-        arr._schunk._cframe = cframe
     return arr
 
 
@@ -2528,7 +2647,9 @@ def register_codec(
 
     Notes
     -----
-    * Cannot use multi-threading when using a user-defined codec.
+    * Cannot use multi-threading when using a user-defined codec. A codec with Python
+      functions cannot be registered while the ``BLOSC_NTHREADS`` environment variable is
+      above 1, since C-Blosc2 would use that many threads for it.
 
     * User-defined codecs can only be used inside an `SChunk` instance.
 
@@ -2606,7 +2727,9 @@ def register_filter(
 
     Notes
     -----
-    * Multi-threading cannot be used with a user-defined filter.
+    * Multi-threading cannot be used with a user-defined filter. A filter with Python
+      functions cannot be registered while the ``BLOSC_NTHREADS`` environment variable is
+      above 1, since C-Blosc2 would use that many threads for it.
 
     * User-defined filters can only be used inside an `SChunk` instance.
 

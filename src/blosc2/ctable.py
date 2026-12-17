@@ -2939,7 +2939,8 @@ class Column:
         pred = dc.codes != code if negate else dc.codes == code
         if len(dc.codes) != n_phys:
             physical = blosc2.zeros(n_phys, dtype=np.bool_)
-            physical[: len(dc.codes)] = pred
+            n = min(len(dc.codes), n_phys)  # the codes can have more slots than the table
+            physical[:n] = pred[:n]
             pred = physical
         pred = pred & valid
         return pred if other is None else kleene(pred, exclude_nulls=negate)
@@ -2949,7 +2950,8 @@ class Column:
         null = dc.codes == np.int32(spec.null_code)
         if len(dc.codes) != n_phys:
             physical = blosc2.zeros(n_phys, dtype=np.bool_)
-            physical[: len(dc.codes)] = null
+            n = min(len(dc.codes), n_phys)
+            physical[:n] = null[:n]
             null = physical
         return null
 
@@ -7210,6 +7212,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         chunks_override: tuple[int, ...] | None = None,
         blocks_override: tuple[int, ...] | None = None,
         cparams_override: dict[str, Any] | None = None,
+        upgrade_menudet: bool = False,
     ) -> None:
         """Write all live rows and columns into *storage*.
 
@@ -7374,7 +7377,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             if n_live > 0:
                 disk_mask[:n_live] = mask[:n_live] if no_deletions else mask[live_pos]
 
-        schema_dict = self._schema_dict_with_computed()
+        schema_dict = self._schema_dict_with_computed(upgrade_menudet=upgrade_menudet)
         schema_dict.pop("source_bindings_version", None)
         schema_dict.pop("source_columns", None)
         storage.save_schema(schema_dict)
@@ -7385,7 +7388,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 vlmeta.vlmeta[key] = value
             storage.save_vlmeta(vlmeta)
 
-    def _save_sources_to_storage(self, storage: TableStorage) -> None:
+    def _save_sources_to_storage(self, storage: TableStorage, *, upgrade_menudet: bool = False) -> None:
         """Persist identity-mapped source bindings without reading remote payloads."""
         if self.base is not None:
             raise ValueError("preserve_sources requires an unfiltered root table")
@@ -7397,7 +7400,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             valid[:n_rows] = True
         for name in self.col_names:
             storage.install_column(name, self._cols[name])
-        storage.save_schema(self._schema_dict_with_computed())
+        storage.save_schema(self._schema_dict_with_computed(upgrade_menudet=upgrade_menudet))
         attrs = self.attrs[:]
         if attrs:
             vlmeta = blosc2.SChunk()
@@ -7410,6 +7413,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
 
         This writes a standalone copy and returns ``None``; use :meth:`copy`
         directly when the copied :class:`CTable` object is needed.
+        Legacy Menudet column metadata is upgraded in the destination only.
 
         Only live rows are written — the on-disk table is always compacted.
         A ``.b2z`` suffix selects the compact zip-backed format; any other
@@ -7437,7 +7441,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         """
         if preserve_sources and self.base is not None:
             raise ValueError("preserve_sources requires an unfiltered root table")
-        self._preflight_menudet_persistence()
+        self._preflight_menudet_persistence(upgrade_menudet=True)
         if self.base is not None:
             materialized = self.copy(compact=True)
             materialized.save(urlpath, overwrite=overwrite)
@@ -7456,9 +7460,9 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         if preserve_sources:
             if not self._source_bound:
                 raise ValueError("preserve_sources requires a source-bound CTable")
-            self._save_sources_to_storage(file_storage)
+            self._save_sources_to_storage(file_storage, upgrade_menudet=True)
         else:
-            self._save_to_storage(file_storage)
+            self._save_to_storage(file_storage, upgrade_menudet=True)
         file_storage.close()
 
     @classmethod
@@ -12265,7 +12269,20 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             out[i] = None
         return out
 
-    def _schema_dict_with_computed(self) -> dict:
+    @staticmethod
+    def _menudet_storage_fields(meta, upgrade):
+        if "recipe" in meta:
+            return {"version": 2, "recipe": meta["recipe"]}
+        if upgrade:
+            from .menudet_recipe import validate_menudet_recipe
+
+            return {"version": 2, "recipe": validate_menudet_recipe(meta["kernel"].to_recipe())}
+        fields = {"artifact": meta["artifact"]}
+        if "version" in meta:
+            fields["version"] = meta["version"]
+        return fields
+
+    def _schema_dict_with_computed(self, *, upgrade_menudet: bool = False) -> dict:
         """Return the schema dict extended with computed/materialized metadata."""
         d = schema_to_dict(self._schema)
         if getattr(self, "_source_bound", False):
@@ -12284,7 +12301,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                         {
                             "name": name,
                             "kind": "menudet",
-                            "artifact": cc["artifact"],
+                            **self._menudet_storage_fields(cc, upgrade_menudet),
                             "bindings": cc["bindings"],
                             "row_shape": list(cc["row_shape"]),
                             "col_deps": cc["col_deps"],
@@ -12328,7 +12345,8 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 if "transformer" in meta:
                     entry["transformer"] = meta["transformer"]
                 if meta.get("transformer_kind") == "menudet":
-                    entry.update({key: meta[key] for key in ("artifact", "bindings", "row_shape")})
+                    entry.update({key: meta[key] for key in ("bindings", "row_shape")})
+                    entry.update(self._menudet_storage_fields(meta, upgrade_menudet))
                 if meta.get("dsl_source") is not None:
                     entry["dsl_source"] = meta["dsl_source"]
                 if meta.get("jit_backend") is not None:
@@ -12570,7 +12588,8 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 desc = self._validate_menudet_table_metadata(meta)
                 if self._cols[meta["name"]].dtype != desc["dtype"]:
                     raise ValueError("Stored Menudet output dtype disagrees with native signature")
-                loaded.update({key: desc[key] for key in ("artifact", "bindings", "row_shape", "kernel")})
+                loaded.update({key: desc[key] for key in ("bindings", "row_shape", "kernel")})
+                loaded.update(self._menudet_storage_fields(desc, False))
             if meta.get("jit_backend") is not None:
                 loaded["jit_backend"] = meta["jit_backend"]
             self._materialized_cols[meta["name"]] = loaded
@@ -12608,10 +12627,12 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         if legacy:
             raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
 
-    def _preflight_menudet_persistence(self):
+    def _preflight_menudet_persistence(self, *, upgrade_menudet=False):
         for meta in [*self._computed_cols.values(), *self._materialized_cols.values()]:
             if meta.get("kind") == "menudet" or meta.get("transformer_kind") == "menudet":
-                self._validate_menudet_table_metadata(meta)
+                desc = self._validate_menudet_table_metadata(meta)
+                if upgrade_menudet:
+                    self._menudet_storage_fields(desc, True)
         if any(cc.get("kind") == "dsl" for cc in self._computed_cols.values()) or any(
             meta.get("dsl_source") is not None or meta.get("transformer_kind") == "dsl"
             for meta in self._materialized_cols.values()
@@ -13146,6 +13167,8 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
 
     def _menudet_table_descriptor(self, kernel, bindings, *, dtype=None, cardinality="elementwise"):
         if isinstance(kernel, SourceKernel):
+            from .menudet_kernel import prepare_menudet_kernel
+
             if dtype is None:
                 raise ValueError("Authored Menudet table kernels require an explicit output dtype")
             bindings = dict(bindings)
@@ -13156,23 +13179,20 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 if bindings
                 else (1,)
             )
-            kernel = blosc2.MenudetKernel.from_json(
-                kernel.export(
-                    {name: self._cols[dep].dtype for name, dep in bindings.items()},
-                    dtype,
-                    version="0.1",
-                    ndim=len(row_shape),
-                    cardinality=cardinality,
-                ),
-                jit=False,
+            kernel = prepare_menudet_kernel(
+                kernel,
+                {name: self._cols[dep].dtype for name, dep in bindings.items()},
+                dtype,
+                ndim=len(row_shape),
+                cardinality=cardinality,
             )
         if not isinstance(kernel, blosc2.MenudetKernel):
             raise TypeError("Menudet table transformers require a validated MenudetKernel")
         output_dtype = dtype if isinstance(dtype, type) else getattr(dtype, "dtype", dtype)
         if dtype is not None and np.dtype(output_dtype) != kernel.output_dtype:
             raise ValueError("Output dtype disagrees with the Menudet kernel signature")
-        if kernel.schema_version != "0.1":
-            raise ValueError("Independent rows require Menudet 0.1")
+        if kernel.language_version not in {"0.1", "0.2"}:
+            raise ValueError("Independent rows require supported Menudet source")
         bindings = dict(bindings)
         if set(bindings) != set(kernel.input_dtypes):
             raise ValueError("Menudet table bindings must match the native signature")
@@ -13190,16 +13210,34 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             raise ValueError("Fixed-shape row transformers currently require scalar native returns")
         return {
             "kind": "menudet",
+            "version": 2,
             "kernel": kernel,
-            "artifact": kernel.to_json(),
+            "recipe": kernel.to_recipe(),
             "bindings": bindings,
             "row_shape": row_shape,
             "col_deps": list(dict.fromkeys(bindings.values())),
             "dtype": kernel.output_dtype,
         }
 
+    def _kernel_from_menudet_metadata(self, meta):
+        version = meta.get("version", 1)
+        if type(version) is not int:
+            raise ValueError("Menudet table recipe version must be an integer")
+        if version == 1:
+            return blosc2.MenudetKernel.from_json(meta["artifact"])
+        if version != 2:
+            raise ValueError(f"Unsupported Menudet table recipe version: {version!r}")
+        if "artifact" in meta:
+            raise blosc2.MenudetError(
+                "Menudet v2 metadata must not contain a v1 artifact", status="invalid_artifact"
+            )
+        return blosc2.MenudetKernel.from_recipe(
+            meta["recipe"],
+            {name: self._cols[dependency].dtype for name, dependency in meta["bindings"].items()},
+        )
+
     def _validate_menudet_table_metadata(self, meta):
-        kernel = blosc2.MenudetKernel.from_json(meta["artifact"])
+        kernel = self._kernel_from_menudet_metadata(meta)
         if meta.get("row_domain", "independent") != "independent":
             raise ValueError("Only independent-row Menudet table groups are implemented")
         desc = self._menudet_table_descriptor(kernel, meta["bindings"])
@@ -13209,12 +13247,17 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             or desc["row_shape"] != tuple(meta.get("row_shape", (1,)))
         ):
             raise ValueError("Menudet table metadata disagrees with native signature/bindings")
+        # Loading and ordinary schema writes do not opt in to a format upgrade.
+        if meta.get("version", 1) == 1:
+            desc.pop("recipe")
+            desc.pop("version")
+            desc.update(self._menudet_storage_fields(meta, False))
         return desc
 
     def _evaluate_menudet_rows(self, meta, raw_columns, *, count=None):
         kernel = meta.get("kernel")
         if kernel is None:
-            kernel = blosc2.MenudetKernel.from_json(meta["artifact"])
+            kernel = self._kernel_from_menudet_metadata(meta)
         arrays = {
             name: np.asarray(raw_columns[dep], dtype=kernel.input_dtypes[name])
             for name, dep in meta["bindings"].items()

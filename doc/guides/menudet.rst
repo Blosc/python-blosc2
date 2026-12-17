@@ -82,6 +82,24 @@ use ``@menudet(jit=True)`` or a ``blosc2.jit_options(jit=True)`` context to pref
 JIT, and ``require_jit=True`` to require it. Interpretation is still native
 Menudet execution, not evaluation of the Python body.
 
+Menudet kernels vs. LazyExpr execution plans
+--------------------------------------------
+
+It is helpful to understand how Menudet kernels fit into Blosc2's compute architecture:
+
+* **Menudet (:func:`@blosc2.menudet`, :class:`blosc2.MenudetKernel`)**:
+  This is the *kernel language* for expressing transformations on small, cache-friendly blocks
+  or partitions. Menudet focuses on local computations: elementwise arithmetic, multi-statement
+  branching, and block-level reductions. It compiles to a standalone JSON computational artifact
+  that can be saved, inspected, or executed across platforms without Python.
+
+* **Lazy expressions & computational graphs (:class:`blosc2.LazyExpr`)**:
+  This is the *dataset-level execution engine*. When you compute with whole Blosc2 arrays,
+  a native computational graph (an execution plan managed by ``miniexpr``) orchestrates the
+  computation across entire multidimensional datasets. It streams compressed chunks, manages
+  memory buffers via read hooks, and performs axis reductions. Inside this graph execution plan,
+  individual stage operations are evaluated as Menudet kernels.
+
 Types and scalar arguments
 --------------------------
 
@@ -121,17 +139,61 @@ specializing a Menudet function, for example:
         kernel = adjusted.specialize(x, y)
 
 ``jit_backend`` selects TCC or system CC; ``compiler=`` specifies the CC command,
-not the backend. Existing native environment/source-pragma precedence is unchanged.
+not the backend.
 Kernel preparation fixes the execution policy; changing a context later does not
 recompile an existing lazy result. Specialize/call again to select another policy.
-Runtime compiler defaults are not embedded in saved artifact source. Menudet's
-native floating-point policy is distinct from the expression evaluator's
-``fp_accuracy`` knob; see :doc:`../reference/menudet_accuracy`.
+Runtime compiler defaults are not embedded in saved artifact source.
+
+Set ``fp_accuracy`` with :func:`blosc2.compute_options` before calling or
+specializing a Menudet function. It is a portable preference for supported math
+functions: ``FPAccuracy.HIGH`` prefers SLEEF's ``u10`` variant, and
+``FPAccuracy.MEDIUM`` prefers Accelerate on macOS or SLEEF's ``u35`` variant
+where available. If you leave the preference unset, Menudet retains its native
+default. A specific backend constrains the choice, and an authored ``me:ulp``
+setting takes precedence when SLEEF is in use. This does not change ``me:fp``,
+which controls compiler transformations, or the accuracy of an already
+specialized kernel. See :doc:`../reference/menudet_accuracy`.
 
 The Menudet decorator takes kernel-authoring options, not storage controls.
 Materialize with ``result.compute(cparams=..., chunks=...)`` instead. Menudet is
 not a pandas engine: pass NumPy/Blosc2 arrays explicitly and materialize the lazy
 result. Ordinary ``@jit`` pandas integration is unchanged.
+
+.. _menudet-execution-info:
+
+Inspecting execution settings
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Nonempty ``ME_SIMD_MATH_BACKEND``, ``ME_DSL_FP_MODE``, and
+``ME_DSL_JIT_COMPILER`` override ``me:math``, ``me:fp``, and ``me:compiler``,
+respectively, when Python-Blosc2 prepares a Menudet kernel. A math override to a
+non-SLEEF backend also disables any SLEEF ULP setting. These overrides do not
+change the exported artifact. Invalid values raise :class:`blosc2.MenudetError`.
+
+Save this example as ``wave.py`` and run it with
+``ME_SIMD_MATH_BACKEND=scalar python wave.py``:
+
+.. code-block:: python
+
+    import blosc2
+    import numpy as np
+
+
+    @blosc2.menudet(jit=False)
+    def wave(x):
+        """# me:math=system"""
+        return np.sin(x)
+
+
+    kernel = wave.specialize(np.arange(4.0))
+    print(kernel.execution_info["math_backend"])
+    # {'effective': 'scalar', 'source': 'env:ME_SIMD_MATH_BACKEND', 'overridden': 'pragma:system'}
+
+:attr:`blosc2.MenudetKernel.execution_info` reports the policy selected at
+preparation time, not the current environment. It also reports whether JIT
+compiled the kernel. If the kernel is interpreted, the effective JIT backend is
+``None``, even if a compiler was requested. To log the policy when a kernel is
+prepared, specialize it inside ``with blosc2.compute_options(trace=True):``.
 
 Specialized kernels
 -------------------

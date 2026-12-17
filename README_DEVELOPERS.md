@@ -10,6 +10,16 @@ the commands are shown side-by-side where they differ.
 
 ### Clone and install (editable)
 
+On macOS, install the Xcode Command Line Tools before running the installation
+commands below (unless they are already installed). They provide the compiler
+needed to build the native extension:
+
+```bash
+xcode-select --install
+```
+
+Wait for the installation to finish before continuing.
+
 ```bash
 git clone https://github.com/Blosc/python-blosc2/
 cd python-blosc2
@@ -108,6 +118,16 @@ LD_LIBRARY_PATH=/usr/local/lib pytest
 ```
 
 (Replace `LD_LIBRARY_PATH` with `DYLD_LIBRARY_PATH` on macOS or `PATH` on Windows.)
+
+### Using a local checkout of miniexpr
+
+When developing or debugging features in `miniexpr` simultaneously, you can point CMake to your local clone using CMake's standard `FETCHCONTENT_SOURCE_DIR_<name>` mechanism:
+
+```bash
+CMAKE_ARGS="-DFETCHCONTENT_SOURCE_DIR_MINIEXPR=$(pwd)/../miniexpr" pip install -e . --no-build-isolation
+```
+
+Alternatively, uncomment `# SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../miniexpr` in `CMakeLists.txt`.
 
 ### Speeding up local builds (sccache + Ninja)
 

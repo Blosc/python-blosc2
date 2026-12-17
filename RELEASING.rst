@@ -12,6 +12,8 @@ Preliminaries
 
     python -c "import blosc2; print(blosc2.__version__)"
 
+* Update the version number and release date in the ``doc/python-blosc2.rst`` file too.
+
 * Make sure that the c-blosc2 repository is updated to the latest version (or a specific
   version that will be documented in the ``RELEASE_NOTES.md``). In ``CMakeLists.txt`` edit::
 
@@ -78,12 +80,6 @@ Tagging
     # download artifacts from the tag in GitHub
     twine upload --repository blosc2 wheelhouse/*
 
-* Update the latest release in the ``doc/python-blosc2.rst`` file with the new version
-  number and date.  Do a commit::
-
-    git commit -a -m "Update latest release in doc"
-    git push
-
 * Go to ``https://github.com/Blosc/blogsite`` repo, then to "Actions", click
   on the most recent workflow run (at the top of the list), and then click on
   the "Re-run all jobs" button to regenerate the documentation and check that
@@ -103,15 +99,18 @@ Checking packaging
     pip install blosc2 -U
     pytest
 
-* Do an actual release in GitHub by visiting:
-  https://github.com/Blosc/python-blosc2/releases/new
-  Add the notes specific for this release.
-
 * Check the wasm32 wheels have been updated in the ``wheels`` branch correctly.
   Go to https://cat2.cloud/demo, login and check that the first cell in any of
   the notebooks runs correctly - this means the wheels have been deployed to
   GitHub Pages successfully. The printed output should also show the correct
   version number for the version you have just published.
+
+GitHub release
+--------------
+
+* Do an actual release in GitHub by visiting:
+  https://github.com/Blosc/python-blosc2/releases/new
+  Add the notes specific for this release.
 
 Announcing
 ----------

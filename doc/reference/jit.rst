@@ -1,7 +1,7 @@
 .. _JITOptions:
 
-JIT execution options
-=====================
+Compute options
+===============
 
 Blosc2 can compile eligible computations at runtime (JIT compilation). Native
 builds use the bundled Tiny C Compiler (TCC) by default, so installing a system
@@ -18,29 +18,32 @@ control-flow parsing contract; it is not an alias for Menudet.
 
 Both can use native interpretation or JIT. For Menudet, choose ``jit=False`` to
 interpret, ``jit=True`` to prefer compilation, or ``require_jit=True`` to require
-JIT. Select backend/compiler options with ``blosc2.jit_options(...)`` when
+JIT. Select backend/compiler options with ``blosc2.compute_options(...)`` when
 specializing/calling the function. A prepared kernel's policy is fixed; call or
 specialize again to select a different one. Runtime backend defaults reach
-artifact preparation but are not written into serialized author source. Existing
-source-pragma/environment precedence remains authoritative. See
+artifact preparation but are not written into serialized author source. Nonempty
+Menudet execution environment variables override the corresponding pragmas. See
 :doc:`../guides/menudet` for types, captures, domains and persistence.
 
 Global defaults and scoped options
 ----------------------------------
 
-Use :func:`blosc2.set_jit_options` to configure a script, or
-:func:`blosc2.jit_options` for a temporary thread/task-local override:
+Use :func:`blosc2.set_compute_options` to configure process-wide defaults, or
+:func:`blosc2.compute_options` for a temporary thread/task-local override:
 
 .. code-block:: python
 
     import blosc2
 
-    previous = blosc2.set_jit_options(jit_backend="cc")
-    a = blosc2.linspace(0, 10, 10_000)
-    expr = a * 2 + 1
-    with blosc2.jit_options(jit=True, trace=True, cflags="-O2"):
-        result = expr.compute()
-    blosc2.set_jit_options(**previous)
+    blosc2.set_compute_options(fp_accuracy=blosc2.FPAccuracy.HIGH)
+    x = blosc2.linspace(0, 10, 10_000)
+    result = blosc2.sin(x)[:]  # uses the process-wide default at evaluation time
+    with blosc2.compute_options(jit=False, fp_accuracy=blosc2.FPAccuracy.MEDIUM):
+        result = blosc2.sin(x)[:]
+    blosc2.set_compute_options(fp_accuracy=None)  # restore the built-in default
+
+``set_jit_options``, ``get_jit_options``, and ``jit_options`` remain aliases
+for the same settings.
 
 Both functions accept the same keyword-only parameters:
 
@@ -65,8 +68,19 @@ Both functions accept the same keyword-only parameters:
         Independent of ``jit``; prepared kernels are cached per policy.
     * - ``fp_accuracy``
       - ``FPAccuracy.DEFAULT``
-      - Existing floating-point function accuracy policy, not a compiler flag.
-        Use an actual :class:`blosc2.FPAccuracy` member.
+       - Floating-point function accuracy for supported miniexpr kernels,
+         including interpreted execution. It is not a compiler flag and
+         does not control NumPy fallbacks. Use a :class:`blosc2.FPAccuracy` member.
+         Eligible typed expressions preserve NumPy-style intermediate dtypes
+         while using SLEEF's 1 ULP mode for ``HIGH`` when SLEEF is available and
+         the math backend is automatic or explicitly set to ``"sleef"``.
+         For ``MEDIUM`` with automatic backend selection, eligible typed
+         expressions prefer Accelerate on macOS, then SLEEF if available.
+         Linux and Windows prefer SLEEF. SLEEF uses its 3.5 ULP mode for
+         ``MEDIUM``; Accelerate does not expose ULP modes. If neither preferred
+         backend is available, the native evaluator retains its default math.
+         An explicit backend takes precedence, and ``MEDIUM`` does not promise
+         a portable error bound.
     * - ``trace``
       - ``False``
       - Python routing and native compilation/cache/fallback diagnostics on
@@ -95,7 +109,7 @@ effect on TCC, JavaScript, or non-JIT execution.
 
 For setters and contexts, an omitted argument leaves/inherits that setting;
 ``None`` resets it to the built-in default. The setter returns the previous
-process defaults as a fresh dictionary. :func:`blosc2.get_jit_options` returns
+process defaults as a fresh dictionary. :func:`blosc2.get_compute_options` returns
 a fresh dictionary of the current Python defaults, including context overrides,
 but excluding environment overrides and per-evaluation arguments. Validation is
 atomic: an invalid setting leaves the defaults unchanged.
@@ -104,6 +118,12 @@ Within Python, precedence is:
 
 **explicit evaluation settings → explicit LazyUDF settings → context defaults →
 process defaults → built-in defaults**.
+
+``blosc2.evaluate()`` accepts ``jit``, ``jit_backend``, ``math_backend`` and
+``fp_accuracy`` directly. Use the setter or context manager for compiler and
+cache configuration. Lazy-expression reductions accept compute settings as
+evaluation keywords; ``fp_accuracy`` applies to the math functions in the input
+expression, not to the reduction's accumulation order.
 
 The execution options also work as per-call kwargs on the evaluation entry points
 listed below. For these existing per-call APIs, ``None`` means inherit, not reset;
@@ -126,17 +146,24 @@ Menudet functions resolve their policy at preparation time as described above.
 Compiler command/flags and explicit cache directories participate in native cache
 identity, including process-local positive/negative caches. Changing them must not
 reuse an incompatible kernel. Tracing/compiler-output toggles do not change cache
-identity. ``fp_accuracy`` retains the existing evaluator accuracy semantics;
-it does not select miniexpr's separate strict/contract/fast compiler mode.
+identity. An explicitly configured ``fp_accuracy`` also applies at Menudet
+specialization. It does not select miniexpr's separate strict/contract/fast
+compiler mode. See :ref:`menudet-execution-info`.
 
 Existing nonempty environment overrides remain authoritative: ``CC`` overrides
 ``compiler``, ``CFLAGS`` overrides ``cflags``, ``ME_DSL_TRACE`` overrides ``trace``,
 ``ME_DSL_JIT_DEBUG_CC`` overrides ``compiler_output``, and
 ``ME_DSL_JIT_CACHE_DIR`` overrides ``cache_dir``. ``TMPDIR`` is used only when no
 explicit cache directory is selected. An explicit ``math_backend`` overrides
-``ME_SIMD_MATH_BACKEND`` for that evaluation. The JIT enable/backend environment
+``ME_SIMD_MATH_BACKEND`` for ordinary expression evaluation. The JIT enable/backend environment
 rules below remain unchanged. Configuration does not require changing environment
 variables; native compilation receives a call-local settings snapshot.
+
+.. autofunction:: blosc2.set_compute_options
+
+.. autofunction:: blosc2.get_compute_options
+
+.. autofunction:: blosc2.compute_options
 
 .. autofunction:: blosc2.set_jit_options
 
@@ -151,14 +178,15 @@ JIT is best effort
 If TCC or the explicitly selected system compiler cannot compile or load a
 kernel, miniexpr evaluates it with its interpreter instead. This also applies
 when SELinux or another operating-system policy denies executable mappings.
-Fallback is quiet by default and may be slower. Invalid arguments, invalid DSL
+Fallback is quiet by default and may be slower. Invalid arguments, invalid Menudet
 syntax, unsupported backend names, and genuine computation errors still raise
 their normal errors.
 
 Successful array creation alone is not evidence that JIT ran. Use
 ``ME_DSL_TRACE=1`` to inspect runtime compilation, cache reuse, and fallback, or
-:func:`blosc2.validate_dsl_jit` to probe a DSL kernel for specific input/output
-dtypes. The latter probes compilation, not execution on real data.
+check the ``has_jit`` attribute on a prepared :class:`blosc2.MenudetKernel`.
+The legacy helper :func:`blosc2.validate_dsl_jit` remains available for backward
+compatibility.
 
 Per-call controls
 -----------------
@@ -175,8 +203,9 @@ kernel instead; their ``compute()`` options are storage/materialization options.
 Automatic policy uses miniexpr's validated structural classification: a single
 ``return <expression>`` defaults to interpretation, while programs with multiple
 statements, assignments, branches or loops prefer JIT. Physical source line count
-does not determine the classification. Explicit ``jit`` settings and source
-compiler pragmas retain priority. The policy is selected before compilation.
+does not determine the classification. Explicit ``jit`` settings take priority,
+and a source compiler pragma can opt a kernel into JIT in automatic mode.
+The policy is selected before compilation.
 This is a conservative structural heuristic, not a profitability guarantee;
 explicit overrides remain useful for unusual or repeatedly executed workloads.
 
@@ -188,7 +217,7 @@ the JIT keywords; use ``blosc2.jit_options(jit=True)`` or
 retain their existing native default behavior.
 
 Scalar miniexpr reductions currently use the native interpreter, even when JIT
-is requested. Elementwise DSL returns (including automatically lifted expressions)
+is requested. Elementwise Menudet returns (including automatically lifted expressions)
 write a block of values and cannot safely target a single reduction accumulator.
 Other execution options still apply, and non-scalar reduction paths retain their
 usual evaluation policies.
@@ -201,7 +230,7 @@ usual evaluation policies.
 
 ``jit=True``
     Prefer JIT for eligible computations. Plain expressions can be automatically
-    lifted into DSL kernels. Interpreter fallback remains available.
+    lifted into Menudet kernels. Interpreter fallback remains available.
 
 ``jit=False``
     Disable JIT for the computation. Applicable environment overrides are
@@ -215,7 +244,7 @@ usual evaluation policies.
 
 ``jit_backend=None`` (default)
     Use the default backend: TCC on supported native targets. Under
-    WebAssembly/Pyodide, eligible floating-point DSL kernels prefer the JavaScript
+    WebAssembly/Pyodide, eligible floating-point Menudet kernels prefer the JavaScript
     backend unless ``jit=False`` or ``strict_miniexpr=True`` is specified.
 
 ``jit_backend="tcc"``
@@ -233,7 +262,7 @@ usual evaluation policies.
     loading executable shared libraries. Compiled libraries and metadata persist
     for reuse by subsequent processes. Compiler absence, compilation failure,
     cache failure, or denied library loading falls back to the interpreter.
-    For a plain expression, also set ``jit=True`` to request DSL auto-lifting.
+    For a plain expression, also set ``jit=True`` to request Menudet auto-lifting.
 
 ``jit_backend="js"``
     Select the JavaScript bridge, available only under WebAssembly/Pyodide.
@@ -321,17 +350,18 @@ controls have different scopes; neither is an indication that JIT actually ran.
       - Disable applicable process-local positive-cache reuse. This does not
         disable persistent CC disk-cache reuse.
     * - ``ME_DSL_JIT_COMPILER``
-      - Advanced miniexpr-wide compiler default, ``tcc`` or ``cc``. It overrides
-        Python's ``jit_backend`` selection, but an explicit author-written
-        ``# me:compiler=tcc|cc`` pragma remains authoritative.
+      - Advanced miniexpr-wide compiler selection, ``tcc`` or ``cc``. For
+        Python-Blosc2 Menudet kernels it overrides ``jit_backend`` and
+        ``# me:compiler=tcc|cc``.
     * - ``ME_SIMD_MATH_BACKEND``
-      - Default math library, ``auto|system|sleef|accelerate|scalar``. ``auto``
+      - Math library, ``auto|system|sleef|accelerate|scalar``. Overrides
+        ``# me:math=...`` in Python-Blosc2 Menudet kernels. ``auto``
         and ``system`` select system math; ``scalar`` forces system scalar math.
         Explicit ``sleef``/``accelerate`` requests fail when unavailable.
     * - ``ME_DSL_FP_MODE``
-      - Default floating-point mode, ``strict|contract|fast`` (``relaxed`` is an
-        alias of ``fast``). An explicit ``# me:fp=...`` pragma remains
-        authoritative. ``contract``/``fast`` require the ``cc`` backend.
+      - Floating-point mode, ``strict|contract|fast`` (``relaxed`` is an
+        alias of ``fast``). Overrides ``# me:fp=...`` in Python-Blosc2 Menudet
+        kernels. ``contract``/``fast`` require the ``cc`` backend.
 
 Tracing and restricted environments
 -----------------------------------

@@ -8,13 +8,16 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import json
 import math
 import os
+import re
+import sys
 import tokenize
 from collections.abc import Mapping
 from io import StringIO
-from types import FunctionType, MappingProxyType
+from types import FunctionType, MappingProxyType, SimpleNamespace
 
 import numpy as np
 
@@ -234,7 +237,8 @@ def capture_analysis(source, names):
     """Analyze fixed author syntax without resolving or validating captures."""
     tree = ast.parse(source)
     function = next(node for node in tree.body if isinstance(node, ast.FunctionDef))
-    nodes = tuple(ast.walk(function))
+    # Annotations are authored types, not executable capture expressions.
+    nodes = tuple(node for statement in function.body for node in ast.walk(statement))
     local = set(names) | {
         node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
     }
@@ -245,7 +249,7 @@ def capture_analysis(source, names):
     return function, nodes, local, calls, loads
 
 
-def _export_captures(func, source, names, capture_dtypes, version="0.1", *, analysis=None):
+def _export_captures(func, source, names, capture_dtypes, *, analysis=None):
     scope = _capture_scope(func)
     function, nodes, local, calls, loads = capture_analysis(source, names) if analysis is None else analysis
     # Native compilation owns builtin membership. Never export external callbacks.
@@ -280,7 +284,7 @@ def _export_captures(func, source, names, capture_dtypes, version="0.1", *, anal
             candidate = f"_capture_{index}"
         occupied.add(candidate)
         scalar = menudet_scalar_descriptor(name, scope[name], capture_dtypes.get(name))
-        if version == "0.1" and scalar["dtype"] not in {"bytes", "unicode32"}:
+        if scalar["dtype"] not in {"bytes", "unicode32"}:
             scalar["category"] = (
                 "weak"
                 if type(scope[name]) in (bool, int, float) and name not in capture_dtypes
@@ -318,7 +322,7 @@ def _header_pragmas(source):
     return values
 
 
-def _artifact_semantics(source, version, casting):
+def menudet_semantics(source, version, casting):
     """Build validated semantic fields while leaving omissions as inheritance."""
     pragmas = _header_pragmas(source)
     semantics = {**({"numeric": "numpy-2.5", "casting": casting} if version == "0.1" else {})}
@@ -334,12 +338,31 @@ def _artifact_semantics(source, version, casting):
     return semantics, requires
 
 
-def export_menudet_kernel(kernel, input_dtypes, output_dtype, **options):
+def export_menudet_kernel(kernel, input_dtypes, output_dtype, *, version="0.1", **options):
     """Export an internally normalized source kernel without calling its Python body."""
-    return prepare_menudet_kernel(kernel, input_dtypes, output_dtype, **options).to_json()
+    return _prepare_menudet_kernel(kernel, input_dtypes, output_dtype, version=version, **options).to_json()
 
 
-def prepare_menudet_kernel(
+def prepare_menudet_generator(source, entry_point, output_dtype, *, constants, ndim, jit):
+    """Prepare trusted, normalized Menudet source with explicit constant bindings."""
+    kernel = SimpleNamespace(
+        dsl_source=source, __name__=entry_point, input_names=tuple(constants), func=None
+    )
+    return prepare_menudet_kernel(kernel, {}, output_dtype, constants=constants, ndim=ndim, jit=jit)
+
+
+def prepare_menudet_kernel(kernel, input_dtypes, output_dtype=None, *, version="0.2", **options):
+    """Prepare newly authored Menudet source as a reusable 0.2 recipe."""
+    if version == "0.1":
+        raise MenudetError(
+            'New Menudet source uses version "0.2"; omit version or pass "0.2". '
+            "Use MenudetKernel.from_json() to load a legacy 0.1 artifact.",
+            status="unsupported_version",
+        )
+    return _prepare_menudet_kernel(kernel, input_dtypes, output_dtype, version=version, **options)
+
+
+def _prepare_menudet_kernel(
     kernel,
     input_dtypes,
     output_dtype=None,
@@ -347,19 +370,19 @@ def prepare_menudet_kernel(
     capture_dtypes=None,
     constants=None,
     metadata=None,
-    version="0.1",
+    version,
     casting="unsafe",
     cardinality="elementwise",
     ndim=0,
     jit=False,
 ):
-    """Build and import once, retaining native validation for export and specialization.
+    """Prepare once from a reusable recipe, without serialization.
 
     ``output_dtype=None`` requests metadata-only native result inference under the
-    declared input signatures and casting policy. The returned kernel retains an
-    artifact text with the inferred concrete output dtype.
+    declared input signatures and casting policy. Inferred types belong to the
+    specialization, never to the reusable authored recipe.
     """
-    if version != "0.1":
+    if version not in {"0.1", "0.2"}:
         raise MenudetError("Unsupported artifact version", status="unsupported_version")
     if casting not in {"safe", "same_kind", "unsafe"}:
         raise MenudetError("Unsupported Menudet casting policy", status="unsupported_requirement")
@@ -377,12 +400,11 @@ def prepare_menudet_kernel(
     encoded = [
         menudet_scalar_descriptor(name, value, captures.get(name)) for name, value in constants.items()
     ]
-    if version == "0.1":
-        for scalar, (name, value) in zip(encoded, constants.items(), strict=True):
-            if scalar["dtype"] not in {"bytes", "unicode32"}:
-                scalar["category"] = (
-                    "weak" if type(value) in (bool, int, float) and name not in captures else "typed_scalar"
-                )
+    for scalar, (name, value) in zip(encoded, constants.items(), strict=True):
+        if scalar["dtype"] not in {"bytes", "unicode32"}:
+            scalar["category"] = (
+                "weak" if type(value) in (bool, int, float) and name not in captures else "typed_scalar"
+            )
     used = set(constants) & set(captures)
     if kernel.func is not None:
         source, captured, extra = _export_captures(
@@ -390,7 +412,6 @@ def prepare_menudet_kernel(
             source,
             names,
             captures,
-            version,
             analysis=getattr(kernel, "_capture_analysis", None),
         )
         encoded.extend(captured)
@@ -401,86 +422,21 @@ def prepare_menudet_kernel(
         raise MenudetError("Invalid return/context contract", status="binding_error")
     if metadata is not None and not isinstance(metadata, Mapping):
         raise TypeError("metadata must be a mapping")
-    # This finite superset grants no unsupported operations: native typed import
-    # validates the entire normalized source before this export can succeed.
-    semantics, requires = _artifact_semantics(source, version, casting)
-    manifest = {
-        "schema_version": version,
-        "language": {"name": "menudet", "version": version},
-        "requires": requires,
+    recipe = {
+        "version": 1,
+        "language_version": version,
         "source": source,
         "entry_point": kernel.__name__,
-        "inputs": [
-            {"name": name, **menudet_dtype_descriptor(inputs[name])} for name in names if name in inputs
-        ],
+        "inputs": [name for name in names if name in inputs],
         "constants": sorted(encoded, key=lambda item: item["name"]),
-        "output": (
-            {**menudet_dtype_descriptor(output_dtype), "contract": cardinality}
-            if output_dtype is not None
-            else {"dtype": "auto", "contract": cardinality}
-        ),
-        "semantics": semantics,
-        "context": {"ndim": ndim},
+        "output": None if output_dtype is None else menudet_dtype_descriptor(output_dtype),
+        "cardinality": cardinality,
+        "ndim": ndim,
+        "casting": casting,
         "metadata": dict(metadata or {}),
+        "input_constraints": copy.deepcopy(getattr(kernel, "input_constraints", {})),
     }
-    artifact = (
-        json.dumps(manifest, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
-        + "\n"
-    )
-    if output_dtype is not None:
-        return MenudetKernel.from_json(artifact, jit=jit)
-    try:
-        return MenudetKernel.from_json(artifact, jit=jit, infer_output=True)
-    except NotImplementedError:
-        return _prepare_inferred_fallback(
-            kernel,
-            input_dtypes,
-            capture_dtypes=capture_dtypes,
-            constants=constants,
-            metadata=metadata,
-            version=version,
-            casting=casting,
-            cardinality=cardinality,
-            ndim=ndim,
-            jit=jit,
-        )
-
-
-def _prepare_inferred_fallback(
-    kernel,
-    input_dtypes,
-    *,
-    capture_dtypes,
-    constants,
-    metadata,
-    version,
-    casting,
-    cardinality,
-    ndim,
-    jit,
-):
-    """Infer through a float64 probe when the native auto-output loader is absent."""
-    probe = prepare_menudet_kernel(
-        kernel,
-        input_dtypes,
-        "float64",
-        capture_dtypes=capture_dtypes,
-        constants=constants,
-        metadata=metadata,
-        version=version,
-        casting=casting,
-        cardinality=cardinality,
-        ndim=ndim,
-        jit=jit,
-    )
-    output = probe.inferred_dtype
-    if output is None:
-        raise MenudetError(
-            "Native output inference is unavailable", status="unsupported_requirement"
-        ) from None
-    if output == probe.output_dtype:
-        return probe
-    return MenudetKernel.from_json(_artifact_with_output(probe.to_json(), output), jit=jit)
+    return MenudetKernel.from_recipe(recipe, inputs, jit=jit)
 
 
 def _artifact_with_output(artifact, output_dtype):
@@ -493,13 +449,87 @@ def _artifact_with_output(artifact, output_dtype):
     return (encoded + "\n").encode("utf-8")
 
 
-def _execution_artifact(data, options):
-    """Apply a runtime compiler default without baking machine policy into recipes."""
-    backend = options["jit_backend"]
-    if backend is None:
-        return data
-    if backend == "js":
-        raise NotImplementedError("Menudet artifacts do not support the JavaScript JIT backend")
+MENUDET_EXECUTION_ENV = {
+    "math": ("ME_SIMD_MATH_BACKEND", {"auto", "system", "scalar", "sleef", "accelerate"}),
+    "fp": ("ME_DSL_FP_MODE", {"strict", "contract", "fast", "relaxed"}),
+    "compiler": ("ME_DSL_JIT_COMPILER", {"cc", "tcc"}),
+}
+_PRAGMA_VALUES = {
+    "math": MENUDET_EXECUTION_ENV["math"][1] - {"scalar"},
+    "fp": MENUDET_EXECUTION_ENV["fp"][1],
+    "compiler": MENUDET_EXECUTION_ENV["compiler"][1],
+    "ulp": {"u10", "u35"},
+}
+_EXECUTION_FIELDS = {
+    "math": "math_backend",
+    "fp": "fp_mode",
+    "compiler": "jit_backend",
+    "ulp": "sleef_accuracy",
+}
+_EXECUTION_OPTIONS = {"math": "math_backend", "compiler": "jit_backend"}
+
+
+def menudet_execution_environment():
+    """Capture execution environment values; empty variables are unset."""
+    return {
+        key: value for key, (name, _) in MENUDET_EXECUTION_ENV.items() if (value := os.environ.get(name))
+    }
+
+
+def menudet_execution_snapshot(info, authored, options, environment, accuracy_fields=()):
+    """Pair the native handle's policy with the requests used to prepare it."""
+    from . import IS_WASM
+
+    snapshot = {"jit": info["jit"]}
+    for key, field in _EXECUTION_FIELDS.items():
+        option = _EXECUTION_OPTIONS.get(key)
+        if key in environment:
+            value, source = environment[key], f"env:{MENUDET_EXECUTION_ENV[key][0]}"
+        elif key in authored:
+            source, value = authored[key]
+        elif option and options[option] is not None:
+            value, source = options[option], f"option:{option}"
+        else:
+            value, source = None, "default"
+        if key in accuracy_fields:
+            source = "option:fp_accuracy"
+        if key == "compiler":
+            effective = ("wasm32" if IS_WASM else value or "tcc") if info["jit"] else None
+        else:
+            effective = info.get(field) or None
+        row = {"effective": effective, "source": source}
+        if key == "compiler":
+            row["requested"] = value
+        if key in environment and key in authored:
+            old_source, old_value = authored[key]
+            if old_value != value:
+                row["overridden"] = f"{old_source}:{old_value}"
+        if key == "ulp" and value is not None and effective is None and "math" in environment:
+            row.update(source=f"env:{MENUDET_EXECUTION_ENV['math'][0]}", overridden=f"{source}:{value}")
+        snapshot[field] = row
+    return snapshot
+
+
+def _trace_execution(entry_point, snapshot):
+    fields = ", ".join(
+        f"{key}={row['effective']} ({row['source']})"
+        + (f" overriding {row['overridden']}" if "overridden" in row else "")
+        for key, row in snapshot.items()
+        if key != "jit"
+    )
+    print(f"blosc2: Menudet {entry_point}: jit={snapshot['jit']}, {fields}", file=sys.stderr)
+
+
+def _authored_execution(semantics, pragmas):
+    authored = {key: ("artifact", semantics[key]) for key in ("math", "fp", "ulp") if key in semantics}
+    authored.update({key: ("pragma", value) for key, value in pragmas.items()})
+    return authored
+
+
+def _execution_artifact(data, options, environment):  # noqa: C901 -- preserve native validation on rewrites
+    """Prepare an ephemeral policy override, keeping the validated recipe portable."""
+    if not environment and options["jit_backend"] is None and options["fp_accuracy"] is None:
+        return data, None  # Keep ordinary import native-only.
 
     def unique_object(pairs):
         result = {}
@@ -510,22 +540,140 @@ def _execution_artifact(data, options):
         return result
 
     try:
-        manifest = json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+        manifest = (
+            copy.deepcopy(data)
+            if isinstance(data, dict)
+            else json.loads(data.decode("utf-8"), object_pairs_hook=unique_object)
+        )
     except (ValueError, UnicodeError):
-        return data  # Preserve native artifact validation/error reporting.
+        return data, None  # Preserve native artifact validation/error reporting.
     if not isinstance(manifest, dict) or not isinstance(manifest.get("source"), str):
-        return data
+        return data, None
     source = manifest["source"]
-    if "compiler" in _header_pragmas(source):
-        return data  # Author-supplied native pragmas remain authoritative.
-    environment = os.environ.get("ME_DSL_JIT_COMPILER", "").strip().lower()
-    if environment in ("cc", "tcc"):
-        backend = environment
-    manifest["source"] = f"# me:compiler={backend}\n{source}"
+    semantics = manifest.get("semantics")
+    if not isinstance(semantics, dict):
+        return data, None
+    pragmas = _header_pragmas(source)
+    authored = _authored_execution(semantics, pragmas)
+    # Keep the ordinary per-call math option authoritative when there is no
+    # authored backend to override, as with evaluate(..., math_backend=...).
+    if "math" not in authored and options["math_backend"] is not None:
+        environment.pop("math", None)
+    for key, value in environment.items():
+        name, accepted = MENUDET_EXECUTION_ENV[key]
+        if value not in accepted:
+            raise MenudetError(
+                f"invalid {name}={value!r} (expected {', '.join(sorted(accepted))})", status="invalid_source"
+            )
+    replace = environment.keys() & authored.keys()
+    if "math" in environment and environment["math"] != "sleef" and "ulp" in authored:
+        replace.add("ulp")  # SLEEF accuracy is inapplicable after a backend override.
+    for key in replace:
+        if key in semantics:
+            value = semantics[key]
+            accepted = _PRAGMA_VALUES[key] - ({"relaxed"} if key == "fp" else set())
+            if not isinstance(value, str) or value not in accepted:
+                return data, authored
+            pragma = pragmas.get(key, value)
+            if pragma != value and not (
+                (key == "fp" and pragma == "relaxed" and value == "fast")
+                or (key == "math" and {pragma, value} == {"auto", "system"})
+            ):
+                return data, authored
+    if replace & {"math", "fp", "ulp"} and (
+        "math" in authored or "ulp" in authored or authored.get("fp", (None, "strict"))[1] != "strict"
+    ):
+        requires = manifest.get("requires")
+        if not isinstance(requires, list) or "flexible-math" not in requires:
+            return data, authored
+    lines = source.splitlines(keepends=True)
+    seen = set()
+    for index, line in enumerate(lines):
+        if line.strip() and not line.lstrip().startswith("#"):
+            break
+        match = re.fullmatch(r"[ \t]*#[ \t]*me:(\w+)[ \t]*=[ \t]*(\w+)[ \t]*(\r?\n)?", line)
+        if match and (key := match[1]) in replace:
+            if key in seen or match[2] not in _PRAGMA_VALUES[key]:
+                return data, authored
+            seen.add(key)
+            # Preserve line numbers and the compiler pragma's auto-JIT trigger.
+            directive = f"# me:compiler={environment[key]}" if key == "compiler" else ""
+            lines[index] = directive + (match[3] or "")
+    if replace & pragmas.keys() != seen:
+        return data, authored
+    for key in replace:
+        semantics.pop(key, None)
+    backend = environment.get("compiler", options["jit_backend"])
+    add_compiler = options["jit_backend"] is not None and "compiler" not in authored
+    if add_compiler and backend == "js":
+        raise NotImplementedError("Menudet artifacts do not support the JavaScript JIT backend")
+    if not replace and not add_compiler:
+        return data, authored
+    manifest["source"] = (f"# me:compiler={backend}\n" if add_compiler else "") + "".join(lines)
     try:
-        return json.dumps(manifest, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        return (
+            manifest
+            if isinstance(data, dict)
+            else json.dumps(manifest, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        ), authored
     except (ValueError, UnicodeError):
-        return data  # Invalid numeric/Unicode content is still rejected natively.
+        return data, authored  # Invalid numeric/Unicode content is still rejected natively.
+
+
+def _accuracy_artifact(data, authored, options, environment):
+    """Prefer a math implementation without changing the portable artifact."""
+    from . import FPAccuracy
+
+    accuracy = options["fp_accuracy"]
+    if accuracy is None or authored is None or "ulp" in authored:
+        return data, (), False
+    declaration = authored.get("math")
+    backend = environment.get("math") or (declaration[1] if declaration else options["math_backend"])
+    if backend not in (None, "auto", "sleef"):
+        return data, (), False
+    if accuracy == FPAccuracy.HIGH or backend == "sleef":
+        fields = {"math": "sleef", "ulp": "u10" if accuracy == FPAccuracy.HIGH else "u35"}
+    else:
+        from .native_graph import preferred_expression_math
+
+        preferred = preferred_expression_math(accuracy, automatic=True)
+        if preferred is None:
+            return data, (), False
+        fields = {"math": preferred}
+        if preferred == "sleef":
+            fields["ulp"] = "u35"
+    try:
+        manifest = copy.deepcopy(data) if isinstance(data, dict) else json.loads(data)
+        semantics, source, requires = manifest["semantics"], manifest["source"], manifest["requires"]
+        if not isinstance(semantics, dict) or not isinstance(source, str) or not isinstance(requires, list):
+            return data, (), False
+        if (
+            "math" in authored or authored.get("fp", (None, "strict"))[1] != "strict"
+        ) and "flexible-math" not in requires:
+            return data, (), False
+        # A surviving source pragma is authoritative. In particular, do not
+        # rewrite an authored `me:math=auto` into a different backend.
+        if "math" in _header_pragmas(source) or "math" in semantics:
+            if semantics.get("math") == fields["math"] or (
+                _header_pragmas(source).get("math") == fields["math"] and "math" not in semantics
+            ):
+                fields.pop("math")
+            else:
+                return data, (), False
+        elif backend == "sleef":
+            # An explicit runtime backend already selects SLEEF.
+            fields.pop("math")
+        semantics.update(fields)
+        if "flexible-math" not in requires:
+            requires.append("flexible-math")
+        document = (
+            manifest
+            if isinstance(data, dict)
+            else json.dumps(manifest, ensure_ascii=False, allow_nan=False).encode()
+        )
+        return document, fields, backend != "sleef"
+    except (KeyError, TypeError, ValueError, UnicodeError):
+        return data, (), False
 
 
 class MenudetKernel:
@@ -536,6 +684,128 @@ class MenudetKernel:
     reopen them with :func:`blosc2.open`. Eager inputs are same-shaped logical
     arrays, bound by name.
     """
+
+    @classmethod
+    def from_recipe(cls, recipe, input_dtypes, *, jit=None):
+        """Specialize a reusable recipe against caller-supplied input types."""
+        from . import blosc2_ext, jit_config
+        from .menudet_recipe import (
+            recipe_capture,
+            recipe_dtype,
+            recipe_manifest,
+            validate_menudet_recipe,
+        )
+
+        recipe = validate_menudet_recipe(recipe)
+        if jit is not None and type(jit) is not bool:
+            raise TypeError("jit must be True, False, or None")
+        inputs = _mapping(input_dtypes, "input_dtypes")
+        if set(inputs) != set(recipe["inputs"]):
+            raise MenudetError("Recipe input names disagree with bindings", status="binding_error")
+        inputs = {name: np.dtype(inputs[name]).newbyteorder("=") for name in recipe["inputs"]}
+        for name, constraint in recipe.get("input_constraints", {}).items():
+            if inputs[name] != recipe_dtype(constraint):
+                raise MenudetError(
+                    f"Input {name!r} violates its saved dtype constraint", status="binding_error"
+                )
+        constants = [recipe_capture(item) for item in recipe["constants"]]
+        options = jit_config.configured_execution_options()
+        environment = menudet_execution_environment()
+        manifest = recipe_manifest(recipe, inputs)
+        authored = _authored_execution(manifest["semantics"], _header_pragmas(recipe["source"]))
+        runtime, _ = _execution_artifact(manifest, options, environment)
+        preferred, accuracy_fields, optional_backend = _accuracy_artifact(
+            runtime, authored, options, environment
+        )
+        policy = options["jit"] if jit is None else jit
+        if policy is None and os.environ.get("BLOSC_ME_JIT", "").lower() in ("1", "true", "on", "tcc", "cc"):
+            policy = True
+        mode = 3 if policy is None else 1 if policy else 2
+        output = None if recipe["output"] is None else recipe_dtype(recipe["output"])
+
+        def load(document):
+            source = document["source"]
+            pragmas = _header_pragmas(source)
+            # Preserve existing scoped/environment policy without serializing
+            # it into the reusable authored recipe.
+            for key in ("fp", "math", "ulp"):
+                value = document["semantics"].get(key, environment.get(key))
+                if key == "math" and value is None:
+                    value = options["math_backend"]
+                if value is not None and value != "scalar" and key not in pragmas:
+                    source = f"# me:{key}={value}\n" + source
+            args = (
+                recipe["language_version"].encode(),
+                source.encode("utf-8"),
+                inputs,
+                constants,
+                output,
+                recipe["cardinality"],
+                recipe["ndim"],
+                recipe["casting"],
+                mode,
+                recipe,
+            )
+            if "math" in environment and options["math_backend"] is not None:
+                with jit_config.compute_options(math_backend=None):
+                    return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
+            return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
+
+        try:
+            handle = load(preferred)
+        except MenudetError as error:
+            if not optional_backend or "requested math backend 'sleef' is unavailable" not in str(error):
+                raise
+            handle = load(runtime)
+            accuracy_fields = ()
+        instance = cls.__new__(cls)
+        instance._handle = instance._expression_handle = handle
+        instance._info = {**handle.info(), **handle.descriptor_info()}
+        instance._recipe = recipe
+        instance._artifact = instance._expression_artifact = None
+        instance._execution_policy = authored, options, environment, accuracy_fields
+        instance._execution_info = None
+        if jit_config.trace_enabled():
+            _trace_execution(instance.entry_point, instance.execution_info)
+        return instance
+
+    def to_recipe(self):
+        """Export author constraints, not the dtypes inferred on the first call."""
+        if hasattr(self, "_recipe"):
+            if not self._handle.recipe_matches(self._recipe):
+                raise ValueError("Menudet kernel provenance changed; construct a new kernel")
+            return copy.deepcopy(self._recipe)
+        # A v1 import is a fixed contract. It cannot tell us which types its
+        # author declared versus inferred, so preserve all of them explicitly.
+        manifest = json.loads(self.to_json())
+        source = manifest["source"]
+        pragmas = _header_pragmas(source)
+        for key in ("fp", "math", "ulp"):
+            if key in manifest["semantics"] and key not in pragmas:
+                source = f"# me:{key}={manifest['semantics'][key]}\n" + source
+        output = {key: value for key, value in manifest["output"].items() if key != "contract"}
+        return {
+            "version": 1,
+            "language_version": manifest["language"]["version"],
+            "source": source,
+            "entry_point": manifest["entry_point"],
+            "inputs": [item["name"] for item in manifest["inputs"]],
+            "input_constraints": {
+                item["name"]: {key: value for key, value in item.items() if key != "name"}
+                for item in manifest["inputs"]
+            },
+            "constants": manifest["constants"],
+            "output": output,
+            "cardinality": manifest["output"]["contract"],
+            "ndim": manifest["context"]["ndim"],
+            "casting": manifest["semantics"]["casting"],
+            "metadata": manifest.get("metadata", {}),
+            "semantics": {
+                key: manifest["semantics"][key]
+                for key in ("integer_powers",)
+                if key in manifest["semantics"]
+            },
+        }
 
     @classmethod
     def from_json(cls, artifact, *, jit=None, infer_output=False):
@@ -554,8 +824,9 @@ class MenudetKernel:
             data = artifact.encode("utf-8") if isinstance(artifact, str) else artifact
         except UnicodeEncodeError as error:
             raise MenudetError("Artifact text must be valid UTF-8", status="invalid_artifact") from error
-        options = jit_config.execution_options()
-        runtime_data = _execution_artifact(data, options)
+        options = jit_config.configured_execution_options()
+        environment = menudet_execution_environment()
+        runtime_data, authored = _execution_artifact(data, options, environment)
         policy = options["jit"] if jit is None else jit
         if policy is None and os.environ.get("BLOSC_ME_JIT", "").lower() in ("1", "true", "on", "tcc", "cc"):
             policy = True
@@ -566,20 +837,39 @@ class MenudetKernel:
             if policy
             else 2
         )
-        if infer_output:
-            handle = handle_type(runtime_data, mode, True)
-        else:
-            handle = handle_type(runtime_data, mode)
+
+        # The native per-call math option would otherwise mask the env variable.
+        def load(document):
+            args = (document, mode, True) if infer_output else (document, mode)
+            if "math" in environment and options["math_backend"] is not None:
+                with jit_config.compute_options(math_backend=None):
+                    return handle_type(*args)
+            return handle_type(*args)
+
+        preferred_data, accuracy_fields, optional_backend = _accuracy_artifact(
+            runtime_data, authored, options, environment
+        )
+        try:
+            handle = load(preferred_data)
+        except MenudetError as error:
+            if not optional_backend or "requested math backend 'sleef' is unavailable" not in str(error):
+                raise
+            handle = load(runtime_data)
+            accuracy_fields = ()
         instance = cls.__new__(cls)
         instance._handle = handle
         instance._expression_handle = handle
         instance._info = handle.info()
         if getattr(blosc2_ext, "menudet_descriptor_available", lambda: False)():
             instance._info.update(handle.descriptor_info())
+        instance._execution_policy = authored, options, environment, accuracy_fields
+        instance._execution_info = None
         if infer_output:
             data = _artifact_with_output(data, instance._info["output_dtype"])
         instance._artifact = data
         instance._expression_artifact = data
+        if jit_config.trace_enabled():
+            _trace_execution(instance.entry_point, instance.execution_info)
         return instance
 
     @property
@@ -613,7 +903,36 @@ class MenudetKernel:
         return self._info.get("execution_kind", "unknown")
 
     @property
+    def execution_info(self):
+        """Return a snapshot of the effective execution policy and its provenance.
+
+        ``jit`` is a bool. The ``math_backend``, ``fp_mode``, ``jit_backend``
+        and ``sleef_accuracy`` entries each have ``effective`` and ``source``
+        fields, and may include ``overridden``. ``jit_backend`` also reports
+        the requested compiler when JIT did not produce a kernel.
+        """
+        if self._execution_info is None:
+            authored, options, environment, accuracy_fields = self._execution_policy
+            if authored is None:
+                # The runtime already validated this artifact. Decode metadata
+                # only on inspection, without consulting the live environment.
+                manifest = json.loads(self._artifact)
+                authored = _authored_execution(manifest["semantics"], _header_pragmas(manifest["source"]))
+            self._execution_info = menudet_execution_snapshot(
+                self._info, authored, options, environment, accuracy_fields
+            )
+        return {
+            key: dict(row) if isinstance(row, dict) else row for key, row in self._execution_info.items()
+        }
+
+    @property
+    def language_version(self):
+        """Version of the authored Menudet source, independent of storage format."""
+        return self._recipe["language_version"] if hasattr(self, "_recipe") else "0.1"
+
+    @property
     def schema_version(self):
+        """Legacy descriptor-adapter version; not the enclosing b2o version."""
         return self._info.get("schema_version", "0.1")
 
     @property
@@ -630,8 +949,24 @@ class MenudetKernel:
         return self._info.get("native_partitionable")
 
     def to_json(self):
-        """Return the original validated JSON text, without dropping metadata."""
-        return self._artifact.decode("utf-8")
+        """Explicit fixed-signature v1 export; normal preparation needs no JSON."""
+        if self._artifact is not None:
+            return self._artifact.decode("utf-8")
+        from .menudet_recipe import recipe_manifest, unannotated_menudet_source
+
+        manifest = recipe_manifest(self._recipe, self.input_dtypes, self.output_dtype)
+        # v1 has no annotation syntax; its concrete signature preserves this
+        # specialization's contract instead. An annotated weak capture became
+        # strong during 0.2 typing; preserve that strength when erasing syntax.
+        function = ast.parse(manifest["source"]).body[0]
+        annotated = {arg.arg for arg in function.args.args if arg.annotation is not None}
+        for constant in manifest["constants"]:
+            if constant["name"] in annotated:
+                constant["category"] = "typed_scalar"
+        manifest["source"] = unannotated_menudet_source(manifest["source"])
+        return json.dumps(
+            manifest, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
 
     def evaluate(self, inputs, *, shape=None, return_status=False, fp_errors="ignore"):
         """Evaluate named arrays into a new NumPy array, preserving their common shape.

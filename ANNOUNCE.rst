@@ -1,40 +1,41 @@
-Announcing Python-Blosc2 4.14.1
+Announcing Python-Blosc2 4.16.1
 ===============================
 
-Python-Blosc2 4.14.1 is a security and feature release introducing safe
-persisted-object deserialization by default, Caterva2 remote stores and tables,
-compressed slicing for ``RemoteArray``, and performance optimizations for
-expression gather operations.
+This maintenance and *performance* release bundles **C-Blosc2 3.8.0** and
+updates **miniexpr**, delivering major speedups for array generation,
+compression/decompression, expression evaluation, and reductions.
 
-- **Safe persisted-object deserialization by default.** Persisted-input APIs
-  (``blosc2.open()``, ``blosc2.load()``, ``blosc2.from_cframe()``, CFrame
-  constructors, store traversal, and CTable variable-length/batch columns) now
-  default to ``deserialize="safe"``. Safe mode accepts passive MessagePack
-  values but rejects embedded objects, references, remote/source descriptors,
-  proxies, and lazy recipes before reconstruction. Trusted callers wishing to
-  deserialize rich values must pass ``deserialize="full"`` explicitly; blocked
-  values raise the new public ``blosc2.UnsafeDeserializationError``.
+- **C-Blosc2 3.8.0: BloscLZ 2.7.0 and faster fused SHUFFLE+BYTEDELTA.**
+  BloscLZ 2.7.0 brings substantial compression and decompression speedups on
+  both x86-64 and ARM64, alongside faster fused SHUFFLE+BYTEDELTA paths
+  (including new AVX2 support and NEON backward decoding), lower threading
+  overhead, and ZFP/portability fixes.
 
-- **Caterva2 remote stores and tables.** Caterva2 groups and dataset tables can
-  now be opened via ``blosc2.open()`` as ``RemoteStore`` and ``RemoteCTable``
-  respectively. Caterva2 tables support on-demand reading, bounded row slices,
-  column projection (``select()``), iteration, and materialization. Large row
-  slices and materialization fetch data in bounded batches to limit peak memory
-  usage, with ``materialize(urlpath=...)`` streaming batches directly to disk.
-  Authentication tokens are bound at open time and disk caches are partitioned
-  per token for multi-tenant isolation.
+- **Much faster arange() and linspace(), plus cparams inheritance.** Eager
+  ``arange()`` and ``linspace()`` now default to ``BLOSCLZ`` with
+  ``SHUFFLE`` + ``BYTEDELTA`` and direct AOT SIMD interpreter ramp kernels.
+  ``compute()`` on lazy expressions also inherits a uniform lossless
+  ``(codec, clevel, filters)`` setting from numeric ``NDArray`` operands when
+  ``cparams`` is omitted.
 
-- **Compressed slicing for ``RemoteArray``.** Added ``RemoteArray.slice()`` to
-  extract a slice selection directly as an independent compressed ``NDArray``
-  without materializing an uncompressed NumPy array intermediate. Custom
-  compression parameters (``cparams``) can be passed directly, and fetching,
-  construction, and cache eviction are serialized into a single atomic operation
-  allowing slices larger than the cache quota.
+- **Faster reductions and Menudet improvements.** Compressed pairwise-sum
+  reductions batch contiguous leaves per chunk with lightweight FP guards and
+  SIMD loops, while bundled miniexpr adds in-process ``libtcc`` JIT kernel
+  caching. Safe lazy expressions and shape inference also support constant
+  ``int()`` calls and bounded ``**``.
 
-- **Expression gather performance optimization.** Avoided zero-initializing
-  full NumPy input blocks in ``miniexpr`` gather operations, as full blocks are
-  overwritten byte-for-byte by raw NumPy gather (#728). Only partial edge blocks
-  retain zero-padding. Contributed by Johnny Kao (@Johnny-Kao).
+Look at this performance snapshot using a Apple M4 Pro, 12 threads::
+
+  Operation                                            4.16.0                   4.16.1
+  -----------------------------------------------------------------------------------------
+  a = blosc2.linspace(0, 1, int(1e8))                  111 ms (cratio 41.0)     11.1 ms (cratio 45.1)
+  a = blosc2.linspace(0, 1, int(1e9))                  1.08 s (cratio 45.3)     79.1 ms (cratio 87.1)
+  blosc2.sin(a).compute()                              1.19 s (cratio 5.50)     549 ms  (cratio 11.3)
+  blosc2.lazyexpr('sin(a)**2 + cos(a)**2').std()       1.97 s                   1.17 s
+
+Essentially what is happening here is the new ramp constructors (arange() and linspace())
+are using more effective generation and compression, and ``.compute()`` inherits this too,
+providing much improved performance.  As you can see, reductions have been optimized too.
 
 Install it with::
 

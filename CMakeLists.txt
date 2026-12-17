@@ -15,9 +15,9 @@ endif()
 project(python-blosc2)
 
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
-set(BLOSC2_MIN_VERSION 3.5.1)
-#set(BLOSC2_BUNDLED_VERSION v3.5.0)
-set(BLOSC2_BUNDLED_VERSION fa29efc0644eca9315e049092f87b720da5ce490)
+set(BLOSC2_MIN_VERSION 4.0.0)
+# Paired next-major constructor branch; C/Cython consumers rebuild together.
+set(BLOSC2_BUNDLED_VERSION afbdc24898036e93c776a71e906ada5e347d6e4d)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -67,8 +67,10 @@ add_custom_command(
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/block_reductions.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/pairwise_sum_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_array_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_artifact_bridge.h"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_kernel_pilot.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_graph_bridge.h"
   VERBATIM)
 
@@ -131,12 +133,31 @@ target_include_directories(stores_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/bl
 # Fetch and build miniexpr library
 include(FetchContent)
 
+option(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE
+  "Use a single miniexpr core target in the bundled native C-Blosc2 build" OFF)
+if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
+  if(USE_SYSTEM_BLOSC2 OR DEFINED ENV{USE_SYSTEM_BLOSC2} OR EMSCRIPTEN)
+    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE requires a native bundled C-Blosc2 build")
+  endif()
+  if(BLOSC2_MINIEXPR_ROOT)
+    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE cannot use a separate BLOSC2_MINIEXPR_ROOT")
+  endif()
+  set(BLOSC2_USE_PARENT_MINIEXPR ON)
+  set(MINIEXPR_INSTALL_CORE ON)
+  set(BLOSC2_BUNDLED_VERSION 01afc5cad630df325903256651061c78a3fc9a36)
+  set(B2_MINIEXPR_REVISION a28332f788a6fce7e794e3603de2df187573f989)
+else()
+  set(B2_MINIEXPR_REVISION 9eb13499adae6abd2c4655f8d0a6c3690ff3f88c)
+endif()
+
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(MINIEXPR_BUILD_SHARED OFF CACHE BOOL "Build miniexpr shared library" FORCE)
 set(MINIEXPR_BUILD_TESTS OFF CACHE BOOL "Build miniexpr tests" FORCE)
 set(MINIEXPR_BUILD_EXAMPLES OFF CACHE BOOL "Build miniexpr examples" FORCE)
 set(MINIEXPR_BUILD_BENCH OFF CACHE BOOL "Build miniexpr benchmarks" FORCE)
-option(MINIEXPR_BUILD_ARTIFACT "Build Menudet artifact support" ON)
+# Standard Python builds always retain the v1 reader and native schedulers.
+# Standalone miniexpr remains independently buildable without JSON.
+set(MINIEXPR_BUILD_ARTIFACT ON CACHE BOOL "Build Menudet compatibility and scheduler adapter" FORCE)
 # Keep miniexpr's and C-Blosc2's bundled files inside the blosc2 package.
 # Without this, their install rules use the default CMAKE_INSTALL_LIBDIR
 # ("lib"), which scikit-build places at site-packages/lib.
@@ -159,8 +180,8 @@ elseif(WIN32 AND (CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
 endif()
 
 FetchContent_Declare(miniexpr
-    GIT_REPOSITORY https://github.com/Blosc/miniexpr.git
-    GIT_TAG 1dc9e6e0a9c3fb12b260f6f4c21f985b44c94fba
+    GIT_REPOSITORY https://codeberg.org/Blosc/miniexpr.git
+    GIT_TAG ${B2_MINIEXPR_REVISION}
     # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../miniexpr
 )
 FetchContent_MakeAvailable(miniexpr)
@@ -172,9 +193,25 @@ file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr.h" B2_MENUDET_VERSION
 if(NOT B2_MENUDET_VERSION)
   message(FATAL_ERROR "Python-Blosc2 requires Menudet 0.1 beta native sources. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
 endif()
+file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_artifact.h" B2_CORE_PREPARE_API
+  REGEX "^#define ME_ARTIFACT_DIRECT_PREPARE_VERSION 1")
+if(NOT B2_CORE_PREPARE_API)
+  message(FATAL_ERROR "Python-Blosc2 5.0 requires the miniexpr 1.0 direct preparation API. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
+endif()
+if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
+  file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_artifact.h" B2_CORE_BORROW_API
+    REGEX "^#define ME_ARTIFACT_BORROW_CORE_VERSION 1")
+  if(NOT B2_CORE_BORROW_API)
+    message(FATAL_ERROR "The C-Blosc2 scheduler pilot requires miniexpr's prepared-core borrow API")
+  endif()
+endif()
+file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_kernel.h" B2_CORE_API_VERSION
+  REGEX "^#define ME_KERNEL_API_VERSION 1")
+if(NOT B2_CORE_API_VERSION)
+  message(FATAL_ERROR "Python-Blosc2 5.0 requires the qualified miniexpr 1.0 core contract. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
+endif()
 
-# Link against miniexpr static library
-target_link_libraries(blosc2_ext PRIVATE miniexpr_static)
+# The adapter links the core transitively; avoid duplicate static archives.
 if(TARGET miniexpr_artifact)
   target_link_libraries(blosc2_ext PRIVATE miniexpr_artifact)
   target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_MENUDET_ARTIFACT=1)
@@ -246,6 +283,8 @@ if(USE_SYSTEM_BLOSC2)
     set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(Blosc2 REQUIRED IMPORTED_TARGET blosc2>=${BLOSC2_MIN_VERSION})
+    # Selected pkg-config headers must precede unrelated /usr/local headers.
+    set_property(TARGET blosc2_ext PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
     target_link_libraries(blosc2_ext PRIVATE PkgConfig::Blosc2)
     target_link_libraries(stores_ext PRIVATE PkgConfig::Blosc2)
 else()
@@ -268,11 +307,23 @@ else()
     set(BLOSC_INSTALL ON)
     include(FetchContent)
     FetchContent_Declare(blosc2
-        GIT_REPOSITORY https://github.com/Blosc/c-blosc2
+        GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
         GIT_TAG ${BLOSC2_BUNDLED_VERSION}
         # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../c-blosc2
     )
     FetchContent_MakeAvailable(blosc2)
+    if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
+        target_include_directories(blosc2_ext PRIVATE "${blosc2_SOURCE_DIR}/blosc")
+        target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_B2ND_KERNEL_PILOT)
+    endif()
+    file(STRINGS "${blosc2_SOURCE_DIR}/include/blosc2.h" _blosc2_version_line
+         REGEX "^#define[ \t]+BLOSC2_VERSION_STRING")
+    string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" BLOSC2_PC_VERSION "${_blosc2_version_line}")
+    if(BLOSC2_PC_VERSION VERSION_LESS BLOSC2_MIN_VERSION)
+        message(FATAL_ERROR
+            "Python-Blosc2 requires C-Blosc2 >= ${BLOSC2_MIN_VERSION}; "
+            "the selected source reports ${BLOSC2_PC_VERSION}.")
+    endif()
     include_directories("${blosc2_SOURCE_DIR}/include")
     # Both extensions exchange SChunks and must share C-Blosc2's initialized
     # codec/I/O registries rather than carry independent static copies.
@@ -304,9 +355,6 @@ else()
     #    within the same second, so the upstream one would silently survive.
     # The version is read from the bundled header rather than from
     # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
-    file(STRINGS "${blosc2_SOURCE_DIR}/include/blosc2.h" _blosc2_version_line
-         REGEX "^#define[ \t]+BLOSC2_VERSION_STRING")
-    string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" BLOSC2_PC_VERSION "${_blosc2_version_line}")
     install(CODE "
         set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
         configure_file(

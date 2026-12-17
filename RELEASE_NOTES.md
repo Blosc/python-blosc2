@@ -1,6 +1,107 @@
 # Release notes
 
-## Changes from 4.14.2 to 4.15.0 (in development)
+## Changes from 4.16.1 to 4.16.2
+
+XXX version-specific blurb XXX
+
+## Changes from 4.16.0 to 4.16.1
+
+### Compression, constructors, and reductions
+
+- Bundle and require **C-Blosc2 3.8.0**, bringing **BloscLZ 2.7.0** (major
+  compression and decompression speedups on x86-64 and ARM64), faster fused
+  **SHUFFLE+BYTEDELTA** (new AVX2 path, faster x86-64 SSE2/SSSE3/AVX2 and ARM64
+  NEON backward decoding, zero-high-planes fast path, and non-Apple ARM64 symbol
+  fix), lower threading and hot-path overhead, and ZFP buffer bounds and
+  portability fixes.
+- Default eager `arange()` and `linspace()` ramps to **BLOSCLZ** (with
+  `SHUFFLE` followed by `BYTEDELTA`) instead of Zstd, and execute them via
+  direct AOT SIMD interpreter ramp kernels by default for float and integer
+  dtypes unless overridden by storage or compute settings.
+- `compute()` on `LazyExpr` and `MenudetLazyArray` now inherits a uniform
+  lossless `(codec, clevel, filters)` triple from numeric `NDArray` operands
+  of the same `dtype.kind` when `cparams` is omitted (and global defaults are
+  unchanged), preserving fast settings such as BLOSCLZ + SHUFFLE + BYTEDELTA
+  across derived arrays.
+- Accelerate compressed pairwise-sum reductions by batching contiguous leaves
+  per chunk in the Menudet prefilter, adding lightweight ARM64 FPCR/FPSR and
+  x86-64 MXCSR floating-point guards, and optimizing SIMD pairwise-sum loops.
+- Bundle **miniexpr 0.3.2.dev** at `450cb15`, adding direct interpreter AOT SIMD
+  ramp kernels, SSE2/AVX2 and ARM64 NEON vectorized ramp and pairwise-sum
+  loops, in-process caching of compiled `libtcc` JIT kernels, and an ARM64 FPCR
+  fast path.
+
+### Expressions and safe mode
+
+- Support constant `int(...)` calls and bounded constant exponentiation (`**`)
+  in AST shape inference and safe lazy-expression parsing.
+
+### Performance highlights (4.16.0 vs 4.16.1)
+
+Thanks to **BloscLZ 2.7.0**, faster fused **SHUFFLE+BYTEDELTA**, direct SIMD
+ramp generation, `compute()` `cparams` inheritance, and faster pairwise
+reductions, array construction and out-of-core expressions see substantial
+speedups (and higher compression ratios on smooth arrays). Measured on Apple
+M4 Pro (12 threads, median of 3 runs):
+
+| Operation | 4.16.0 | 4.16.1 | Speedup |
+| --- | --- | --- | --- |
+| `a = blosc2.linspace(0, 1, int(1e8))` | 111 ms (`cratio` 41.0) | 11.1 ms (`cratio` 45.1) | **10.0x** |
+| `a = blosc2.linspace(0, 1, int(1e9))` | 1.08 s (`cratio` 45.3) | 79.1 ms (`cratio` 87.1) | **13.6x** |
+| `blosc2.sin(a).compute()` | 1.19 s (`cratio` 5.50) | 549 ms (`cratio` 11.3) | **2.2x** |
+| `blosc2.lazyexpr('sin(a)**2 + cos(a)**2').std()` | 1.97 s | 1.17 s | **1.7x** |
+
+## Changes from 4.15.0 to 4.16.0
+
+### Compute options and Menudet
+
+- Configure process-wide or scoped compute defaults with `set_compute_options()`,
+  `get_compute_options()`, and `compute_options()`. The `*_jit_options` names
+  and `jit_options()` remain aliases. `evaluate()` also accepts per-call
+  compute settings such as `jit_backend`, `math_backend`, and `fp_accuracy`.
+- Honor floating-point accuracy settings in typed expressions and Menudet
+  specialization. Medium accuracy prefers Accelerate on macOS when available,
+  or SLEEF otherwise when available.
+- Menudet execution environment variables now override matching source pragmas.
+  Inspect the effective policy and its provenance with `MenudetKernel.execution_info`.
+- Retire the legacy internal expression evaluator. Ordinary expressions use
+  the typed evaluator or its bounded fallback.
+- `blosc2.contains()` accepts NumPy arrays and Blosc2 operands as the value,
+  in addition to strings and bytes.
+
+### Reductions, constructors, and compression
+
+- Full reductions such as `sum()`, `argmax()`, and `count_nonzero()` consistently
+  return zero-dimensional arrays rather than scalars. Use `.item()` to extract
+  a scalar.
+- Speed up eligible compressed reductions with fixed-leaf pairwise floating
+  sums, direct extrema and truth reductions, mergeable index reductions, and
+  centered moments for variance and standard deviation.
+- Improve `arange()` and `linspace()` with native Menudet generation and reuse
+  of validated kernels. Eager ramps default to Zstd with SHUFFLE followed by
+  BYTEDELTA unless overridden by storage settings. `eye()` avoids computing
+  chunks that contain only zeros.
+
+- Lower the default compression level from 5 to 1 to reduce compression
+  overhead, potentially at the cost of a lower compression ratio. Set
+  `clevel=5` explicitly to retain the previous level. Expression outputs now
+  honor process-wide compression defaults.
+- Preserve explicit block sizes when selecting chunks automatically. Large
+  arrays can exceed 2⁴⁸ elements by using larger chunks.
+- Bundle and require **C-Blosc2 3.7.0**, which includes faster BloscLZ 2.6.0,
+  SIMD improvements for shuffle and bitshuffle, and fused SHUFFLE+BYTEDELTA.
+- Bundle miniexpr **0.3.2.dev** at `daa302b`, including thread-safe JIT caches
+  and SIMD initialization, correct JIT floating-point flags for unused
+  assignments, and clearer errors for negative integer powers.
+
+### Documentation and wheels
+
+- Add a [ListArray tutorial](https://www.blosc.org/python-blosc2/tutorials/12b.listarray.html)
+  and simplify the API reference.   Thanks to Tyler Riccardi (@tylrcc).
+- Native wheels support CPython 3.11–3.15, with separate free-threaded builds
+  for 3.14 and 3.15. Pyodide wheels target Python 3.13 and 3.14.
+
+## Changes from 4.14.2 to 4.15.0
 
 ### Typed ordinary-expression evaluation by default
 
@@ -10,10 +111,9 @@
 - NumPy older than 2 uses the installed NumPy for automatic ordinary-expression
   evaluation, retaining bounded Blosc2 storage/reduction scheduling. Explicit
   Menudet/native-only APIs keep their own numerical contract.
-- Keep `BLOSC2_EXPRESSION_EVALUATOR=legacy` as a temporary qualification escape
-  hatch, selected before constructing expressions. Explicit compatibility DSL
-  and Python UDF contracts are unchanged. Unsupported typed execution never
-  silently retries through the uniform evaluator after numerical execution starts.
+- Remove the temporary `BLOSC2_EXPRESSION_EVALUATOR` switch. Ordinary numerical
+  expressions always use the typed evaluator or its bounded fallback. Explicit
+  compatibility DSL and Python UDF contracts are unchanged.
 - Summary-index OR queries no longer prune with a single column's candidate-block
   bitmap; only conjunctions may combine such masks. OR predicates use the plan's
   combined candidate segments, preserving rows that match only the other branch.
@@ -118,9 +218,30 @@ interpreter on all supported platforms. Callbacks and arbitrary memory access
 remain outside the language contract.
 
 See the [Menudet reference](https://www.blosc.org/python-blosc2/reference/menudet.html)
-for array/table examples, persistence policy and current limitations. Release
-certification is tracked separately; this development entry is not an announcement
-that 4.15.0 has been published.
+for array/table examples, persistence policy and current limitations.
+
+### Serializing containers that have a postfilter
+
+- **Behaviour change:** `SChunk.to_cframe()` and `NDArray.to_cframe()` now return
+  the chunks as they are stored for every storage, also when a postfilter is set
+  (`SChunk.postfilter`). Before, they returned the postfilter's output unless the
+  container was an in-memory contiguous frame (`contiguous=True` without
+  `urlpath`). In-memory containers are sparse by default, so the frame usually
+  held the postfiltered values, and setting the postfilter again on the container
+  loaded from it applied it twice. Code that loads such a frame without setting
+  the postfilter again now reads the stored values. To serialize the postfiltered
+  values, serialize a copy that holds them: `NDArray.copy()` applies the
+  postfilter, and for an `SChunk`, a new one made from its decompressed data does.
+  Containers without a postfilter give the same frames as before. With a
+  prefilter or a postfilter, `to_cframe()` no longer decompresses and recompresses
+  every chunk, which makes it much faster. This comes with the bundled C-Blosc2
+  (Blosc/c-blosc2#858).
+
+### Bundled libraries and other improvements
+
+- Bundled C-Blosc2 updated to 3.6.1.
+- Bundled miniexpr updated to 0.3.1.
+- Report the compiled miniexpr version in `blosc2.print_versions()`.
 
 ## Changes from 4.14.1 to 4.14.2
 

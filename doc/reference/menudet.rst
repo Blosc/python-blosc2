@@ -31,13 +31,18 @@ See :doc:`dsl_syntax`, :doc:`menudet_accuracy`, and :doc:`save_load` for syntax,
 numerical rules, and deserialization policies. Menudet is not a general sandbox
 for arbitrary untrusted source or data.
 
+See :ref:`menudet-execution-info` in the Menudet guide for an example of
+overriding and inspecting a kernel's execution settings.
+
 Specifications
 --------------
 
-For the full language and format contracts, see miniexpr's specifications:
+For the full language, format, and grammar contracts, see miniexpr's canonical documentation:
 
-* `Menudet 0.1 language specification <https://github.com/Blosc/miniexpr/blob/6413c800984ff1b8c63953e336b3b8b245b1c3a5/doc/dsl-spec/0.1.md>`_
-* `Menudet 0.1 artifact specification <https://github.com/Blosc/miniexpr/blob/6413c800984ff1b8c63953e336b3b8b245b1c3a5/doc/dsl-spec/artifact-0.1.md>`_
+* `Menudet introduction & portability model <https://github.com/Blosc/miniexpr/blob/main/doc/menudet-intro.md>`_
+* `Menudet canonical syntax reference <https://github.com/Blosc/miniexpr/blob/main/doc/menudet-syntax.md>`_
+* `Menudet 0.1 language specification <https://github.com/Blosc/miniexpr/blob/main/doc/dsl-spec/0.1.md>`_
+* `Menudet 0.1 artifact specification <https://github.com/Blosc/miniexpr/blob/main/doc/dsl-spec/artifact-0.1.md>`_
 
 API
 ---

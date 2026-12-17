@@ -80,6 +80,13 @@ cdef extern from "blosc2.h":
         BLOSC2_SPECIAL_UNINIT
 
     ctypedef enum:
+        BLOSC_DOSHUFFLE
+        BLOSC_DOBITSHUFFLE
+        BLOSC_UDCODEC_FORMAT
+        BLOSC2_CHUNK_FLAGS
+        BLOSC2_CHUNK_FILTER_CODES
+
+    ctypedef enum:
         BLOSC2_VERSION_STRING
         BLOSC2_VERSION_REVISION
         BLOSC2_VERSION_DATE
@@ -267,6 +274,7 @@ cdef extern from "blosc2.h":
     void blosc2_free_ctx(blosc2_context * context) nogil
 
     int blosc2_set_maskout(blosc2_context *ctx, c_bool *maskout, int nblocks)
+    int blosc2_set_prefilter_full_write(blosc2_context *ctx, c_bool enabled) noexcept nogil
 
 
     int blosc2_compress(int clevel, int doshuffle, int32_t typesize,
@@ -573,6 +581,8 @@ cdef extern from "b2nd.h":
 
 # miniexpr C API declarations
 cdef extern from "miniexpr.h":
+    const char* ME_VERSION_STRING
+
     ctypedef enum me_dtype:
         ME_AUTO,
         ME_BOOL
@@ -715,6 +725,7 @@ ctypedef struct me_worker_s:
     void** owned_buffers
     int32_t* owned_capacities
     blosc2_context** decoders
+    const char* error  # first error of aux_miniexpr() in this worker, see _raise_miniexpr_error()
 
 ctypedef struct udf_udata:
     char* py_func
@@ -736,6 +747,7 @@ ctypedef struct me_udata:
     int64_t chunks_in_array[B2ND_MAX_DIM]
     int64_t blocks_in_chunk[B2ND_MAX_DIM]
     me_expr* miniexpr_handle
+    void* formula_grid_handle
     # Optional candidate-block bitmap (1-D arrays only).  When non-NULL, blocks
     # whose byte is 0 are skipped: the prefilter writes a zero (false) output
     # and returns without decompressing inputs or running miniexpr.  Indexed by
@@ -752,10 +764,16 @@ ctypedef struct mm_udata:
     int64_t blocks_strides[3][B2ND_MAX_DIM]
     int64_t el_strides[3][B2ND_MAX_DIM]
 
+cdef class _ArrayOwner:
+    cdef b2nd_array_t *array
+    cdef object source
+    cdef c_bool _is_view
+
 cdef class SChunk:
     cdef blosc2_schunk *schunk
     cdef c_bool _is_view
     cdef readonly object _handle_lock
+    cdef object _view_owner  # owns a view's memory: an NDArray's _ArrayOwner (see NDArray.__init__)
 
     cdef _remove_postfilter(self, func_name, _new_ctx)
     cdef _remove_prefilter(self, func_name, _new_ctx)
@@ -764,6 +782,7 @@ cdef class NDArray:
     cdef b2nd_array_t* array
     cdef c_bool _is_view
     cdef readonly object _handle_lock
+    cdef _ArrayOwner _owner
 
     cdef Py_ssize_t _classify_basic_key(self, tuple items, char *kinds, int64_t *ints,
                                         Py_ssize_t *starts, Py_ssize_t *stops,
@@ -778,6 +797,7 @@ cdef class NDArray:
                          int64_t *buffershape_, int64_t buffersize, c_bool into) except? -9999
     cdef c_bool _box_layout(self, np.ndarray out, const c_bool *int_dims,
                             int64_t *buffershape_, int64_t *buffersize)
+    cdef _check_oindex_buffer(self, arr, key, str role)
     cdef udf_udata *_fill_udf_udata(self, func_id, inputs)
     cdef me_udata *_fill_me_udata(self, inputs, fp_accuracy, aux_reduc, jit=*)
     cdef mm_udata *_fill_mm_udata(self, inputs)
