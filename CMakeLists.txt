@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired next-major constructor branch; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 109de7daadf00e4f165211cdcd09fb407e10da41)
+set(BLOSC2_BUNDLED_VERSION b4ef1e7bf45f304d44e5b817e4e3e49f69d1903b)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
