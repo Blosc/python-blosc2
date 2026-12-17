@@ -7,12 +7,13 @@
 
 import asyncio
 
-import httpx
 import numpy as np
 import pytest
 
 import blosc2
 from blosc2 import c2array as c2array_mod
+
+httpx = pytest.importorskip("httpx")
 
 
 class _FakeResponse:

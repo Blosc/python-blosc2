@@ -22,8 +22,8 @@ import pytest
 import blosc2
 
 # Ids that no other test registers: registering is global and lasts for the whole process
-CODEC_ID = 170
-FILTER_ID = 171
+CODEC_ID = 172
+FILTER_ID = 173
 
 N = 1000  # items per chunk
 DTYPE = np.dtype(np.int32)

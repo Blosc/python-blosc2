@@ -139,6 +139,40 @@ def strip_header_pragmas(source):
     return "".join(lines[index:])
 
 
+def _find_recipe_header_colon(source):
+    """Return the token for the closing colon of the leading ``def`` header."""
+    from .menudet_kernel import MenudetError
+
+    lparen = rparen = colon = None
+    depth = 0
+    seen_def = False
+    for tok in tokenize.generate_tokens(StringIO(source).readline):
+        if not seen_def:
+            if tok.type in (tokenize.ENCODING, tokenize.COMMENT, tokenize.NL):
+                continue
+            if tok.type == tokenize.NAME and tok.string == "def":
+                seen_def = True
+                continue
+            raise MenudetError("Recipe must contain one function", status="invalid_source")
+        if lparen is None:
+            if tok.type == tokenize.OP and tok.string == "(":
+                lparen = tok
+                depth = 1
+            continue
+        if tok.type == tokenize.OP and tok.string == "(":
+            depth += 1
+        elif tok.type == tokenize.OP and tok.string == ")":
+            depth -= 1
+            if depth == 0:
+                rparen = tok
+        elif rparen is not None and tok.type == tokenize.OP and tok.string == ":":
+            colon = tok
+            break
+    if not seen_def or lparen is None or rparen is None or colon is None:
+        raise MenudetError("Invalid source syntax", status="invalid_source")
+    return colon
+
+
 def _parse_recipe_header(source):
     """Parse only the portable def header so native DSL bodies like `!x` stay intact."""
     from .menudet_kernel import MenudetError
@@ -146,36 +180,7 @@ def _parse_recipe_header(source):
     if type(source) is not str or "\0" in source or len(source.encode("utf-8")) > 1024**2:
         raise MenudetError("Invalid source text", status="invalid_source")
     try:
-        tokens = tokenize.generate_tokens(StringIO(source).readline)
-        lparen = rparen = colon = None
-        depth = 0
-        seen_def = False
-        for tok in tokens:
-            if not seen_def:
-                if tok.type in (tokenize.ENCODING, tokenize.COMMENT, tokenize.NL):
-                    continue
-                if tok.type == tokenize.NAME and tok.string == "def":
-                    seen_def = True
-                    continue
-                raise MenudetError("Recipe must contain one function", status="invalid_source")
-            if lparen is None:
-                if tok.type == tokenize.OP and tok.string == "(":
-                    lparen = tok
-                    depth = 1
-                continue
-            if tok.type == tokenize.OP and tok.string == "(":
-                depth += 1
-                continue
-            if tok.type == tokenize.OP and tok.string == ")":
-                depth -= 1
-                if depth == 0:
-                    rparen = tok
-                continue
-            if rparen is not None and tok.type == tokenize.OP and tok.string == ":":
-                colon = tok
-                break
-        if not seen_def or lparen is None or rparen is None or colon is None:
-            raise MenudetError("Invalid source syntax", status="invalid_source")
+        colon = _find_recipe_header_colon(source)
         lines = source.splitlines(keepends=True)
         header = "".join(lines[: colon.end[0] - 1]) + lines[colon.end[0] - 1][: colon.end[1]]
         tree = ast.parse(header + "\n    pass\n")

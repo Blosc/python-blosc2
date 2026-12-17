@@ -10,7 +10,7 @@ import blosc2
 def test_chunk_traffic_counts_responses_not_fragments(outcome):
     from types import SimpleNamespace
 
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     from blosc2.proxy_source import Traffic
 
@@ -195,7 +195,7 @@ def test_download_publish_race_and_cancellation(file_source, tmp_path):
 def test_corrupt_chunk_rejected_before_decompression(file_source, monkeypatch):
     import struct
 
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     base, _, _ = file_source
     with blosc2.open(base + "@public/README.md", cache_policy=blosc2.CachePolicy.NONE) as file:
@@ -225,7 +225,7 @@ def test_budget_eviction_and_refresh(file_source):
 
 
 def test_response_bounds_and_auth_isolation(file_source, monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     base, _, stats = file_source
     calls = []

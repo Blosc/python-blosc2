@@ -2,10 +2,11 @@
 
 import threading
 
-import httpx
 import pytest
 from test_remote_caterva2 import caterva2_source  # noqa: F401
 from tui_wait import wait_until
+
+httpx = pytest.importorskip("httpx")
 
 
 @pytest.mark.tui

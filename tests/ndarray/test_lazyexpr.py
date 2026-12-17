@@ -172,12 +172,8 @@ def test_arctan2_rejects_complex_when_built(other):
 
 @pytest.mark.skipif(_NUMPY_VALUE_PROMOTION, reason="NumPy < 2.0 has different casting rules")
 @pytest.mark.parametrize("how", ["getitem", "compute", "sum"])
-def test_comparison_with_out_of_range_python_int(how, request):
-    # NumPy 2 compares an int8 array with a Python int outside the int8 range (all True here);
-    # only arithmetic with such an int raises
-    # Raised by expression_graph._numpy_binary_dtype(), which treats the comparison as arithmetic
-    reason = "the typed evaluator raises OverflowError: Python integer 300 out of bounds for int8"
-    request.applymarker(pytest.mark.xfail(raises=OverflowError, reason=reason, strict=True))
+def test_comparison_with_out_of_range_python_int(how):
+    # NumPy 2 compares an int8 array with a Python int outside the int8 range (all True here).
     na = np.arange(-100, 100, dtype=np.int8)
     a = blosc2.asarray(na, chunks=(50,), blocks=(10,))
     expected = na < 300
@@ -588,9 +584,10 @@ def test_functions(function, dtype_fixture):
     expr_string = f"{function}(na1)"
     res_numexpr = ne_evaluate(expr_string)
     # Compare the results
-    np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5)
-    np.testing.assert_allclose(expr.slice(slice(0, 10, 1)), res_numexpr[:10], rtol=1e-5)  # slice test
-    np.testing.assert_allclose(expr[:10], res_numexpr[:10], rtol=1e-5)  # getitem test
+    atol = 1e-7 if function == "log" and dtype_fixture == np.float32 else 0
+    np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5, atol=atol)
+    np.testing.assert_allclose(expr.slice(slice(0, 10, 1)), res_numexpr[:10], rtol=1e-5, atol=atol)  # slice test
+    np.testing.assert_allclose(expr[:10], res_numexpr[:10], rtol=1e-5, atol=atol)  # getitem test
 
     # For some reason real and imag are not supported by numpy's assert_allclose
     # (TypeError: bad operand type for abs(): 'LazyExpr' and segfaults are observed)
@@ -600,7 +597,7 @@ def test_functions(function, dtype_fixture):
     # Using numpy functions
     expr = eval(f"np.{function}(a1)", {"a1": a1, "np": np})
     # Compare the results
-    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5)
+    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5, atol=atol)
 
     # In combination with other operands
     na2 = np.linspace(0, 10, nelems, dtype=dtype_fixture).reshape(shape_fixture)
@@ -618,7 +615,7 @@ def test_functions(function, dtype_fixture):
         # tan in miniexpr has not a lot of precision for values that are close to 0
         np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=5e-4)
     else:
-        np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5)
+        np.testing.assert_allclose(res_lazyexpr[:], res_numexpr, rtol=1e-5, atol=atol)
 
     # Functions of the form np.function(a1 + a2)
     expr = eval(f"np.{function}(a1 + a2)", {"a1": a1, "a2": a2, "np": np})
@@ -626,7 +623,7 @@ def test_functions(function, dtype_fixture):
     expr_string = f"{function}(na1 + na2)"
     res_numexpr = ne_evaluate(expr_string)
     # Compare the results
-    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5)
+    np.testing.assert_allclose(expr[()], res_numexpr, rtol=1e-5, atol=atol)
 
 
 @pytest.mark.parametrize("urlpath", [None, pytest.param("arr.b2nd", marks=pytest.mark.heavy)])

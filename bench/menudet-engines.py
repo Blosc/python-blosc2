@@ -2,8 +2,7 @@
 
 A single human-readable table reports warm medians for the same expression
 evaluated by NumPy, numexpr, both LazyExpr output paths, blosc2.evaluate and a Menudet kernel -- on
-resident NumPy operands and on compressed Blosc2 operands (built with their
-respective ``arange`` constructors). The fastest figure of every row is highlighted in green.
+resident NumPy operands and on compressed Blosc2 operands built from the same ramp values. The fastest figure of every row is highlighted in green.
 
 For Blosc2 operands, NumPy and numexpr must first materialize (decompress) the
 inputs, and that cost is included in their timings. Blosc2-output rows exercise
@@ -15,7 +14,7 @@ output allocation are timed, and no result buffer is reused. The evaluate column
 always returns NumPy output for elementwise expressions, as do NumPy, numexpr
 and LazyExpr-NumPy. LazyExpr always returns Blosc2 output. Menudet returns Blosc2
 output for Blosc2 inputs and NumPy output for NumPy inputs. ``--codec`` and
-``--clevel`` configure compressed inputs and outputs (defaults: zstd, 5).
+``--clevel`` configure compressed inputs and outputs (defaults: blosclz, 5; filters: SHUFFLE then BYTEDELTA).
 Blosc2 outputs use the input chunk/block layout for Blosc2 inputs.
 Engines with unsupported dtypes or different numerical results are reported as N/A.
 Floating-point arrays use rtol=atol=4*eps of the reference's real dtype;
@@ -48,7 +47,8 @@ Usage::
     python bench/menudet-engines.py --expr "x * y + z"
 
 ``--expr`` defaults to ``x + (y - 1)`` and can use operands x, y and z,
-constructed as arange(size), arange(1, size + 1) and arange(2, size + 2).
+starting at 0, 1 and 2, respectively. Floating operands use linspace over a unit interval;
+integer operands use arange with step 1.
 NumPy function names such as sin and sqrt are available without a prefix.
 
 ``--jit tcc|cc`` selects miniexpr's JIT compiler backend. With ``cc``, the
@@ -145,23 +145,24 @@ def menudet_author(expression, reduc=None):
     return MENUDET_AUTHORS[key]
 
 
+def benchmark_cparams(codec=blosc2.Codec.BLOSCLZ, clevel=5):
+    return blosc2.CParams(codec=codec, clevel=clevel, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA])
+
+
 def build_operands(size, kind, dtype="float64", cparams=None, expression=EXPRESSION):
     """Return the used operands and NumPy reference result for one storage kind."""
     names = operand_names(expression)
     offsets = {"x": 0, "y": 1, "z": 2}
-    resident = {name: np.arange(offsets[name], size + offsets[name], dtype=dtype) for name in names}
+    if np.dtype(dtype).kind == "f":
+        resident = {name: np.linspace(offsets[name], offsets[name] + 1, size, dtype=dtype) for name in names}
+    else:
+        resident = {name: np.arange(offsets[name], offsets[name] + size, dtype=dtype) for name in names}
     expected = numpy_expression(expression, resident)
     if kind == "numpy":
         return resident, expected
     layout = {} if size <= 1_000_000 else {"chunks": (1_000_000,), "blocks": (15625,)}
-    cparams = blosc2.CParams(codec=blosc2.Codec.ZSTD, clevel=5) if cparams is None else cparams
-    if size == 1:
-        # The DSL-backed Blosc2 constructor rejects scalar-like domains.
-        return {name: blosc2.asarray(value, cparams=cparams) for name, value in resident.items()}, expected
-    inputs = {
-        name: blosc2.arange(offsets[name], size + offsets[name], dtype=dtype, cparams=cparams, **layout)
-        for name in names
-    }
+    cparams = benchmark_cparams() if cparams is None else cparams
+    inputs = {name: blosc2.asarray(value, cparams=cparams, **layout) for name, value in resident.items()}
     return inputs, expected
 
 
@@ -251,9 +252,7 @@ def make_engines(  # noqa: C901 -- explicit engine routes
         }
     with blosc2.jit_options(**execution):
         menudet = menudet_author(expression)(**inputs) if selected in (None, "Menudet") else None
-    output_options = {
-        "cparams": blosc2.CParams(codec=blosc2.Codec.ZSTD, clevel=5) if cparams is None else cparams
-    }
+    output_options = {"cparams": benchmark_cparams() if cparams is None else cparams}
     if kind == "blosc2":
         first = next(iter(inputs.values()))
         output_options.update(chunks=first.chunks, blocks=first.blocks)
@@ -496,8 +495,8 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
         "--codec",
         type=str.lower,
         choices=tuple(codec.name.lower() for codec in blosc2.Codec),
-        default="zstd",
-        help="codec for Blosc2 inputs and outputs (default: zstd)",
+        default="blosclz",
+        help="codec for Blosc2 inputs and outputs (default: blosclz)",
     )
     parser.add_argument(
         "--clevel", type=int, choices=range(10), default=5, help="compression level (default: 5)"
@@ -559,7 +558,7 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
     blosc2.set_nthreads(args.threads)
     ne.set_num_threads(args.threads)
     kinds = ("numpy", "blosc2") if args.operands == "both" else (args.operands,)
-    cparams = blosc2.CParams(codec=blosc2.Codec[args.codec.upper()], clevel=args.clevel)
+    cparams = benchmark_cparams(blosc2.Codec[args.codec.upper()], args.clevel)
 
     expression = f"{args.reduc}({args.expr})" if args.reduc else args.expr
     print(f"Expression: {expression}")
@@ -573,7 +572,7 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
         f"blosc2 {blosc2.__version__} | numpy {np.__version__} | numexpr {ne.__version__}"
         f" | dtype {args.dtype} | threads {args.threads} | samples {args.samples}"
     )
-    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel}")
+    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel} | SHUFFLE then BYTEDELTA")
     print(f"Miniexpr JIT backend request: {os.environ.get('ME_DSL_JIT_COMPILER', 'runtime default')}")
     print(f"Miniexpr math backend request: {args.math_backend or 'runtime default'}")
     print()

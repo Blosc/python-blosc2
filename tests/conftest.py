@@ -13,13 +13,79 @@ import threading
 import time
 import traceback
 
-import httpx
 import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
 
-_NETWORK_ERRORS = (httpx.HTTPError,)
+
+def typed_graph_route(compatibility_route, *, storage=False):
+    """Assert the current owner while retaining adapter-only qualification."""
+    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
+        return "c-blosc2-typed-storage" if storage else "c-blosc2-typed-resident"
+    return compatibility_route
+
+
+def admitted_tasks(requested):
+    """Expected job count for a requested worker count.
+
+    Only Windows serializes the resident and storage job admission; WASM keeps
+    the logical job count while running each job inline.
+    """
+    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
+    return 1 if sys.platform == "win32" and typed else requested
+
+
+# Storage reports reuse the same admitted count; the name documents intent.
+admitted_storage_tasks = admitted_tasks
+
+
+def check_tasks(report, requested):
+    """Assert the admitted task count, allowing WASM to collapse caller routes.
+
+    The ordinary lazy-expression caller may admit a single whole-domain task on
+    WASM; explicit schedules keep the logical count.
+    """
+    value = report["tasks"]
+    expected = admitted_tasks(requested)
+    if blosc2.IS_WASM:
+        assert 1 <= value <= expected, (value, expected)
+    else:
+        assert value == expected, (value, expected)
+
+
+# WASM/Pyodide lacks an observable FP environment, worker threads, and the
+# compressed prefilter sink.  Tests for those capabilities keep running on
+# native platforms and state the missing capability where they are skipped.
+requires_fp_observation = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM cannot observe floating-point exception flags"
+)
+requires_parallel_threads = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM runtime cannot start parallel worker threads"
+)
+requires_compressed_prefilter_sink = pytest.mark.skipif(
+    blosc2.IS_WASM, reason="WASM has no compressed prefilter sink"
+)
+
+
+def jit_available():
+    """Whether this platform exposes a usable native JIT backend."""
+    plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True)
+    return bool(plan.info().get("has_jit"))
+
+
+requires_jit = pytest.mark.skipif(
+    not jit_available(), reason="No JIT backend is available for this platform"
+)
+
+
+_NETWORK_ERRORS = ()
+try:
+    import httpx
+except ImportError:
+    pass
+else:
+    _NETWORK_ERRORS += (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound
 except ImportError:
@@ -36,6 +102,13 @@ else:
 # the thread count bounded.
 _GC_COLLECT_INTERVAL = 500  # collect every N tests
 _test_counter = 0
+
+
+@pytest.fixture
+def legacy_graph_adapter():
+    """Differential references run only in the adapter-on qualification job."""
+    if not getattr(blosc2.blosc2_ext, "menudet_legacy_adapter_available", lambda: False)():
+        pytest.skip("Requires the legacy graph comparison adapter")
 
 
 def pytest_addoption(parser):

@@ -22,7 +22,7 @@ def normalize(raw, kernel=None, default_route=None):
         "normalization_bytes": raw.get("normalization_bytes"),
         "gather_bytes": raw.get("gathered_bytes"),
         "report_scope": "whole-operation"
-        if raw.get("route", default_route) in ("menudet-prefilter", "authored-flat")
+        if raw.get("route", default_route) in ("menudet-prefilter", "authored-flat", "c-blosc2-typed-storage")
         else "unavailable",
         "raw": raw,
     }
