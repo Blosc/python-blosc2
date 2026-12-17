@@ -16,6 +16,23 @@ import blosc2
 from blosc2.core import cache_directory_name, mkstemp_for_replace
 from blosc2.msgpack_utils import msgpack_packb
 
+_CACHE_PATH_SAFE_BYTES = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789-_")
+_CACHE_PATH_DEVICE_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _cache_payload_name(key):
+    """Encode a logical key into a case-insensitive-filesystem-safe path."""
+    encoded_parts = []
+    for part in key.split("/"):
+        raw = part.encode("utf-8")
+        encoded = "".join(chr(byte) if byte in _CACHE_PATH_SAFE_BYTES else f"%{byte:02x}" for byte in raw)
+        if encoded.lower() in _CACHE_PATH_DEVICE_NAMES:
+            encoded = f"%{ord(encoded[0]):02x}" + encoded[1:]
+        encoded_parts.append(encoded)
+    return "/".join(encoded_parts)
+
 
 def validate_generation(generation):
     if (
@@ -159,7 +176,7 @@ class StoreDiskCache:
         validate_generation(generation)
         RemoteDiscovery._validate(key)
         b2d_path = self.path / f"{generation}.b2d"
-        leaf_path = b2d_path / f"{key}.b2nd"
+        leaf_path = b2d_path / f"{_cache_payload_name(key)}.b2nd"
         leaf_path.parent.mkdir(parents=True, exist_ok=True)
         return leaf_path
 
@@ -168,7 +185,7 @@ class StoreDiskCache:
 
         validate_generation(generation)
         RemoteDiscovery._validate(key)
-        path = self.path / f"{generation}.b2d" / f"{key}.b2b.cache"
+        path = self.path / f"{generation}.b2d" / f"{_cache_payload_name(key)}.b2b.cache"
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 

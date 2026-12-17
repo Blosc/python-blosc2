@@ -238,6 +238,7 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
         result = cls.__new__(cls)
         result._closed = True
         result._view_owner = None
+        result._replace_mode = None
         result.init_from_buffer(source)
         result.localpath = None
         result.subtree_path = ""
@@ -574,7 +575,7 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
             if self._view_owner is None:
                 self._closed = True
                 if (
-                    self._replace_mode is not None
+                    getattr(self, "_replace_mode", None) is not None
                     and self.localpath is not None
                     and os.path.isfile(self.localpath)
                 ):

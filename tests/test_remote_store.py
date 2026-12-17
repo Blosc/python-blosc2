@@ -1458,6 +1458,20 @@ def test_cache_payload_path_rejects_unsafe_keys(tmp_path, key):
         cache.close()
 
 
+def test_cache_payload_paths_are_case_safe(tmp_path):
+    from blosc2.remote_store_cache import StoreDiskCache
+
+    cache = StoreDiskCache(tmp_path, {"urlpath": "https://example.com/data.b2z"})
+    try:
+        upper = cache.payload_path("a" * 32, "region/Case-value")
+        lower = cache.payload_path("a" * 32, "region/case-value")
+        assert str(upper).casefold() != str(lower).casefold()
+        assert upper.name.endswith(".b2nd")
+        assert lower.name.endswith(".b2nd")
+    finally:
+        cache.close()
+
+
 def test_save_and_reopen_immutable_and_mutable(hierarchy, tmp_path):
     import hashlib
 
