@@ -1595,13 +1595,22 @@ class DictStorePython(DictStoreBase):
         #     with open(self._estore.urlpath, "wb") as f:
         #         f.write(cframe)
 
-        if self.is_zip_store and self.mode in ("w", "a"):
-            # Serialize to b2z file.
-            self.to_b2z(overwrite=True)
+        try:
+            if self.is_zip_store and self.mode in ("w", "a"):
+                # Serialize to b2z file.
+                self.to_b2z(overwrite=True)
+        finally:
+            # Release the inner EmbedStore's SChunk before removing its backing
+            # files; Windows refuses to delete or rename files with open handles.
+            self._release_embed_store()
+            # Clean up temporary directory if we created it
+            if self._temp_dir_obj is not None:
+                self._temp_dir_obj.cleanup()
 
-        # Clean up temporary directory if we created it
-        if self._temp_dir_obj is not None:
-            self._temp_dir_obj.cleanup()
+    def _release_embed_store(self) -> None:
+        estore = getattr(self, "_estore", None)
+        if estore is not None:
+            estore._release()
 
     def discard(self) -> None:
         """Clean up resources *without* repacking the .b2z file.
@@ -1613,6 +1622,7 @@ class DictStorePython(DictStoreBase):
         if self._closed:
             return
         self._closed = True
+        self._release_embed_store()
         if self._temp_dir_obj is not None:
             self._temp_dir_obj.cleanup()
 

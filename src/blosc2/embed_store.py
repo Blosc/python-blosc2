@@ -20,7 +20,7 @@ import copy
 import dataclasses
 import os
 import struct
-from collections.abc import Callable, Iterator, KeysView, Mapping
+from collections.abc import Iterator, KeysView, Mapping
 from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Any
 
@@ -55,8 +55,7 @@ class EmbedStorePythonBackend:
         """Initialize EmbedStore."""
         _serialize_version = kwargs.pop("_serialize_version", 1)
         self._with_context = False
-        self._embed_map_saver: Callable[[], None]
-        self._embed_map_loader: Callable[[], None]
+        self._map_version = 1
         # `_serialize_version` selects the format of a store being *written*; when opening an
         # existing one, its own `b2embed` metalayer is authoritative (see _detect_serialize_version).
         self._set_serialize_version(_serialize_version)
@@ -344,13 +343,11 @@ class EmbedStorePythonBackend:
             yield key, self[key]
 
     def _set_serialize_version(self, version: int) -> None:
-        """Point the map saver/loader at the given serialization format (1 or 2)."""
-        if version == 2:
-            self._embed_map_saver = self._embed_map_saver_v2
-            self._embed_map_loader = self._embed_map_loader_v2
-        else:
-            self._embed_map_saver = self._embed_map_saver_v1
-            self._embed_map_loader = self._embed_map_loader_v1
+        """Select the map serialization format (1 or 2)."""
+        # Store an integer rather than a bound method: keeping a bound method on
+        # self would create a reference cycle and defer closing the backing
+        # SChunk (and its file handle or mmap) until cyclic GC runs.
+        self._map_version = 2 if version == 2 else 1
 
     def _detect_serialize_version(self) -> None:
         """Adopt the serialization format recorded in the store's own ``b2embed`` metalayer.
@@ -390,7 +387,10 @@ class EmbedStorePythonBackend:
         self._store.vlmeta.set_vlmeta("estore_metadata", buf, **cparams)
 
     def _save_metadata(self) -> None:
-        self._embed_map_saver()
+        if self._map_version == 2:
+            self._embed_map_saver_v2()
+        else:
+            self._embed_map_saver_v1()
         self._meta_tick = self._backing_schunk.change_tick
 
     def _embed_map_loader_v1(self):
@@ -426,8 +426,16 @@ class EmbedStorePythonBackend:
 
     def _load_metadata(self) -> None:
         """Load embed store map from vlmeta."""
-        self._embed_map_loader()
+        if self._map_version == 2:
+            self._embed_map_loader_v2()
+        else:
+            self._embed_map_loader_v1()
         self._meta_tick = self._backing_schunk.change_tick
+
+    def _release(self) -> None:
+        """Drop the backing SChunk so open file handles and mmaps are closed."""
+        if hasattr(self, "_store"):
+            self._store = None
 
     def to_cframe(self) -> bytes:
         """Serialize embed store to CFrame format."""

@@ -6,6 +6,7 @@
 #######################################################################
 
 import os
+import weakref
 
 import numpy as np
 import pytest
@@ -284,6 +285,26 @@ def test_mmap_mode_read_access(cleanup_files, populate_nodes):
         path, mode="r", mmap_mode="r", _c_api=c_api, _serialize_version=serialize_version
     )
     assert np.array_equal(estore_read["/node1"][5:11], np.arange(5, 11))
+
+
+def test_python_backends_release_backing_handles(tmp_path):
+    """Python stores must not defer closing file handles to cyclic GC.
+
+    Leaving a bound method on self created a reference cycle that kept read
+    mmaps open on Windows, making teardown fail with WinError 32.
+    """
+    embed_path = str(tmp_path / "cycle.b2e")
+    store = blosc2.EmbedStore(embed_path, mode="w", _c_api=False)
+    store_ref = weakref.ref(store)
+    store["/array"] = np.arange(3)
+    del store
+    assert store_ref() is None
+
+    dict_path = str(tmp_path / "cycle.b2z")
+    store = blosc2.DictStore(dict_path, mode="w", _c_api=False)
+    store["/array"] = np.arange(3)
+    store.close()
+    assert store._estore._store is None
 
 
 def test_mmap_mode_validation(populate_nodes):
