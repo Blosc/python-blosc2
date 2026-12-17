@@ -11,6 +11,7 @@ import abc
 import dataclasses
 import os
 import shutil
+import stat
 import tempfile
 
 import blosc2
@@ -61,6 +62,7 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
     ):
         self._closed = True
         self._view_owner = None
+        self._replace_mode = None
         if mode not in ("r", "w", "a"):
             raise ValueError("mode must be 'r', 'w', or 'a'")
         if mmap_mode not in (None, "r"):
@@ -96,6 +98,8 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
                 super().set_threshold(-1 if threshold is None else threshold)
         else:
             if mode == "w" and self.localpath is not None and os.path.lexists(self.localpath):
+                if os.path.isfile(self.localpath):
+                    self._replace_mode = stat.S_IMODE(os.stat(self.localpath).st_mode)
                 self._remove_path(self.localpath)
             super().init_new(self.localpath, storage, cparams, dparams, threshold)
         self.storage = (
@@ -494,6 +498,11 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
                 raise ValueError("The owner is already in that format")
         if os.path.lexists(destination) and not overwrite:
             raise FileExistsError(destination)
+        target_mode = (
+            stat.S_IMODE(os.stat(destination).st_mode)
+            if os.path.isfile(destination) and not os.path.islink(destination)
+            else None
+        )
         staging = tempfile.mkdtemp(prefix=".tmp-tree-", suffix=suffix, dir=os.path.dirname(destination))
         os.rmdir(staging)
         try:
@@ -510,6 +519,8 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
                         super(TreeStore, exported).remove(key)
                         with self[key] as linked:
                             exported[key] = linked
+            if target_mode is not None:
+                os.chmod(staging, target_mode)
             if os.path.lexists(destination) and (suffix == ".b2d" or os.path.isdir(destination)):
                 self._remove_path(destination)
             os.replace(staging, destination)
@@ -562,6 +573,12 @@ class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
             super().close()
             if self._view_owner is None:
                 self._closed = True
+                if (
+                    self._replace_mode is not None
+                    and self.localpath is not None
+                    and os.path.isfile(self.localpath)
+                ):
+                    os.chmod(self.localpath, self._replace_mode)
 
     def __enter__(self):
         self._ensure_open()

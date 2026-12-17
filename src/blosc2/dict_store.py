@@ -12,6 +12,7 @@ import contextlib
 import math
 import os
 import shutil
+import stat
 import tempfile
 import warnings
 import zipfile
@@ -277,6 +278,11 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
             raise ValueError("Cannot call to_b2z() on a .b2z store; it is already in that format")
         if os.path.exists(b2z_path) and not overwrite:
             raise FileExistsError(f"'{b2z_path}' already exists. Use overwrite=True to overwrite.")
+        target_mode = (
+            stat.S_IMODE(os.stat(b2z_path).st_mode)
+            if os.path.isfile(b2z_path) and not os.path.islink(b2z_path)
+            else None
+        )
 
         # Build beside the target and move it into place: the C writer refuses an
         # existing destination, and a rename keeps concurrent readers on a whole
@@ -287,6 +293,8 @@ class DictStoreC(DictStoreBase, blosc2.stores_ext.DictStore):
         os.remove(tmp_path)  # the C writer refuses an existing destination
         try:
             super().to_b2z(tmp_path)
+            if target_mode is not None:
+                os.chmod(tmp_path, target_mode)
             os.replace(tmp_path, b2z_path)
         except BaseException:
             with contextlib.suppress(OSError):

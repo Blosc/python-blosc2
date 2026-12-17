@@ -6092,6 +6092,7 @@ def register_codec(codec_name, id, encoder=None, decoder=None, version=1):
         _check_blosc_nthreads()
 
     cdef blosc2_codec codec
+    memset(&codec, 0, sizeof(codec))
     codec.compcode = id
     codec.version = version
     codec.complib = id
