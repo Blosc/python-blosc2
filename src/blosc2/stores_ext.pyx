@@ -614,15 +614,6 @@ cdef class EmbedStore:
     def flush(self):
         self._require_writable()
         check_no_error( blosc2_embed_store_flush(self.estore), f"Could not serialize metadata in EmbedStore" )
-        # Native flush writes the current index format even when opening a legacy store.
-        # Keep the fixed version metalayer consistent so both backends can reopen it.
-        if self.version() != BLOSC2_EMBED_STORE_DEFAULT_VERSION:
-            from blosc2.msgpack_utils import msgpack_packb
-            metadata = msgpack_packb({"version": BLOSC2_EMBED_STORE_DEFAULT_VERSION})
-            check_no_error(
-                blosc2_meta_update(self.estore.schunk, "b2embed", metadata, len(metadata)),
-                "Could not update the EmbedStore serialization version",
-            )
 
     def get_storage(self):
         backing = self.get_schunk()
