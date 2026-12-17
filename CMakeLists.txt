@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired next-major constructor branch; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 60fe4649e57ba8ca0f2285a6c5f10df436d2b3bf)
+set(BLOSC2_BUNDLED_VERSION afbdc24898036e93c776a71e906ada5e347d6e4d)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -70,9 +70,7 @@ add_custom_command(
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/pairwise_sum_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_array_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_artifact_bridge.h"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_bridge.h"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_stages_bridge.h"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec.pxi"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_kernel_pilot.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_graph_bridge.h"
   VERBATIM)
 
@@ -136,24 +134,20 @@ target_include_directories(stores_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/bl
 include(FetchContent)
 
 option(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE
-  "Use a single miniexpr core target in the bundled native C-Blosc2 build" ON)
+  "Use a single miniexpr core target in the bundled native C-Blosc2 build" OFF)
 if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
-  if(USE_SYSTEM_BLOSC2 OR DEFINED ENV{USE_SYSTEM_BLOSC2})
-    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE requires a bundled C-Blosc2 build")
+  if(USE_SYSTEM_BLOSC2 OR DEFINED ENV{USE_SYSTEM_BLOSC2} OR EMSCRIPTEN)
+    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE requires a native bundled C-Blosc2 build")
   endif()
   if(BLOSC2_MINIEXPR_ROOT)
     message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE cannot use a separate BLOSC2_MINIEXPR_ROOT")
   endif()
   set(BLOSC2_USE_PARENT_MINIEXPR ON)
-  if(EMSCRIPTEN)
-    set(MINIEXPR_INSTALL_CORE OFF)
-  else()
-    set(MINIEXPR_INSTALL_CORE ON)
-  endif()
-  set(BLOSC2_BUNDLED_VERSION 60fe4649e57ba8ca0f2285a6c5f10df436d2b3bf)
-  set(B2_MINIEXPR_REVISION 33fed866339c0ffe28a8c0a5675e2c8b5dc0b86c)
+  set(MINIEXPR_INSTALL_CORE ON)
+  set(BLOSC2_BUNDLED_VERSION 01afc5cad630df325903256651061c78a3fc9a36)
+  set(B2_MINIEXPR_REVISION a28332f788a6fce7e794e3603de2df187573f989)
 else()
-  message(FATAL_ERROR "Python-Blosc2 5.0 requires the shared C-Blosc2 core executor (B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON)")
+  set(B2_MINIEXPR_REVISION 9eb13499adae6abd2c4655f8d0a6c3690ff3f88c)
 endif()
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -161,6 +155,9 @@ set(MINIEXPR_BUILD_SHARED OFF CACHE BOOL "Build miniexpr shared library" FORCE)
 set(MINIEXPR_BUILD_TESTS OFF CACHE BOOL "Build miniexpr tests" FORCE)
 set(MINIEXPR_BUILD_EXAMPLES OFF CACHE BOOL "Build miniexpr examples" FORCE)
 set(MINIEXPR_BUILD_BENCH OFF CACHE BOOL "Build miniexpr benchmarks" FORCE)
+# Standard Python builds always retain the v1 reader and native schedulers.
+# Standalone miniexpr remains independently buildable without JSON.
+set(MINIEXPR_BUILD_ARTIFACT ON CACHE BOOL "Build Menudet compatibility and scheduler adapter" FORCE)
 # Keep miniexpr's and C-Blosc2's bundled files inside the blosc2 package.
 # Without this, their install rules use the default CMAKE_INSTALL_LIBDIR
 # ("lib"), which scikit-build places at site-packages/lib.
@@ -196,20 +193,45 @@ file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr.h" B2_MENUDET_VERSION
 if(NOT B2_MENUDET_VERSION)
   message(FATAL_ERROR "Python-Blosc2 requires Menudet 0.1 beta native sources. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
 endif()
+file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_artifact.h" B2_CORE_PREPARE_API
+  REGEX "^#define ME_ARTIFACT_DIRECT_PREPARE_VERSION 1")
+if(NOT B2_CORE_PREPARE_API)
+  message(FATAL_ERROR "Python-Blosc2 5.0 requires the miniexpr 1.0 direct preparation API. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
+endif()
+if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
+  file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_artifact.h" B2_CORE_BORROW_API
+    REGEX "^#define ME_ARTIFACT_BORROW_CORE_VERSION 1")
+  if(NOT B2_CORE_BORROW_API)
+    message(FATAL_ERROR "The C-Blosc2 scheduler pilot requires miniexpr's prepared-core borrow API")
+  endif()
+endif()
 file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_kernel.h" B2_CORE_API_VERSION
   REGEX "^#define ME_KERNEL_API_VERSION 1")
 if(NOT B2_CORE_API_VERSION)
   message(FATAL_ERROR "Python-Blosc2 5.0 requires the qualified miniexpr 1.0 core contract. Update FETCHCONTENT_SOURCE_DIR_MINIEXPR or use the bundled pin.")
 endif()
-file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_kernel.h" B2_CORE_FP_POLICY_API
-  REGEX "^#define ME_KERNEL_FP_POLICY_API 1")
-if(NOT B2_CORE_FP_POLICY_API)
-  message(FATAL_ERROR "Update MiniExpr: typed FP preparation policy API is required")
-endif()
 
-# blosc2_static below supplies miniexpr::core transitively; do not add a second
-# direct static archive reference.
-target_include_directories(blosc2_ext PRIVATE "${miniexpr_SOURCE_DIR}/src")
+# The adapter links the core transitively; avoid duplicate static archives.
+if(TARGET miniexpr_artifact)
+  target_link_libraries(blosc2_ext PRIVATE miniexpr_artifact)
+  target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_MENUDET_ARTIFACT=1)
+  file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_artifact.h" B2_ARRAY_SOURCE_DECLARATION
+    REGEX "^me_artifact_status me_artifact_eval_array_sources\\(")
+  if(B2_ARRAY_SOURCE_DECLARATION)
+    target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_ARRAY_SOURCES=1)
+  endif()
+  if(EXISTS "${miniexpr_SOURCE_DIR}/src/miniexpr_graph.h")
+    target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_NATIVE_GRAPH=1)
+    file(STRINGS "${miniexpr_SOURCE_DIR}/src/miniexpr_graph.h" B2_GRAPH_SOURCE_DECLARATION
+      REGEX "^me_graph_status me_graph_execute_sources\\(")
+    if(B2_GRAPH_SOURCE_DECLARATION AND B2_ARRAY_SOURCE_DECLARATION)
+      target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_GRAPH_SOURCES=1)
+    endif()
+  endif()
+  FetchContent_GetProperties(yyjson SOURCE_DIR B2_YYJSON_SOURCE_DIR)
+  install(FILES "${B2_YYJSON_SOURCE_DIR}/LICENSE"
+    DESTINATION ${SKBUILD_METADATA_DIR}/licenses/miniexpr RENAME LICENSE-YYJSON)
+endif()
 if(APPLE)
   target_link_libraries(blosc2_ext PRIVATE "-framework Accelerate")
 endif()
@@ -266,19 +288,8 @@ if(USE_SYSTEM_BLOSC2)
     target_link_libraries(blosc2_ext PRIVATE PkgConfig::Blosc2)
     target_link_libraries(stores_ext PRIVATE PkgConfig::Blosc2)
 else()
-    if(EMSCRIPTEN)
-        # Browser/Pyodide environments do not compile or link C consumers
-        # against C-Blosc2; avoid shipping duplicate static/shared libraries
-        # and headers inside the wasm32 wheel.
-        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
-        set(SHARED_LIB OFF CACHE BOOL "Build a shared library version of the blosc library.")
-        set(BLOSC_INSTALL OFF)
-    else()
-        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
-        set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
-        # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
-        set(BLOSC_INSTALL ON)
-    endif()
+    set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
+    set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
     set(BUILD_TESTS OFF CACHE BOOL "Build C-Blosc2 tests")
     set(BUILD_EXAMPLES OFF CACHE BOOL "Build C-Blosc2 examples")
     set(BUILD_BENCHMARKS OFF CACHE BOOL "Build C-Blosc2 benchmarks")
@@ -292,6 +303,8 @@ else()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     set(Blosc2_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/blosc2) # directory for cmake files
     set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
+    # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
+    set(BLOSC_INSTALL ON)
     include(FetchContent)
     FetchContent_Declare(blosc2
         GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
@@ -300,16 +313,8 @@ else()
     )
     FetchContent_MakeAvailable(blosc2)
     if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
-        if(NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h"
-           OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec_kernel.h")
-            message(FATAL_ERROR "Update C-Blosc2: public b2nd_exec.h and b2nd_exec_kernel.h are required when B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE is enabled")
-        endif()
-        file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h" B2_PUBLIC_EXEC_API
-            REGEX "^#define B2ND_EXEC_API_VERSION 1$")
-        if(NOT B2_PUBLIC_EXEC_API)
-            message(FATAL_ERROR "Update C-Blosc2: B2ND_EXEC_API_VERSION 1 public execution API is required")
-        endif()
-        target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_B2ND_EXEC)
+        target_include_directories(blosc2_ext PRIVATE "${blosc2_SOURCE_DIR}/blosc")
+        target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_B2ND_KERNEL_PILOT)
     endif()
     file(STRINGS "${blosc2_SOURCE_DIR}/include/blosc2.h" _blosc2_version_line
          REGEX "^#define[ \t]+BLOSC2_VERSION_STRING")
@@ -336,33 +341,32 @@ else()
     # target -- so drop VERSION and keep the two that are used:
     # libblosc2.<SOVERSION>, the SONAME a linked application loads, and the
     # bare name that -lblosc2 resolves.  Two copies instead of three.
-    if(NOT EMSCRIPTEN)
-        if(TARGET blosc2_shared)
-            set_property(TARGET blosc2_shared PROPERTY VERSION)
-        endif()
-
-        # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
-        # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
-        #  - it is declared after FetchContent_MakeAvailable(), so it runs after
-        #    C-Blosc2's own install rule;
-        #  - it uses install(CODE) rather than install(FILES), because the latter
-        #    goes through file(INSTALL), which skips the copy when source and
-        #    destination share a timestamp -- and both .pc files are generated
-        #    within the same second, so the upstream one would silently survive.
-        # The version is read from the bundled header rather than from
-        # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
-        install(CODE "
-            set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
-            configure_file(
-                \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
-                \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
-                @ONLY)
-        ")
+    if(TARGET blosc2_shared)
+        set_property(TARGET blosc2_shared PROPERTY VERSION)
     endif()
+
+    # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
+    # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
+    #  - it is declared after FetchContent_MakeAvailable(), so it runs after
+    #    C-Blosc2's own install rule;
+    #  - it uses install(CODE) rather than install(FILES), because the latter
+    #    goes through file(INSTALL), which skips the copy when source and
+    #    destination share a timestamp -- and both .pc files are generated
+    #    within the same second, so the upstream one would silently survive.
+    # The version is read from the bundled header rather than from
+    # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
+    install(CODE "
+        set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
+        configure_file(
+            \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
+            \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
+            @ONLY)
+    ")
 endif()
 
 if(UNIX)
   set_target_properties(blosc2_ext stores_ext PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path/lib,\$ORIGIN/lib>"
   )
 endif()

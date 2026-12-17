@@ -7,7 +7,6 @@ import pytest
 
 import blosc2
 from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
-from conftest import admitted_tasks
 
 lazy = importlib.import_module("blosc2.lazyexpr")
 native = importlib.import_module("blosc2.native_graph")
@@ -84,12 +83,13 @@ def test_parallel_resident_uses_current_thread_count(monkeypatch, automatic_nati
         monkeypatch.setattr(blosc2, "nthreads", threads)
         np.testing.assert_array_equal(expr[:], x + 1)
         assert expr._resident_native[2] is schedule
-        assert expr._native_execution_report["tasks"] == admitted_tasks(threads)
+        assert expr._native_execution_report["tasks"] == threads
 
 
 def test_large_checked_map_retains_general_dispatch():
     x = np.arange(300_000, dtype="int64")
     y = x.astype("uint64")
+    assert native.prepare_resident("x + y", {"x": x, "y": y}) is None
     actual = blosc2.evaluate("x + y", local_dict={"x": x, "y": y})
     assert actual.dtype == (x + y).dtype
     np.testing.assert_array_equal(actual, x + y)

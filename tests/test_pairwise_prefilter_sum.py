@@ -31,10 +31,9 @@ def test_pairwise_storage_and_thread_invariance(automatic_pairwise, dtype, mappe
     values[::3] *= 1e6
     expected = math.fsum(float(x) for x in (values + values if mapped else values))
     first_bits = None
-    cases = [(values, (1, 2, 8))]
-    for chunk, block, workers in ((1024, 256, (1, 2, 8)), (1000, 100, (2,)), (65, 5, (2,))):
-        cases.append((blosc2.asarray(values, chunks=(chunk,), blocks=(block,)), workers))
-    for arr, worker_counts in cases:
+    # Sweep workers on a fixed layout, then layouts with a fixed worker count.
+    for chunk, block, worker_counts in ((1024, 256, (1, 2, 8)), (1000, 100, (2,)), (65, 5, (2,))):
+        arr = blosc2.asarray(values, chunks=(chunk,), blocks=(block,))
         for threads in worker_counts:
             blosc2.set_nthreads(threads)
             expr = blosc2.lazyexpr("a + a" if mapped else "a", {"a": arr})
@@ -42,9 +41,7 @@ def test_pairwise_storage_and_thread_invariance(automatic_pairwise, dtype, mappe
             assert result.shape == ()
             assert result.dtype == np.dtype(dtype)
             report = expr._native_execution_report
-            assert report["requested_workers"] == threads
-            route = "c-blosc2-typed-resident" if arr is values else "c-blosc2-typed-storage"
-            assert report["route"] == route
+            assert report["route"] == "parallel-prefilter-pairwise-sum"
             assert report["summation"] == "fixed-pairwise"
             assert report["identity_map_skipped"] == (not mapped)
             assert report["input_materialization_bytes"] == 0
@@ -65,22 +62,24 @@ def test_pairwise_large_accumulator(automatic_pairwise):
         result = expr.sum(keepdims=keepdims)
         assert result.shape == ((1,) if keepdims else ())
         assert result == float(expected)
-        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+        assert expr._native_execution_report["route"] == "parallel-prefilter-pairwise-sum"
 
 
 def test_pairwise_execution_failure_never_replays(automatic_pairwise, monkeypatch):
     from blosc2 import native_graph
-    from blosc2.typed_graph import TypedGraphSchedule
 
     arr = blosc2.arange(10000, dtype="float64", chunks=(1000,), blocks=(100,))
+    original = blosc2.NDArray._execute_menudet_prefilter
 
     def fail(self, *args, **kwargs):
-        raise RuntimeError("pairwise execution probe")
+        if kwargs.get("pairwise_sum"):
+            raise RuntimeError("pairwise execution probe")
+        return original(self, *args, **kwargs)
 
     def no_legacy(*args, **kwargs):
         pytest.fail("Execution failures must not replay legacy reductions")
 
-    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", fail)
+    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", fail)
     monkeypatch.setattr(native_graph, "evaluate_graph_sources", no_legacy)
     with pytest.raises(RuntimeError, match="pairwise execution probe"):
         arr.sum()
@@ -98,7 +97,7 @@ def test_pairwise_merge_fp_flags(automatic_pairwise, invalid):
     result = expr.sum()
     assert np.isnan(result) if invalid else np.isinf(result)
     report = expr._native_execution_report
-    assert report["route"] == "c-blosc2-typed-storage"
+    assert report["route"] == "parallel-prefilter-pairwise-sum"
     assert report["identity_map_skipped"]
     if report["fp_supported"]:
         assert report["fp_flags"] & (1 if invalid else 4)

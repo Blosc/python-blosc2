@@ -34,10 +34,6 @@ class MenudetError(ValueError):
         super().__init__(f"{status}{location}: {message}")
 
 
-class _TypedGraphUnsupported(MenudetError, NotImplementedError):
-    """Typed admission rejection, retaining the public Menudet error contract."""
-
-
 # Native numeric byte orders key the common dtype descriptor without dtype.name.
 _NATIVE_DTYPE_NAMES = {
     np.dtype(name).str: name
@@ -690,7 +686,7 @@ class MenudetKernel:
     """
 
     @classmethod
-    def from_recipe(cls, recipe, input_dtypes, *, jit=None, _retain_recipe=True):
+    def from_recipe(cls, recipe, input_dtypes, *, jit=None):
         """Specialize a reusable recipe against caller-supplied input types."""
         from . import blosc2_ext, jit_config
         from .menudet_recipe import (
@@ -748,17 +744,12 @@ class MenudetKernel:
                 recipe["ndim"],
                 recipe["casting"],
                 mode,
-                recipe if _retain_recipe else None,
+                recipe,
             )
-            integer_powers = recipe.get("semantics", {}).get("integer_powers") == "multiply"
             if "math" in environment and options["math_backend"] is not None:
                 with jit_config.compute_options(math_backend=None):
-                    return blosc2_ext.MenudetArtifactHandle.prepare_source(
-                        *args, integer_powers=integer_powers
-                    )
-            return blosc2_ext.MenudetArtifactHandle.prepare_source(
-                *args, integer_powers=integer_powers
-            )
+                    return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
+            return blosc2_ext.MenudetArtifactHandle.prepare_source(*args)
 
         try:
             handle = load(preferred)
@@ -1095,23 +1086,6 @@ class MenudetKernel:
             fp_raise=15 if fp_errors == "raise" else 0,
         )
 
-    def _cblosc2_handle(self):
-        from . import blosc2_ext
-
-        if not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            return None
-        if getattr(self._handle, "_has_core_kernel", lambda: False)():
-            return self._handle
-        cached = getattr(self, "_cached_cblosc2_handle", None)
-        if cached is not None:
-            return cached or None
-        try:
-            cached = MenudetKernel.from_recipe(self.to_recipe(), self.input_dtypes, jit=self.has_jit)._handle
-        except (NotImplementedError, MenudetError, ValueError, TypeError):
-            cached = False
-        self._cached_cblosc2_handle = cached
-        return cached or None
-
     def evaluate_array(
         self,
         inputs,
@@ -1158,8 +1132,7 @@ class MenudetKernel:
             raise TypeError("axis entries must be integers")
         if type(tile_items) is not int or tile_items <= 0:
             raise ValueError("tile_items must be a positive integer")
-        handle = self._cblosc2_handle() or self._handle
-        values, report = handle.evaluate_array(
+        values, report = self._handle.evaluate_array(
             arrays, shape, reduction, axes, keepdims, dtype, initial, where, tile_items
         )
         return (values, report) if return_report else values

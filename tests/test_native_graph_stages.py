@@ -9,7 +9,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import orthogonal_cases, requires_jit
+from conftest import orthogonal_cases
 
 pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
@@ -170,8 +170,7 @@ def test_late_stage_status_recovery():
     with pytest.raises(blosc2.MenudetError) as failure:
         schedule.execute({"x": np.array([-1.0, 1.0, 4.0]), "y": np.ones(3)}, 1)
     if sys.platform == "emscripten":
-        msg = str(failure.value).lower()
-        assert "floating status unavailable" in msg or "fp observation unsupported" in msg
+        assert "floating status unavailable" in str(failure.value)
         result, _ = schedule.execute({"x": np.array([-1.0, 1.0, 4.0]), "y": np.ones(3)})
         np.testing.assert_array_equal(result, [np.nan, 4, 5])
     else:
@@ -239,7 +238,6 @@ def test_staged_dependency_validation(mutation):
         NativeGraph(document)
 
 
-@requires_jit
 def test_staged_map_export_and_required_jit():
     expression = "x - sum(x)"
     plan = NativeGraph.from_expression(expression, {"x": "float32"}, jit=True)

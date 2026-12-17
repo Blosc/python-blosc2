@@ -13,6 +13,8 @@ import os
 import tempfile
 import weakref
 
+import httpx
+
 import blosc2
 from blosc2.ctable import CTable
 from blosc2.ctable_storage import RemoteTableStorage
@@ -511,9 +513,6 @@ class RemoteCTable(RemoteObject, CTable):
 
     def _iter_caterva2_batches(self, start, stop, *, field=None):
         """Yield validated, bounded result frames in logical row order."""
-        from blosc2.c2array import _httpx
-
-        httpx = _httpx()
         expected = self.schema_dict()
         if field is not None:
             expected = self._caterva2_empty().select([field]).schema_dict()

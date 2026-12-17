@@ -108,7 +108,7 @@ def test_cli_service_override():
     ],
 )
 def test_service_metadata_displays_full_path(caterva2_source, target, relative, expected):  # noqa: F811
-    Console = pytest.importorskip("rich.console").Console
+    from rich.console import Console
 
     from blosc2.b2view.render import make_metadata_renderable
 

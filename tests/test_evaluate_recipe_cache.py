@@ -186,7 +186,7 @@ def test_prepared_numpy_plan_rebinds_and_invalidates(monkeypatch, automatic_nati
         native._native_plan_cache.clear()
         with blosc2.jit_options(jit=False):
             np.testing.assert_array_equal(expr[:], x.astype("float32") + (y.astype("float32") - 1))
-        assert expr._native_execution_report["backend"] == "menudet-interpreter"
+        assert calls
 
     with blosc2.jit_options(jit=True):
         assert hasattr(blosc2.lazyexpr("x + (y - 1)", {"x": x, "y": y}), "_prepared_native")

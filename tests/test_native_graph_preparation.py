@@ -558,7 +558,7 @@ def test_root_mask_initial_and_recovery():
     x = np.array([[4.0, -1], [9, -1]])
     policy = 0 if sys.platform == "emscripten" else 1
     if sys.platform == "emscripten":
-        with pytest.raises(blosc2.MenudetError, match=r"(?i)floating (status|exception reporting) (is )?unavailable"):
+        with pytest.raises(blosc2.MenudetError, match="floating status unavailable"):
             schedule.execute({"x": x, "mask": np.array([True, False])}, 1)
     result, report = schedule.execute({"x": x, "mask": np.array([True, False])}, policy)
     np.testing.assert_array_equal(result, [[4], [5]])
@@ -596,67 +596,6 @@ def test_native_text_frontend_and_json_equivalence():
     assert a.tobytes() == b.tobytes()
     np.testing.assert_array_equal(a, [8, 4, 2])
     assert not report["fp_flags"]
-
-
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires the C-Blosc2 typed executor",
-)
-def test_typed_resident_min_against_graph(automatic_native_runtime):
-    values = np.arange(37, dtype=np.int64)
-    with blosc2.expression_evaluation("safe"):
-        expr = blosc2.lazyexpr("min(x)", {"x": values})
-    for tile, index in [(8, 36), (8, 4), (50, 17)]:
-        values[:] = 2**62
-        values[index] = np.iinfo(np.int64).min
-        expected = expr.compute(_require_native=True, _native_tile_items=tile)
-        reference = expr._native_execution_report
-        result = expr.compute(jit=False, _native_tile_items=tile)
-        report = expr._native_execution_report
-        assert report["route"] == "c-blosc2-typed-resident"
-        assert result.dtype == expected.dtype
-        assert result.shape == expected.shape == ()
-        assert result.tobytes() == expected.tobytes()
-        assert result == values[index]
-        assert report["fp_flags"] == reference["fp_flags"] == 0
-        assert report["zero_copy_tiles"] == reference["zero_copy_tiles"] == (len(values) + tile - 1) // tile
-        assert report["input_materialization_bytes"] == report["temporary_bytes"] == 0
-    assert expr.compute(jit=False, initial=-1) == values.min()
-    with blosc2.expression_evaluation("safe"):
-        strided = blosc2.lazyexpr("min(x)", {"x": values[::2]})
-    assert strided.compute(jit=False) == values[::2].min()
-    report = strided._native_execution_report
-    assert report["route"] == "c-blosc2-typed-resident"
-    assert report["input_materialization_bytes"] == 0
-    assert report["gathered_bytes"] == values[::2].nbytes
-
-
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires the C-Blosc2 typed executor",
-)
-def test_typed_resident_map_min_against_graph(automatic_native_runtime):
-    values = np.array([2**63 - 1, -7, 1, -(2**63), 9], dtype=np.int64)
-    for expression in ("min(x + 1)", "min(x * -2)"):
-        with blosc2.expression_evaluation("safe"):
-            expr = blosc2.lazyexpr(expression, {"x": values})
-        for tile in (2, 8):
-            expected = expr.compute(_require_native=True, _native_tile_items=tile)
-            reference = expr._native_execution_report
-            actual = expr.compute(jit=False, _native_tile_items=tile)
-            report = expr._native_execution_report
-            assert report["route"] == "c-blosc2-typed-resident"
-            assert actual.dtype == expected.dtype == values.dtype
-            assert actual.shape == expected.shape == ()
-            assert actual.tobytes() == expected.tobytes()
-            assert report["evaluated_tiles"] == reference["evaluated_tiles"]
-            assert report["zero_copy_tiles"] == reference["zero_copy_tiles"]
-            assert report["temporary_bytes"] == reference["temporary_bytes"] == min(tile, len(values)) * 8
-            assert report["fp_flags"] == reference["fp_flags"] == 0
-            assert report["fp_supported"] == reference["fp_supported"]
-        values[:] = np.arange(len(values))
-        assert expr.compute(jit=False) == expr.compute(_require_native=True)
-        assert expr.compute(jit=False, initial=-100) == -100
 
 
 def test_explicit_conversion_budget_preflight():

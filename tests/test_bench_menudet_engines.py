@@ -163,11 +163,6 @@ def test_engine_results(engine_benchmark, size, kind, reduc):
         else:
             if name == "LazyExpr" or (kind == "blosc2" and name == "Menudet"):
                 assert isinstance(result, blosc2.NDArray), name
-                assert result.cparams.codec == blosc2.Codec.BLOSCLZ, name
-                assert [f for f in result.cparams.filters if f != blosc2.Filter.NOFILTER] == [
-                    blosc2.Filter.SHUFFLE,
-                    blosc2.Filter.BYTEDELTA,
-                ], name
                 assert result.cparams.clevel == 5, name
                 if kind == "blosc2":
                     assert result.chunks == inputs["x"].chunks, name
@@ -312,14 +307,12 @@ def test_math_backend_cli(engine_benchmark, monkeypatch, capsys, backend):
 
 @pytest.mark.parametrize("dtype", ["int16", "uint64", "float32"])
 @pytest.mark.parametrize("kind", ["numpy", "blosc2"])
-def test_ramp_operands_and_compression(engine_benchmark, dtype, kind):
+def test_arange_operands_and_compression(engine_benchmark, dtype, kind):
     cparams = blosc2.CParams(codec=blosc2.Codec.LZ4, clevel=3)
-    size = 257
+    # Cross a narrow-integer wrap boundary without relying on Python scalar casts.
+    size = 40003 if dtype == "int16" else 257
     inputs, expected = engine_benchmark["build_operands"](size, kind, dtype, cparams)
-    if dtype == "float32":
-        x, y = np.linspace(0, 1, size, dtype=dtype), np.linspace(1, 2, size, dtype=dtype)
-    else:
-        x, y = np.arange(size, dtype=dtype), np.arange(1, size + 1, dtype=dtype)
+    x, y = np.arange(size, dtype=dtype), np.arange(1, size + 1, dtype=dtype)
     for name, values in (("x", x), ("y", y)):
         operand = inputs[name]
         assert operand.dtype == np.dtype(dtype)
