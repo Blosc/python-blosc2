@@ -3890,6 +3890,7 @@ def _is_lossless(cparams: blosc2.CParams) -> bool:
 _CHUNK_ENCODING = (
     "codec",
     "codec_meta",
+    "second_codec",
     "clevel",
     "use_dict",
     "typesize",
@@ -4267,7 +4268,7 @@ class NDArray(blosc2_ext.NDArray, Operand):
                 : nthreads=..., blocksize=80, splitmode=<SplitMode.AUTO_SPLIT: 3>,
                 : filters=[<Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>,
                 : <Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>, <Filter.SHUFFLE: 1>], filters_meta=[0, 0,
-                : 0, 0, 0, 0], tuner=<Tuner.STUNE: 0>)
+                : 0, 0, 0, 0], tuner=<Tuner.STUNE: 0>, second_codec=None)
         dparams : DParams(nthreads=...)
         <BLANKLINE>
         """
@@ -6069,6 +6070,7 @@ class NDArray(blosc2_ext.NDArray, Operand):
         if "cparams" not in kwargs:
             kwargs["cparams"] = {
                 "codec": self.cparams.codec,
+                "second_codec": self.cparams.second_codec,
                 "clevel": self.cparams.clevel,
                 "filters": self.cparams.filters,
             }
@@ -6082,7 +6084,10 @@ class NDArray(blosc2_ext.NDArray, Operand):
         # Fast path for slices made with aligned chunks (unless other chunks or blocks are asked for)
         if step == (1,) * self.ndim and kwargs.get("chunks") is None and kwargs.get("blocks") is None:
             aligned_chunks = detect_aligned_chunks(key, self.shape, self.chunks, consecutive=False)
-            if aligned_chunks:
+            second_codec = kwargs["cparams"].get("second_codec", blosc2.cparams_dflts["second_codec"])
+            if second_codec is not None:
+                second_codec = blosc2.Codec(second_codec)
+            if aligned_chunks and second_codec == self.cparams.second_codec:
                 # Those dims have chunk and block 1 (aligned), so the chunks of self are chunks of
                 # the result too: no need to decompress and compress them again
                 newarr = blosc2.empty(

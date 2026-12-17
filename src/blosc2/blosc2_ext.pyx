@@ -353,6 +353,14 @@ cdef extern from "blosc2.h":
 
     ctypedef int(*blosc2_postfilter_fn)(blosc2_postfilter_params *params)
 
+    ctypedef enum blosc2_second_codec:
+        BLOSC2_SECOND_CODEC_NONE
+        BLOSC2_SECOND_CODEC_BLOSCLZ
+        BLOSC2_SECOND_CODEC_LZ4
+        BLOSC2_SECOND_CODEC_LZ4HC
+        BLOSC2_SECOND_CODEC_ZLIB
+        BLOSC2_SECOND_CODEC_ZSTD
+
     ctypedef struct blosc2_cparams:
         uint8_t compcode
         uint8_t compcode_meta
@@ -372,6 +380,7 @@ cdef extern from "blosc2.h":
         c_bool instr_codec
         void* codec_params
         void* filter_params[BLOSC2_MAX_FILTERS]
+        blosc2_second_codec second_codec
 
     cdef const blosc2_cparams BLOSC2_CPARAMS_DEFAULTS
 
@@ -4836,6 +4845,26 @@ cdef _one_thread_for_python_callbacks(blosc2_schunk *sc):
         sc.dctx = ctx
 
 
+cdef dict _second_codec_options = {
+    None: BLOSC2_SECOND_CODEC_NONE,
+    blosc2.Codec.BLOSCLZ: BLOSC2_SECOND_CODEC_BLOSCLZ,
+    blosc2.Codec.LZ4: BLOSC2_SECOND_CODEC_LZ4,
+    blosc2.Codec.LZ4HC: BLOSC2_SECOND_CODEC_LZ4HC,
+    blosc2.Codec.ZLIB: BLOSC2_SECOND_CODEC_ZLIB,
+    blosc2.Codec.ZSTD: BLOSC2_SECOND_CODEC_ZSTD,
+}
+cdef dict _second_codec_by_option = {v: k for k, v in _second_codec_options.items()}
+
+
+cdef blosc2_second_codec _second_codec_option(codec) except? BLOSC2_SECOND_CODEC_NONE:
+    if codec is None:
+        return BLOSC2_SECOND_CODEC_NONE
+    try:
+        return _second_codec_options[blosc2.Codec(codec)]
+    except (ValueError, KeyError):
+        raise ValueError(f"Unsupported second codec: {codec!r}") from None
+
+
 cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
     memcpy(cparams, &BLOSC2_CPARAMS_DEFAULTS, sizeof(BLOSC2_CPARAMS_DEFAULTS))
     if "compcode" in kwargs:
@@ -4844,6 +4873,8 @@ cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
         raise NameError("`shuffle` has been substituted by `filters`. Please go update your code.")
     codec = kwargs.get('codec', blosc2.cparams_dflts['codec'])
     cparams.compcode = codec if not isinstance(codec, blosc2.Codec) else codec.value
+    second_codec = kwargs.get('second_codec', blosc2.cparams_dflts['second_codec'])
+    cparams.second_codec = _second_codec_option(second_codec)
     cparams.compcode_meta = kwargs.get('codec_meta', blosc2.cparams_dflts['codec_meta'])
     cparams.clevel = kwargs.get('clevel', blosc2.cparams_dflts['clevel'])
     cparams.use_dict = kwargs.get('use_dict', blosc2.cparams_dflts['use_dict'])
@@ -5559,6 +5590,7 @@ cdef class SChunk:
 
         cparams = blosc2.CParams(
             codec=codec,
+            second_codec=_second_codec_by_option[self.schunk.storage.cparams.second_codec],
             codec_meta=self.schunk.storage.cparams.compcode_meta,
             clevel=self.schunk.storage.cparams.clevel,
             use_dict=bool(self.schunk.storage.cparams.use_dict),
@@ -5575,9 +5607,12 @@ cdef class SChunk:
 
     @_handle_locked
     def update_cparams(self, new_cparams):
-        cdef blosc2_cparams* cparams = self.schunk.storage.cparams
+        cdef blosc2_cparams candidate = dereference(self.schunk.storage.cparams)
+        cdef blosc2_cparams* cparams = &candidate
+        cdef blosc2_context* ctx
         codec = new_cparams.codec
         cparams.compcode = codec if not isinstance(codec, blosc2.Codec) else codec.value
+        cparams.second_codec = _second_codec_option(new_cparams.second_codec)
         cparams.compcode_meta = new_cparams.codec_meta
         cparams.clevel = new_cparams.clevel
         cparams.use_dict = new_cparams.use_dict
@@ -5604,10 +5639,12 @@ cdef class SChunk:
 
         _check_cparams(cparams)
 
-        blosc2_free_ctx(self.schunk.cctx)
-        self.schunk.cctx = blosc2_create_cctx(dereference(self.schunk.storage.cparams))
-        if self.schunk.cctx == NULL:
+        ctx = blosc2_create_cctx(candidate)
+        if ctx == NULL:
             raise RuntimeError("Could not create compression context")
+        blosc2_free_ctx(self.schunk.cctx)
+        self.schunk.cctx = ctx
+        self.schunk.storage.cparams[0] = candidate
         self.schunk.compcode = self.schunk.storage.cparams.compcode
         self.schunk.compcode_meta = self.schunk.storage.cparams.compcode_meta
         self.schunk.clevel = self.schunk.storage.cparams.clevel

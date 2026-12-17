@@ -70,6 +70,10 @@ class CParams:
         The metadata for filters. Default: `[0, 0, 0, 0, 0, 0]`.
     tuner: :class:`Tuner`
         The tuner to use. Default: :py:obj:`Tuner.STUNE <Tuner>`.
+    second_codec: :class:`Codec` or int, optional
+        Try BloscLZ, LZ4, LZ4HC, zlib or Zstd on the primary codec's output at the same
+        compression level. The writer keeps the result only when the whole chunk shrinks.
+        Defaults to None. Each chunk records how to decode it.
     """
 
     codec: blosc2.Codec | int = blosc2.Codec.ZSTD
@@ -83,6 +87,7 @@ class CParams:
     filters: list[blosc2.Filter | int] = field(default_factory=default_filters)
     filters_meta: list[int] = field(default_factory=default_filters_meta)
     tuner: blosc2.Tuner = blosc2.Tuner.STUNE
+    second_codec: blosc2.Codec | int | None = None
 
     def __post_init__(self):
         # C2Array sends metadata (like codec, filters, splitmode and tuner) as ints
@@ -90,6 +95,8 @@ class CParams:
             with contextlib.suppress(ValueError):
                 # User-defined codecs may have no entries in Codec
                 self.codec = blosc2.Codec(self.codec)
+        if self.second_codec is not None:
+            self.second_codec = blosc2.Codec(self.second_codec)
         if not isinstance(self.splitmode, blosc2.SplitMode):
             with contextlib.suppress(ValueError):
                 self.splitmode = blosc2.SplitMode(self.splitmode)

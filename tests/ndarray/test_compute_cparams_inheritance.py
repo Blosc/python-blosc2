@@ -28,11 +28,17 @@ def test_compute_inherits_uniform_ramp_cparams():
 
 
 def test_compute_inherits_uniform_custom_lossless_cparams():
-    cp = {"codec": blosc2.Codec.LZ4, "clevel": 3, "filters": [blosc2.Filter.BITSHUFFLE]}
+    cp = {
+        "codec": blosc2.Codec.LZ4,
+        "second_codec": blosc2.Codec.ZSTD,
+        "clevel": 3,
+        "filters": [blosc2.Filter.BITSHUFFLE],
+    }
     a = blosc2.asarray(np.arange(1024, dtype=np.float64), cparams=cp)
     b = blosc2.asarray(np.arange(1024, dtype=np.float64) * 0.5, cparams=cp)
 
     res = (a + b).compute()
+    assert res.cparams.second_codec is blosc2.Codec.ZSTD
     assert res.cparams.codec == blosc2.Codec.LZ4
     assert res.cparams.clevel == 3
     assert _active_filters(res.cparams) == [blosc2.Filter.BITSHUFFLE]

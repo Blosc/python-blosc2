@@ -477,7 +477,7 @@ def _collect_compute_ndarrays(values, ndarrays, seen):
 
 
 def inherited_operand_cparams(operands, output_dtype):
-    """Return safe ``(codec, clevel, filters)`` inherited from uniform NDArray operands.
+    """Return safe compression parameters inherited from uniform NDArray operands.
 
     Returns ``None`` when defaults should apply: global ``blosc2.cparams_dflts``
     were customized, the output dtype is non-numeric or differs in kind from an
@@ -493,6 +493,7 @@ def inherited_operand_cparams(operands, output_dtype):
     global_filters = blosc2.cparams_dflts["filters"]
     if (
         blosc2.cparams_dflts["codec"] != _INITIAL_COMPUTE_CODEC
+        or blosc2.cparams_dflts["second_codec"] is not None
         or blosc2.cparams_dflts["clevel"] != _INITIAL_COMPUTE_CLEVEL
         or global_filters is not _INITIAL_COMPUTE_FILTERS
         or tuple(global_filters) != _INITIAL_COMPUTE_FILTER_VALUES
@@ -511,15 +512,20 @@ def inherited_operand_cparams(operands, output_dtype):
         active_filters = tuple(f for f in cp.filters if f != blosc2.Filter.NOFILTER)
         if not all(f in _INHERITABLE_COMPUTE_FILTERS for f in active_filters):
             return None
-        candidate = (cp.codec, cp.clevel, active_filters)
+        candidate = (cp.codec, cp.second_codec, cp.clevel, active_filters)
         if common is None:
             common = candidate
         elif candidate != common:
             return None
-    if common == (_INITIAL_COMPUTE_CODEC, _INITIAL_COMPUTE_CLEVEL, _INITIAL_COMPUTE_ACTIVE_FILTERS):
+    if common == (_INITIAL_COMPUTE_CODEC, None, _INITIAL_COMPUTE_CLEVEL, _INITIAL_COMPUTE_ACTIVE_FILTERS):
         return None
-    codec, clevel, active_filters = common
-    return {"codec": codec, "clevel": clevel, "filters": list(active_filters)}
+    codec, second_codec, clevel, active_filters = common
+    return {
+        "codec": codec,
+        "second_codec": second_codec,
+        "clevel": clevel,
+        "filters": list(active_filters),
+    }
 
 
 def _resolve_lazyudf_cparams(self_kwargs, call_kwargs, inputs, dtype):

@@ -665,7 +665,7 @@ class SChunk(blosc2_ext.SChunk):
                   : nthreads=..., blocksize=0, splitmode=<SplitMode.AUTO_SPLIT: 3>,
                   : filters=[<Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>,
                   : <Filter.NOFILTER: 0>, <Filter.NOFILTER: 0>, <Filter.SHUFFLE: 1>], filters_meta=[0,
-                  : 0, 0, 0, 0, 0], tuner=<Tuner.STUNE: 0>)
+                  : 0, 0, 0, 0, 0], tuner=<Tuner.STUNE: 0>, second_codec=None)
         dparams   : DParams(nthreads=...)
         <BLANKLINE>
         """

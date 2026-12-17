@@ -3,6 +3,7 @@
 Run with a BF16/NF12-enabled Python-Blosc2 build and NumPy (or ml_dtypes for BF16):
 
     python bench/linalg-qwen-nf12.py
+    python bench/linalg-qwen-nf12.py --secondary-codecs
     python bench/linalg-qwen-nf12.py --weights /path/to/qwen.bf16 --threads 4
 
 The first run downloads only the 129.5 MiB matrix into qwen.bf16 in the current
@@ -84,6 +85,28 @@ def timed(call, repeat):
     return statistics.median(samples), result
 
 
+def probe_secondary_codecs(w, weight, nf12):
+    """Measure native per-chunk secondary compression against NF12 at the same level."""
+    store = partial(blosc2.asarray, w, chunks=weight.chunks, blocks=weight.blocks, contiguous=True)
+    codecs = (blosc2.Codec.LZ4, blosc2.Codec.BLOSCLZ, blosc2.Codec.ZSTD)
+    available = blosc2.compressor_list()
+    print(f"  Native secondary compression on {weight.schunk.nchunks} NF12 chunks")
+    for level in (1, 5, 9):
+        params = dict(nf12, clevel=level)
+        baseline = store(cparams=dict(params, second_codec=None)).schunk.cbytes
+        for codec in codecs:
+            if codec not in available:
+                continue
+            chained = store(cparams=dict(params, second_codec=codec))
+            if chained.cparams.second_codec != codec:
+                raise RuntimeError("Rebuild the Python extension with second_codec support")
+            np.testing.assert_array_equal(w.view("u2"), chained[:].view("u2"))
+            saved = baseline - chained.schunk.cbytes
+            print(f"    {codec.name:7} clevel={level}  {saved:,} bytes saved ({saved / baseline:.2%})")
+            del chained
+    print("  Matmul timings use the original NF12 weights.")
+
+
 def benchmark(args):
     if getattr(blosc2.Codec, "NF12", None) not in blosc2.compressor_list(plugins=True):
         raise SystemExit("Install a Python-Blosc2 build linked to C-Blosc2 with the NF12 codec enabled.")
@@ -121,6 +144,8 @@ def benchmark(args):
             f"  encode {encode * 1000:.2f} ms ({SIZE / encode / 1e9:.2f} GB/s)"
             f"   decode {decode * 1000:.2f} ms ({SIZE / decode / 1e9:.2f} GB/s)"
         )
+        if args.secondary_codecs and name == "NF12":
+            probe_secondary_codecs(w, weight, nf12)
         cases = (
             ("GEMV W @ x", weight, x, {"chunks": (256,), "blocks": (64,)}, reference[:1]),
             (
@@ -160,6 +185,11 @@ if __name__ == "__main__":
     parser.add_argument("--threads", type=int, default=min(8, blosc2.nthreads), help="requested workers")
     parser.add_argument("--batch", type=int, default=32, help="activation rows for GEMM")
     parser.add_argument("--repeat", type=int, default=5, help="warm calls per case")
+    parser.add_argument(
+        "--secondary-codecs",
+        action="store_true",
+        help="measure native LZ4, BloscLZ and Zstd after NF12 at levels 1, 5 and 9",
+    )
     args = parser.parse_args()
     if min(args.threads, args.batch, args.repeat) < 1:
         parser.error("--threads, --batch and --repeat must be positive")

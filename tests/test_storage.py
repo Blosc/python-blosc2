@@ -81,12 +81,19 @@ def test_raises_storage(contiguous, urlpath):
 @pytest.mark.parametrize(
     "cparams",
     [
-        blosc2.CParams(codec=blosc2.Codec.LZ4, filters=[blosc2.Filter.BITSHUFFLE]),
+        blosc2.CParams(
+            codec=blosc2.Codec.LZ4, second_codec=blosc2.Codec.BLOSCLZ, filters=[blosc2.Filter.BITSHUFFLE]
+        ),
         {"typesize": 4, "filters": [blosc2.Filter.TRUNC_PREC, blosc2.Filter.DELTA], "filters_meta": [0, 0]},
         blosc2.CParams(
             nthreads=5, filters=[blosc2.Filter.BITSHUFFLE, blosc2.Filter.BYTEDELTA], filters_meta=[0] * 3
         ),
-        {"codec": blosc2.Codec.LZ4HC, "typesize": 4, "filters": [blosc2.Filter.BYTEDELTA]},
+        {
+            "codec": blosc2.Codec.LZ4HC,
+            "second_codec": 1,
+            "typesize": 4,
+            "filters": [blosc2.Filter.BYTEDELTA],
+        },
     ],
 )
 def test_cparams_values(cparams):
@@ -129,6 +136,7 @@ def test_cparams_values(cparams):
 def test_cparams_defaults():
     cparams = blosc2.CParams()
     assert cparams.codec == blosc2.Codec.ZSTD
+    assert cparams.second_codec is None
     assert cparams.codec_meta == 0
     assert cparams.splitmode == blosc2.SplitMode.AUTO_SPLIT
     assert cparams.clevel == 1
@@ -143,6 +151,40 @@ def test_cparams_defaults():
     blosc2.set_nthreads(1)
     cparams = blosc2.CParams()
     assert cparams.nthreads == blosc2.nthreads
+
+
+def test_second_codec_chunks(tmp_path):
+    if blosc2.Codec.NF12 not in blosc2.compressor_list(plugins=True):
+        pytest.skip("requires NF12")
+    # Repeating BF16 bit patterns give the secondary compressor something to compress.
+    bits = (0x3F00 + np.arange(16384) % 40).astype("uint16")
+    params = {
+        "codec": blosc2.Codec.NF12,
+        "typesize": 2,
+        "filters": [],
+        "splitmode": blosc2.SplitMode.NEVER_SPLIT,
+    }
+    raw = bits.tobytes()
+    chunk = blosc2.compress2(raw, second_codec=blosc2.Codec.BLOSCLZ.value, **params)
+    assert chunk[30] & 0x1C == 0x04
+    assert blosc2.decompress2(chunk) == raw
+
+    path = tmp_path / "secondary.b2frame"
+    schunk = blosc2.SChunk(chunksize=len(raw), urlpath=path, cparams=blosc2.CParams(**params))
+    schunk.append_data(raw)
+    schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.LZ4HC)
+    assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
+    schunk.append_data(raw)
+    with pytest.raises(ValueError, match="second codec"):
+        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.NF12)
+    assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
+    schunk.append_data(raw)
+    schunk.cparams = blosc2.CParams(**params, second_codec=None)
+    schunk.append_data(raw)
+    del schunk
+    reopened = blosc2.open(path)
+    assert [reopened.get_chunk(i)[30] & 0x1C for i in range(4)] == [0, 0x08, 0x08, 0]
+    assert all(reopened.decompress_chunk(i) == raw for i in range(4))
 
 
 def test_storage_uses_default_clevel():
