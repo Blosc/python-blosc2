@@ -118,7 +118,7 @@ def create_store(nlevels: int, nleaves: int, max_elems: int, nrows: int, output:
         struct[name] = vals
     tmpl_table.extend(struct, validate=False)
 
-    tstore = blosc2.TreeStore(output, mode="w")
+    tstore = blosc2.TreeStore(output, mode="w", _c_api=False)
     try:
         tstore.attrs["author"] = "test-suite"
         tstore.attrs["purpose"] = "testing"

@@ -11,6 +11,7 @@ The shared DictStore mapping contract and explicit Python/C interoperability
 remain in test_dict_store_no_tree_store.py.
 """
 
+import dataclasses
 import zipfile
 
 import numpy as np
@@ -19,13 +20,16 @@ import pytest
 import blosc2
 from blosc2.dict_store import DictStoreC, DictStorePython
 from blosc2.embed_store import EmbedStoreC, EmbedStorePythonBackend
-from blosc2.tree_store import TreeStore
+from blosc2.tree_store import TreeStore, TreeStorePython
 
 
-@pytest.mark.parametrize("kind", ["embed", "dict"])
+@pytest.mark.parametrize("kind", ["embed", "dict", "tree"])
 def test_default_constructors_use_native_backend(kind):
-    public = blosc2.EmbedStore if kind == "embed" else blosc2.DictStore
-    backend = EmbedStoreC if kind == "embed" else DictStoreC
+    public, backend = {
+        "embed": (blosc2.EmbedStore, EmbedStoreC),
+        "dict": (blosc2.DictStore, DictStoreC),
+        "tree": (blosc2.TreeStore, TreeStore),
+    }[kind]
     with public() as store:
         assert type(store) is backend
         assert isinstance(store, public)
@@ -49,10 +53,13 @@ def test_open_dispatches_to_native_backend(tmp_path, suffix):
         np.testing.assert_array_equal(store["/data"][:], np.arange(3))
 
 
-@pytest.mark.parametrize("kind", ["embed", "dict"])
+@pytest.mark.parametrize("kind", ["embed", "dict", "tree"])
 def test_python_backend_is_explicitly_available(tmp_path, kind):
-    public = blosc2.EmbedStore if kind == "embed" else blosc2.DictStore
-    backend = EmbedStorePythonBackend if kind == "embed" else DictStorePython
+    public, backend = {
+        "embed": (blosc2.EmbedStore, EmbedStorePythonBackend),
+        "dict": (blosc2.DictStore, DictStorePython),
+        "tree": (blosc2.TreeStore, TreeStorePython),
+    }[kind]
     path = tmp_path / ("legacy.b2e" if kind == "embed" else "legacy.b2z")
     with public(path, mode="w", _c_api=False) as store:
         assert isinstance(store, backend)
@@ -108,21 +115,69 @@ def test_default_backends_preserve_pending_listarray_rows(tmp_path, kind):
 
 
 @pytest.mark.parametrize("suffix", ["b2d", "b2z"])
-def test_tree_backend_and_attributes_are_unchanged(tmp_path, suffix):
+def test_tree_defaults_to_native_and_preserves_attributes(tmp_path, suffix):
     path = tmp_path / f"tree.{suffix}"
     with blosc2.TreeStore(path, mode="w") as tree:
         assert type(tree) is TreeStore
-        tree.attrs["title"] = "original TreeStore"
+        tree.attrs["title"] = "native TreeStore"
         tree["/data"] = np.arange(3)
     with blosc2.open(path) as tree:
         assert type(tree) is TreeStore
-        assert tree.attrs["title"] == "original TreeStore"
+        assert tree.attrs["title"] == "native TreeStore"
         np.testing.assert_array_equal(tree["/data"][:], np.arange(3))
+    with blosc2.open(path, mode="r", _c_api=False) as tree:
+        assert type(tree) is TreeStorePython
+        assert isinstance(tree, blosc2.TreeStore)
+        assert tree.attrs["title"] == "native TreeStore"
+        assert isinstance(tree.get_subtree("/"), TreeStorePython)
 
 
-@pytest.mark.parametrize("kind", ["embed", "dict"])
+def test_public_tree_buffer_constructor():
+    with blosc2.TreeStore() as tree:
+        tree["/group/data"] = np.arange(3)
+        tree.attrs["title"] = "buffer"
+        buffer = tree.to_buffer()
+    with blosc2.TreeStore.from_buffer(buffer) as restored:
+        assert type(restored) is TreeStore
+        assert restored.attrs["title"] == "buffer"
+        np.testing.assert_array_equal(restored["/group/data"][:], np.arange(3))
+
+
+@pytest.mark.parametrize("suffix", ["b2d", "b2z", "b2t"])
+def test_root_ctable_keeps_python_storage_backend(tmp_path, suffix):
+    @dataclasses.dataclass
+    class Row:
+        x: int
+
+    path = tmp_path / f"table.{suffix}"
+    with blosc2.CTable(Row, [(1,), (2,)], urlpath=path, mode="w") as table:
+        assert isinstance(table._storage._open_store(), TreeStorePython)
+    with blosc2.open(path, mode="r") as table:
+        assert isinstance(table, blosc2.CTable)
+        assert isinstance(table._storage._open_store(), TreeStorePython)
+        np.testing.assert_array_equal(table["x"][:], [1, 2])
+
+
+def test_inline_ctable_requires_explicit_python_tree(tmp_path):
+    @dataclasses.dataclass
+    class Row:
+        x: int
+
+    table = blosc2.CTable(Row, [(1,), (2,)])
+    with blosc2.TreeStore() as native:
+        with pytest.raises(NotImplementedError, match="_c_api=False"):
+            native["/table"] = table
+    path = tmp_path / "inline.b2z"
+    with blosc2.TreeStore(path, mode="w", _c_api=False) as legacy:
+        legacy["/table"] = table
+    with blosc2.open(path, mode="r", _c_api=False) as legacy:
+        with legacy["/table"] as restored:
+            np.testing.assert_array_equal(restored["x"][:], [1, 2])
+
+
+@pytest.mark.parametrize("kind", ["embed", "dict", "tree"])
 def test_native_locking_is_not_silently_ignored(tmp_path, kind, monkeypatch):
-    public = blosc2.EmbedStore if kind == "embed" else blosc2.DictStore
+    public = {"embed": blosc2.EmbedStore, "dict": blosc2.DictStore, "tree": blosc2.TreeStore}[kind]
     path = tmp_path / ("shared.b2e" if kind == "embed" else "shared.b2d")
     storage = blosc2.Storage(contiguous=True, locking=True)
     with pytest.raises(NotImplementedError, match="_c_api=False"):

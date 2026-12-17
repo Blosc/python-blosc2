@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 import blosc2
+from blosc2.tree_store import TreeStorePython
 from blosc2.tree_store_ import TreeStore
 
 
@@ -177,7 +178,7 @@ def test_attrs_export_rebases_subtree(tmp_path, suffix):
 @pytest.mark.parametrize("native_writer", [False, True])
 def test_attrs_interoperate_with_python_backend(tmp_path, suffix, threshold, native_writer):
     path = tmp_path / f"interoperable.{suffix}"
-    writer, reader = (TreeStore, blosc2.TreeStore) if native_writer else (blosc2.TreeStore, TreeStore)
+    writer, reader = (TreeStore, TreeStorePython) if native_writer else (TreeStorePython, TreeStore)
     with writer(path, mode="w", threshold=threshold) as tree:
         tree.attrs["author"] = "Blosc"
         tree.get_subtree("/group").attrs["shape"] = (2, 3)

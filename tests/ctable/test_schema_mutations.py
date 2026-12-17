@@ -182,7 +182,7 @@ def test_blosc2_open_materializes_ctable():
 
 def test_blosc2_open_raw_treestore_without_manifest():
     path = table_path("raw_store")
-    with blosc2.TreeStore(path, mode="w", threshold=0) as tstore:
+    with blosc2.TreeStore(path, mode="w", threshold=0, _c_api=False) as tstore:
         tstore["/group/node"] = np.arange(5)
 
     opened = blosc2.open(path, mode="r")
@@ -192,7 +192,7 @@ def test_blosc2_open_raw_treestore_without_manifest():
 
 def test_open_raw_treestore_unknown_manifest():
     path = table_path("unknown_manifest")
-    with blosc2.TreeStore(path, mode="w", threshold=0) as tstore:
+    with blosc2.TreeStore(path, mode="w", threshold=0, _c_api=False) as tstore:
         meta = blosc2.SChunk()
         meta.vlmeta["kind"] = "mystery"
         meta.vlmeta["version"] = 1

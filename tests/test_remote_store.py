@@ -42,9 +42,10 @@ def test_tree_metadata_and_external_arrays_from_both_backends(
     tmp_path, threshold, native_writer, monkeypatch
 ):
     from blosc2.b2z_source import B2ZNDSource
+    from blosc2.tree_store import TreeStorePython
     from blosc2.tree_store_ import TreeStore
 
-    writer = TreeStore if native_writer else blosc2.TreeStore
+    writer = TreeStore if native_writer else TreeStorePython
     path = tmp_path / "tree.b2z"
     data = np.arange(600, dtype=np.int32).reshape(30, 20)
     with writer(path, mode="w", threshold=threshold) as store:
@@ -734,7 +735,7 @@ def test_nested_remote_store_credentials_and_refresh(hierarchy, tmp_path):
 def test_nested_remote_store_ctable_index_uses_outer_cache(tmp_path):
     target = tmp_path / "nested-table-target.b2z"
     table = blosc2.CTable(NestedIndexedRow, [(i,) for i in range(200)], create_summary_index=False)
-    with blosc2.TreeStore(target, mode="w") as tree:
+    with blosc2.TreeStore(target, mode="w", _c_api=False) as tree:
         tree["/measurements"] = table
         inline = tree["/measurements"]
         inline.create_index("value", kind="summary")
@@ -756,7 +757,7 @@ def test_nested_remote_store_ctable_index_uses_outer_cache(tmp_path):
             assert remote_table.traffic is outer.traffic
         materialized = tmp_path / "nested-table-materialized.b2z"
         outer.materialize(materialized)
-    with blosc2.open(materialized, deserialize="full") as local:
+    with blosc2.open(materialized, deserialize="full", _c_api=False) as local:
         table = local["/remote/measurements"]
         assert table._get_index_catalog()["value"]["kind"] == "summary"
         np.testing.assert_array_equal(table.where("value >= 197").value[:], [197, 198, 199])
@@ -885,7 +886,7 @@ def test_nested_remote_store_materialize_mixed_source(hierarchy, tmp_path):
     fs.rm(host_url)
 
     with blosc2.open(destination, deserialize="full") as local:
-        assert all(info.get("kind") != "remote_store" for info in local._objects_registry().values())
+        assert all(not isinstance(local[key], blosc2.RemoteStore) for key in local)
         assert local["/remote/empty"].attrs["empty"] is True
         assert local.get_subtree("/remote").attrs["title"] == "child"
         np.testing.assert_array_equal(local["/remote/a"][:2, :3], data[:2, :3])
@@ -958,7 +959,7 @@ def test_nested_remote_store_materialize_cycle_preserves_destination(tmp_path):
         ("b", "/a", url_a, url_b),
     ):
         path = tmp_path / f"cycle-{name}.b2z"
-        with blosc2.TreeStore(path, mode="w") as tree:
+        with blosc2.TreeStore(path, mode="w", _c_api=False) as tree:
             tree._register_object(
                 mount,
                 kind="remote_store",
@@ -1974,7 +1975,7 @@ def test_materialize_preserves_metadata_and_expression_indexes(tmp_path, remote)
     source = tmp_path / "materialize-metadata.b2z"
     data = blosc2.arange(8, meta={"units": "metres"})
     data.attrs["description"] = "distance"
-    with blosc2.TreeStore(source, mode="w") as tree:
+    with blosc2.TreeStore(source, mode="w", _c_api=False) as tree:
         tree["array"] = data
         tree["table"] = blosc2.CTable(NestedIndexedRow, [(i,) for i in range(8)], create_summary_index=False)
         table = tree["table"]
@@ -1986,11 +1987,11 @@ def test_materialize_preserves_metadata_and_expression_indexes(tmp_path, remote)
         fsspec.filesystem("memory").pipe(url, source.read_bytes())
         store = blosc2.RemoteStore(url)
     else:
-        store = blosc2.TreeStore(source, mode="r")
+        store = blosc2.TreeStore(source, mode="r", _c_api=False)
     destination = tmp_path / "materialized.b2z"
     with store:
         store.materialize(destination)
-    with blosc2.open(destination, deserialize="full") as tree:
+    with blosc2.open(destination, deserialize="full", _c_api=False) as tree:
         array = tree["array"]
         assert array.schunk.meta["units"] == "metres"
         assert array.attrs["description"] == "distance"
@@ -2020,7 +2021,7 @@ def test_materialize_table_reads_bounded_row_batches(tmp_path, monkeypatch, row_
         value: bytes = blosc2.field(blosc2.vlbytes(batch_rows=16 if fixed_rows == 65 else 128))
 
     source = tmp_path / "large-table.b2z"
-    with blosc2.TreeStore(source, mode="w") as tree:
+    with blosc2.TreeStore(source, mode="w", _c_api=False) as tree:
         tree["table"] = blosc2.CTable(
             NestedIndexedRow, [(i,) for i in range(fixed_rows)], create_summary_index=False
         )
@@ -2049,7 +2050,7 @@ def test_materialize_table_reads_bounded_row_batches(tmp_path, monkeypatch, row_
             store.materialize(tmp_path / "bounded-table.b2d")
     assert sum(hi - lo for lo, hi in reads) == fixed_rows + payload_rows
     assert len(reads) > 2
-    with blosc2.open(tmp_path / "bounded-table.b2d", deserialize="full") as tree:
+    with blosc2.open(tmp_path / "bounded-table.b2d", deserialize="full", _c_api=False) as tree:
         with tree["table"] as table:
             np.testing.assert_array_equal(table["value"][:], np.arange(fixed_rows))
         with tree["batch"] as table:
@@ -2065,7 +2066,7 @@ def test_nested_reference_preserves_batch_cache(tmp_path):
 
     value = np.random.default_rng(1).bytes(128_000)
     source = tmp_path / "batch-source.b2z"
-    with blosc2.TreeStore(source, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(source, mode="w", threshold=0, _c_api=False) as tree:
         tree["table"] = blosc2.CTable(Payload, [(value,)], create_summary_index=False)
     fs = fsspec.filesystem("memory")
     source_url = f"memory://{tmp_path.name}-batch-source.b2z"
@@ -2096,7 +2097,7 @@ def test_shared_generation_reload_replaces_batch_and_linked_owners(tmp_path):
         value: bytes = blosc2.field(blosc2.vlbytes(batch_rows=1))
 
     source = tmp_path / "generation-source.b2z"
-    with blosc2.TreeStore(source, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(source, mode="w", threshold=0, _c_api=False) as tree:
         tree["table"] = blosc2.CTable(Payload, [(b"old",)], create_summary_index=False)
     fs = fsspec.filesystem("memory")
     source_url = f"memory://{tmp_path.name}-generation-source.b2z"

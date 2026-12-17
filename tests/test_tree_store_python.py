@@ -14,7 +14,7 @@ import numpy as np
 import pytest
 
 import blosc2
-from blosc2.tree_store import TreeStore
+from blosc2.tree_store import TreeStorePython as TreeStore
 
 
 @pytest.mark.parametrize("suffix", ["b2d", "b2z"])
@@ -48,7 +48,7 @@ def test_metadata_only_groups_survive_materialization(tmp_path, suffix):
 def _memory_remote_store(tmp_path, name="remote"):
     fsspec = pytest.importorskip("fsspec")
     source = tmp_path / f"{name}.b2z"
-    with blosc2.TreeStore(source, mode="w") as tree:
+    with TreeStore(source, mode="w") as tree:
         tree["/region/value"] = np.arange(5)
     url = f"memory://{tmp_path.name}-{name}.b2z"
     fsspec.filesystem("memory").pipe(url, source.read_bytes())
@@ -60,14 +60,14 @@ def test_remote_store_reference_roundtrip_is_lazy(tmp_path, suffix):
     path = tmp_path / f"catalog{suffix}"
     remote = _memory_remote_store(tmp_path, suffix[1:])
     source = remote.source
-    with blosc2.TreeStore(path, mode="w") as tree:
+    with TreeStore(path, mode="w") as tree:
         tree["/external/weather"] = remote
         assert "/external/weather" in tree
         with pytest.raises(ValueError, match="Delete it first"):
             tree["/external/weather"] = remote
     remote.close()
 
-    with blosc2.TreeStore(path, mode="r") as tree:
+    with TreeStore(path, mode="r") as tree:
         assert "/external/weather" in tree
         linked = tree["/external/weather"]
         assert isinstance(linked, blosc2.RemoteStore)
@@ -76,7 +76,7 @@ def test_remote_store_reference_roundtrip_is_lazy(tmp_path, suffix):
         with linked:
             np.testing.assert_array_equal(linked["value"][:], np.arange(5))
 
-    with blosc2.TreeStore(path, mode="a") as tree:
+    with TreeStore(path, mode="a") as tree:
         del tree["/external/weather"]
         assert "/external/weather" not in tree
 
@@ -1137,7 +1137,7 @@ def test_open_context_manager(populated_tree_store):
     tstore_fixture.close()
 
     # Test opening via blosc2.open as a context manager
-    with blosc2.open(path, mode="r", mmap_mode="r") as tstore:
+    with blosc2.open(path, mode="r", mmap_mode="r", _c_api=False) as tstore:
         assert isinstance(tstore, TreeStore)
         assert "b2tree" in tstore.storage.meta
         assert "/child0/data" in tstore
@@ -1173,7 +1173,7 @@ def test_extensionless_store_is_a_directory(tmp_path):
     with TreeStore(str(path), mode="r") as tstore:
         assert np.array_equal(tstore["/group/node"][:], np.arange(6))
 
-    opened = blosc2.open(str(path), mode="r")
+    opened = blosc2.open(str(path), mode="r", _c_api=False)
     assert isinstance(opened, TreeStore)
     assert np.array_equal(opened["/group/node"][:], np.arange(6))
 
@@ -1229,11 +1229,11 @@ def test_ctable_basic_write_read(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/arr"] = np.arange(10)
         ts["/table"] = t
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         assert isinstance(ts["/arr"], blosc2.NDArray)
         assert isinstance(ts["/table"], blosc2.CTable)
         table2 = ts["/table"]
@@ -1248,11 +1248,11 @@ def test_ctable_traversal_hides_internals(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/arr"] = np.arange(3)
         ts["/table"] = t
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         k = sorted(ts.keys())
         assert "/arr" in k
         assert "/table" in k
@@ -1278,7 +1278,7 @@ def test_ctable_get_subtree_raises(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
         with pytest.raises(ValueError, match="object root"):
             ts.get_subtree("/table")
@@ -1290,7 +1290,7 @@ def test_ctable_write_to_internal_raises(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
         with pytest.raises(ValueError, match="internal component"):
             ts["/table/_cols/x"] = np.ones(3)
@@ -1304,7 +1304,7 @@ def test_ctable_replace_raises(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
         with pytest.raises(ValueError, match="already exists as an object root"):
             ts["/table"] = t
@@ -1316,14 +1316,14 @@ def test_ctable_structural_conflict(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         # Structural children → CTable assignment blocked
         ts["/grp/leaf"] = np.ones(2)
         with pytest.raises(ValueError):
             ts["/grp"] = t
 
     path2 = str(tmp_path / f"bundle2.{storage_type}")
-    with blosc2.TreeStore(path2, mode="w") as ts:
+    with TreeStore(path2, mode="w") as ts:
         ts["/table"] = t
         # CTable root exists → adding child blocked
         with pytest.raises(ValueError, match="internal component"):
@@ -1336,7 +1336,7 @@ def test_ctable_deletion(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/arr"] = np.arange(5)
         ts["/table"] = t
         del ts["/table"]
@@ -1344,7 +1344,7 @@ def test_ctable_deletion(tmp_path, storage_type):
         assert "/arr" in ts
 
     # Stays gone after reopen
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         assert "/table" not in ts
         assert "/arr" in ts
 
@@ -1355,12 +1355,12 @@ def test_ctable_delete_and_reassign(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
         del ts["/table"]
         ts["/table"] = _make_ctable(n=3)
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         assert "/table" in ts
         t2 = ts["/table"]
         assert len(t2) == 3
@@ -1372,7 +1372,7 @@ def test_ctable_delete_internal_raises(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
         with pytest.raises(ValueError, match="internal component"):
             del ts["/table/_meta"]
@@ -1384,15 +1384,15 @@ def test_ctable_append_mode(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable(n=3)
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
 
-    with blosc2.TreeStore(path, mode="a") as ts:
+    with TreeStore(path, mode="a") as ts:
         table = ts["/table"]
         table.append(_Row(x=99, y=-1.0))
         table.close()
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         t2 = ts["/table"]
         assert len(t2) == 4
         assert list(t2["x"][:])[-1] == 99
@@ -1404,13 +1404,13 @@ def test_ctable_coexists_with_nested_ndarray(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable()
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/group/arr"] = np.arange(6)
         ts["/group/sub/val"] = np.ones(2)
         ts["/table"] = t
         ts["/scalar"] = np.array([42])
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         k = sorted(ts.keys())
         assert "/group" in k
         assert "/group/arr" in k
@@ -1427,14 +1427,14 @@ def test_ctable_b2d_to_b2z_roundtrip(tmp_path):
     b2z = str(tmp_path / "bundle.b2z")
     t = _make_ctable()
 
-    with blosc2.TreeStore(b2d, mode="w") as ts:
+    with TreeStore(b2d, mode="w") as ts:
         ts["/arr"] = np.arange(4)
         ts["/table"] = t
 
-    with blosc2.TreeStore(b2d, mode="r") as ts:
+    with TreeStore(b2d, mode="r") as ts:
         ts.to_b2z(filename=b2z)
 
-    with blosc2.open(b2z, mode="r") as ts:
+    with blosc2.open(b2z, mode="r", _c_api=False) as ts:
         assert "/table" in ts
         t2 = ts["/table"]
         assert len(t2) == 5
@@ -1447,14 +1447,14 @@ def test_ctable_b2z_to_b2d_roundtrip(tmp_path):
     b2d = str(tmp_path / "bundle_out.b2d")
     t = _make_ctable()
 
-    with blosc2.TreeStore(b2z, mode="w") as ts:
+    with TreeStore(b2z, mode="w") as ts:
         ts["/arr"] = np.arange(4)
         ts["/table"] = t
 
-    with blosc2.TreeStore(b2z, mode="r") as ts:
+    with TreeStore(b2z, mode="r") as ts:
         ts.to_b2d(b2d)
 
-    with blosc2.open(b2d, mode="r") as ts:
+    with blosc2.open(b2d, mode="r", _c_api=False) as ts:
         assert "/table" in ts
         t2 = ts["/table"]
         assert len(t2) == 5
@@ -1470,10 +1470,10 @@ def test_ctable_with_string_column(tmp_path, storage_type):
     t.append(_RowStr(name="alice", score=9.5))
     t.append(_RowStr(name="bob", score=8.0))
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/tbl"] = t
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         t2 = ts["/tbl"]
         assert len(t2) == 2
         names = [str(n) for n in t2["name"][:]]
@@ -1498,12 +1498,12 @@ def test_ctable_persistent_source_roundtrip(tmp_path, storage_type):
     t.close()
 
     t_disk = blosc2.CTable.open(src_path, mode="r")
-    with blosc2.TreeStore(bundle_path, mode="w") as ts:
+    with TreeStore(bundle_path, mode="w") as ts:
         ts["/arr"] = np.zeros(3)
         ts["/table"] = t_disk
     t_disk.close()
 
-    with blosc2.open(bundle_path, mode="r") as ts:
+    with blosc2.open(bundle_path, mode="r", _c_api=False) as ts:
         t2 = ts["/table"]
         assert len(t2) == 4
         np.testing.assert_array_equal(list(t2["x"][:]), [0, 10, 20, 30])
@@ -1515,15 +1515,15 @@ def test_ctable_context_manager_auto_close(tmp_path, storage_type):
     path = str(tmp_path / f"bundle.{storage_type}")
     t = _make_ctable(n=2)
 
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = t
 
-    with blosc2.TreeStore(path, mode="a") as ts:
+    with TreeStore(path, mode="a") as ts:
         table = ts["/table"]
         table.append(_Row(x=100, y=0.0))
         # Don't close table explicitly; outer __exit__ should handle it
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         t2 = ts["/table"]
         assert len(t2) == 3
         assert list(t2["x"][:])[-1] == 100
@@ -1533,7 +1533,7 @@ def test_ctable_context_manager_auto_close(tmp_path, storage_type):
 def test_ctable_values_collapses_object_roots(tmp_path, storage_type):
     """values() yields the CTable object, not its internal leaves."""
     path = str(tmp_path / f"bundle.{storage_type}")
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = _make_ctable(n=2)
         values = list(ts.values())
 
@@ -1545,12 +1545,12 @@ def test_ctable_values_collapses_object_roots(tmp_path, storage_type):
 def test_delete_parent_subtree_removes_nested(tmp_path, storage_type):
     """Deleting a normal subtree also deletes nested object roots and physical leaves."""
     path = str(tmp_path / f"bundle.{storage_type}")
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/grp/table"] = _make_ctable(n=2)
         del ts["/grp"]
         assert sorted(ts.keys()) == []
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         assert sorted(ts.keys()) == []
         assert "/grp/table" not in ts
 
@@ -1559,15 +1559,15 @@ def test_delete_parent_subtree_removes_nested(tmp_path, storage_type):
 def test_ctable_inline_index_roundtrip(tmp_path, storage_type):
     """Index catalogs and sidecars work for inline CTable objects."""
     path = str(tmp_path / f"bundle.{storage_type}")
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = _make_ctable(n=100)
 
-    with blosc2.TreeStore(path, mode="a") as ts:
+    with TreeStore(path, mode="a") as ts:
         table = ts["/table"]
         table.create_index("x")
         np.testing.assert_array_equal(list(table.where(table["x"] > 95)["x"][:]), [96, 97, 98, 99])
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         table = ts["/table"]
         # The explicit BUCKET index on "x" plus the auto-created SUMMARY
         # index on "y" (create_index=True by default on close).
@@ -1581,13 +1581,13 @@ def test_ctable_inline_index_roundtrip(tmp_path, storage_type):
 def test_registry_fallback_hides_and_protects(tmp_path, storage_type):
     """Physical CTable manifests are enough to detect object roots if registry is missing."""
     path = str(tmp_path / f"bundle.{storage_type}")
-    with blosc2.TreeStore(path, mode="w") as ts:
+    with TreeStore(path, mode="w") as ts:
         ts["/table"] = _make_ctable(n=2)
 
-    with blosc2.TreeStore(path, mode="a") as ts:
+    with TreeStore(path, mode="a") as ts:
         del ts._estore._store.vlmeta["_object_registry"]
 
-    with blosc2.open(path, mode="r") as ts:
+    with blosc2.open(path, mode="r", _c_api=False) as ts:
         assert sorted(ts.keys()) == ["/table"]
         assert isinstance(ts["/table"], blosc2.CTable)
         assert "/table/_meta" not in ts

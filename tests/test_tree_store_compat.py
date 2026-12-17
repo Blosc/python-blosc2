@@ -5,12 +5,13 @@
 # SPDX-License-Identifier: BSD-3-Clause
 ########################################################################
 
-"""Compatibility of the opt-in native TreeStore, without changing public dispatch."""
+"""Compatibility of the native and explicitly selected Python TreeStore."""
 
 import numpy as np
 import pytest
 
 import blosc2
+from blosc2.tree_store import TreeStorePython
 from blosc2.tree_store_ import TreeStore
 
 
@@ -110,7 +111,7 @@ def test_remotearray_carrier_roundtrip(tmp_path, suffix):
 @pytest.mark.parametrize("threshold", [0, 10**9])
 def test_python_native_leaf_interoperability(tmp_path, native_writer, suffix, threshold):
     path = tmp_path / f"interop.{suffix}"
-    writer, reader = (TreeStore, blosc2.TreeStore) if native_writer else (blosc2.TreeStore, TreeStore)
+    writer, reader = (TreeStore, TreeStorePython) if native_writer else (TreeStorePython, TreeStore)
     with writer(path, mode="w", threshold=threshold) as tree:
         tree["/group/data"] = np.arange(4)
         tree.attrs["title"] = "root"
@@ -119,14 +120,11 @@ def test_python_native_leaf_interoperability(tmp_path, native_writer, suffix, th
         np.testing.assert_array_equal(tree["/group/data"][:], np.arange(4))
         assert tree.attrs["title"] == "root"
         assert tree.get_subtree("/group").attrs["units"] == "m"
-    # Appending to V2 native stores from Python must keep the native index shape.
-    # Native append to a legacy V1 store needs a C-side version migration fix.
-    if native_writer:
-        with reader(path, mode="a", threshold=threshold) as tree:
-            tree["/group/extra"] = np.arange(2)
-        with writer(path, mode="r") as tree:
-            np.testing.assert_array_equal(tree["/group/extra"][:], np.arange(2))
-            assert tree.get_subtree("/group").attrs["units"] == "m"
+    with reader(path, mode="a", threshold=threshold) as tree:
+        tree["/group/extra"] = np.arange(2)
+    with writer(path, mode="r") as tree:
+        np.testing.assert_array_equal(tree["/group/extra"][:], np.arange(2))
+        assert tree.get_subtree("/group").attrs["units"] == "m"
 
 
 @pytest.mark.parametrize("option", ["locking", "storage", "environment"])
@@ -163,4 +161,4 @@ def test_public_navigation_validation_and_closed_handles(tmp_path):
         ):
             with pytest.raises(ValueError, match="closed"):
                 operation()
-    assert blosc2.TreeStore is not TreeStore
+    assert blosc2.TreeStore is TreeStore

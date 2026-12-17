@@ -23,7 +23,7 @@ def materialize_store(source, destination, *, overwrite=False):
 
     with tempfile.TemporaryDirectory(prefix="materialize-", dir=parent) as staging:
         working = os.path.join(staging, "tree.b2d")
-        with blosc2.TreeStore(working, mode="w", threshold=0) as target:
+        with blosc2.TreeStore(working, mode="w", threshold=0, _c_api=False) as target:
             if isinstance(source, blosc2.RemoteStore):
                 _copy_remote_group(source, target, "/", set(), 0, staging)
             else:
@@ -32,7 +32,7 @@ def materialize_store(source, destination, *, overwrite=False):
             staged = working
         else:
             staged = os.path.join(staging, "tree.b2z")
-            with blosc2.TreeStore(working, mode="r") as packed:
+            with blosc2.TreeStore(working, mode="r", _c_api=False) as packed:
                 packed.to_b2z(filename=staged)
         publish_materialized(staged, destination, overwrite, staging)
     return destination
@@ -101,8 +101,6 @@ def _copy_remote_group(store, target, path, active, depth, staging):
 
 
 def _copy_local_group(store, target, path, active, depth, staging):
-    from blosc2.tree_store_ import TreeStore as NativeTreeStore
-
     _copy_attrs(store.attrs, target, path)
     for child in store.get_children("/"):
         name = child.rsplit("/", 1)[-1]
@@ -114,7 +112,7 @@ def _copy_local_group(store, target, path, active, depth, staging):
         elif isinstance(value, blosc2.CTable):
             with contextlib.closing(value) as table:
                 _copy_table(table, target, child_path)
-        elif isinstance(value, blosc2.TreeStore | NativeTreeStore):
+        elif isinstance(value, blosc2.TreeStore):
             _copy_local_group(value, target, child_path, active, depth, staging)
         else:
             if isinstance(value, blosc2.RemoteArray):

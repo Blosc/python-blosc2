@@ -1448,7 +1448,7 @@ def test_remote_store_batch_table_outlives_parent(tmp_path):
         value: str = blosc2.field(blosc2.vlstring(batch_rows=2))
 
     source = tmp_path / "batch-tree.b2z"
-    with blosc2.TreeStore(source, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(source, mode="w", threshold=0, _c_api=False) as tree:
         tree["table"] = blosc2.CTable(Text, [("a",), ("b",)], create_summary_index=False)
     url = "memory://batch-tree.b2z"
     fsspec.filesystem("memory").pipe(url, source.read_bytes())
@@ -1494,7 +1494,7 @@ def test_remote_batch_invalid_lengths_are_column_local(tmp_path, lengths):
 def test_remote_store_returns_table_with_independent_lifetime(tmp_path):
     source = tmp_path / "tree.b2z"
     table = blosc2.CTable(Row, [(1, [1, 2], "one"), (2, [3, 4], "two")], create_summary_index=False)
-    with blosc2.TreeStore(source, mode="w", threshold=0) as root:
+    with blosc2.TreeStore(source, mode="w", threshold=0, _c_api=False) as root:
         root["/group/table"] = table
         root["/group/array"] = blosc2.arange(3)
     url = f"memory://{tmp_path.name}-tree.b2z"
@@ -1576,7 +1576,7 @@ def test_reference_max_concurrency(tmp_path, nested, mutable):
     local = blosc2.CTable(Row, [(1, [1, 2], "one")])
     source = tmp_path / "source.b2z"
     if nested:
-        with blosc2.TreeStore(source, mode="w") as tree:
+        with blosc2.TreeStore(source, mode="w", _c_api=False) as tree:
             tree["table"] = local
     else:
         local.to_b2z(source)
@@ -1634,7 +1634,7 @@ def test_remote_ctable_reference_rejects_invalid_manifest(tmp_path, mutation):
 def test_nested_remote_ctable_reference_save(tmp_path):
     source = tmp_path / "tree.b2z"
     table = blosc2.CTable(Row, [(1, [1, 2], "one"), (2, [3, 4], "two")])
-    with blosc2.TreeStore(source, mode="w", threshold=0) as root:
+    with blosc2.TreeStore(source, mode="w", threshold=0, _c_api=False) as root:
         root["group/table"] = table
         root["group/sibling"] = blosc2.arange(10)
     url = f"memory://{tmp_path.name}-reference-tree.b2z"
@@ -1830,7 +1830,7 @@ def test_remote_utf8_nested_lifetime(tmp_path, empty):
     local = blosc2.CTable(TextRow, [] if empty else [("café",), ("東京",)], create_summary_index=False)
     local.rename_column("text", "nested.text")
     path = tmp_path / "tree.b2z"
-    with blosc2.TreeStore(path, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(path, mode="w", threshold=0, _c_api=False) as tree:
         tree["group/table"] = local
     url = f"memory://{tmp_path.name}-tree.b2z"
     fsspec.filesystem("memory").pipe(url, path.read_bytes())
@@ -2033,7 +2033,7 @@ def test_open_local_b2z_with_cache_dir(tmp_path):
 def test_open_dispatches_remote_table_hierarchy(tmp_path, suffix, monkeypatch):
     local = blosc2.CTable(Row, [(1, [1, 2], "one")], create_summary_index=False)
     path = tmp_path / "tree.b2z"
-    with blosc2.TreeStore(path, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(path, mode="w", threshold=0, _c_api=False) as tree:
         tree["group/table"] = local
         tree["group/array"] = blosc2.arange(5)
     url = f"memory://{tmp_path.name}-tree{suffix}"
@@ -2075,7 +2075,9 @@ def test_open_dispatches_remote_table_hierarchy(tmp_path, suffix, monkeypatch):
     with blosc2.open(url, dataset="group/array", **format_options) as array:
         assert isinstance(array, blosc2.RemoteArray)
         np.testing.assert_array_equal(array[:], np.arange(5))
-    with blosc2.open(url, lazy=False, cache_dir=tmp_path / "localized", **format_options) as store:
+    with blosc2.open(
+        url, lazy=False, cache_dir=tmp_path / "localized", _c_api=False, **format_options
+    ) as store:
         assert isinstance(store, blosc2.TreeStore)
         assert store["group/table"]["x"][0] == 1
 

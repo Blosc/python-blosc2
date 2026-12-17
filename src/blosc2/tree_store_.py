@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import abc
 import dataclasses
 import os
 import shutil
@@ -24,15 +25,23 @@ class TreeStoreAttrs(StoreAttrs):
     """Live attribute mapping for the root of a TreeStore handle."""
 
 
-class TreeStore(blosc2.stores_ext.TreeStore):
+class TreeStore(blosc2.stores_ext.TreeStore, metaclass=abc.ABCMeta):
     """C-backed TreeStore with public mapping, navigation and persistence APIs.
 
     Keys include implicit groups; ``len(store)`` counts stored values, as in C.
-    The existing Python TreeStore remains the default ``blosc2.TreeStore``.
+    This is the default ``blosc2.TreeStore``. Pass ``_c_api=False`` to select
+    the Python implementation, including its inline CTable support.
 
     ``attrs`` (also available as ``vlmeta``) is an independent metadata mapping
     for the root or current subtree. Writes are persisted on close or export.
     """
+
+    def __new__(cls, *args, _c_api=True, **kwargs):
+        if cls is TreeStore and not _c_api:
+            from blosc2.tree_store import TreeStorePython
+
+            return TreeStorePython(*args, **kwargs)
+        return super().__new__(cls)
 
     def __init__(
         self,
@@ -44,6 +53,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         storage=None,
         threshold=0,
         *,
+        _c_api=True,
         mmap_mode=None,
         initial_mapping_size=None,
         locking=False,
@@ -60,18 +70,18 @@ class TreeStore(blosc2.stores_ext.TreeStore):
         if initial_mapping_size is not None and mmap_mode is None:
             raise ValueError("initial_mapping_size requires mmap_mode")
         if tmpdir is not None:
-            raise NotImplementedError("The C TreeStore does not support a custom tmpdir")
+            raise NotImplementedError("Native TreeStore uses its own temporary directory; use _c_api=False")
         if locking or (storage is not None and storage.locking):
-            raise NotImplementedError("The C TreeStore does not support locking")
+            raise NotImplementedError("Native TreeStore locking is unavailable; use _c_api=False")
         if storage is not None and storage.meta:
-            raise NotImplementedError("The C TreeStore does not expose custom store metadata")
+            raise NotImplementedError("Native TreeStore does not support storage.meta; use _c_api=False")
         self.localpath = self._normalize_localpath(localpath, mode, mmap_mode)
         if (
             self.localpath is not None
             and mmap_mode is None
             and os.environ.get("BLOSC_LOCKING", "") not in ("", "0")
         ):
-            raise NotImplementedError("The C TreeStore does not support locking")
+            raise NotImplementedError("Native TreeStore locking is unavailable; use _c_api=False")
         self.subtree_path = ""
         existed = self.localpath is not None and os.path.exists(self.localpath)
         default_deserialize = "safe" if mode == "r" or (mode == "a" and existed) else "full"
@@ -306,7 +316,7 @@ class TreeStore(blosc2.stores_ext.TreeStore):
             return
         self._require_local(key)
         if isinstance(value, blosc2.CTable):
-            raise NotImplementedError("The C TreeStore does not support inline CTable")
+            raise NotImplementedError("Native TreeStore does not support inline CTable; use _c_api=False")
         preflight_persistence(value)
         if isinstance(value, blosc2.LazyArray | blosc2.RemoteArray):
             value = blosc2.ndarray_from_cframe(value.to_cframe(), copy=True)

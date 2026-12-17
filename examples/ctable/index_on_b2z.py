@@ -55,7 +55,7 @@ ct.extend(
 )
 ct.close()
 
-store = blosc2.TreeStore(B2D, mode="r")
+store = blosc2.TreeStore(B2D, mode="r", _c_api=False)
 store.to_b2z(filename=B2Z, overwrite=True)
 store.discard()
 shutil.rmtree(B2D)

@@ -51,8 +51,8 @@ Backend selection and native APIs
 
 ``blosc2.DictStore()`` and ``blosc2.open()`` now select the C-backed
 implementation by default. Pass ``_c_api=False`` for the Python backend.
-``TreeStore`` continues to use its original Python implementation and explicitly
-keeps its Python EmbedStore, independently of these defaults.
+``TreeStore`` also defaults to C. Its Python backend remains available with
+``_c_api=False`` and is still used internally by CTable.
 
 Native persistent DictStore paths must end in ``.b2d`` or ``.b2z``.
 Custom ``tmpdir`` and inter-process locking require ``_c_api=False``; native

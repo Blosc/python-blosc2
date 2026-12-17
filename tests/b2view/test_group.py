@@ -47,7 +47,7 @@ def group_store(tmp_path_factory):
     """A TreeStore with one CTable carrying a dictionary + int + float column."""
     path = str(tmp_path_factory.mktemp("group") / "group.b2z")
     cols = _columns()
-    tstore = blosc2.TreeStore(path, mode="w")
+    tstore = blosc2.TreeStore(path, mode="w", _c_api=False)
     try:
         t = blosc2.CTable(_Row, expected_size=NROWS, validate=False)
         t.extend(cols, validate=False)

@@ -53,7 +53,7 @@ def plot_store(tmp_path_factory):
     class Row:
         x: float = blosc2.field(blosc2.float64())
 
-    tstore = blosc2.TreeStore(path, mode="w")
+    tstore = blosc2.TreeStore(path, mode="w", _c_api=False)
     try:
         # Small chunks so the stream spans several native chunks.
         tstore["/leaf"] = blosc2.asarray(vals, chunks=(4096,))
@@ -271,7 +271,7 @@ def xy_store(tmp_path_factory):
         b: int = blosc2.field(blosc2.int64())
         label: str = blosc2.field(blosc2.string(max_length=4))
 
-    tstore = blosc2.TreeStore(path, mode="w")
+    tstore = blosc2.TreeStore(path, mode="w", _c_api=False)
     try:
         t = blosc2.CTable(Row, expected_size=XY_N, validate=False)
         t.extend({"a": a, "b": b, "label": labels}, validate=False)

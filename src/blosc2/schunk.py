@@ -1831,6 +1831,19 @@ def _meta_from_store(urlpath, offset):
     return None
 
 
+def _open_local_treestore(urlpath, mode, deserialize, **kwargs):
+    from blosc2.tree_store import TreeStore, TreeStorePython
+
+    if not urlpath.endswith((".b2d", ".b2z")) and kwargs.get("_c_api", True):
+        # Legacy CTable containers may use .b2t or extensionless directories.
+        # Inspect them read-only before selecting their Python-only storage backend.
+        with TreeStorePython(urlpath, mode="r", deserialize=deserialize) as probe:
+            manifest = _read_treestore_root_manifest(probe)
+        if manifest is not None and manifest["kind"] == "ctable":
+            kwargs["_c_api"] = False
+    return TreeStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
+
+
 def _store_from_extension(urlpath, mode, offset, *, deserialize=DeserializeMode.SAFE, **kwargs):
     """Dispatch to the right store constructor based on file extension."""
     if urlpath.endswith(".b2d"):
@@ -1842,9 +1855,7 @@ def _store_from_extension(urlpath, mode, offset, *, deserialize=DeserializeMode.
     if urlpath.endswith(".b2z"):
         if offset != 0:
             raise ValueError("Offset must be 0 for TreeStore")
-        from blosc2.tree_store import TreeStore
-
-        return TreeStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
+        return _open_local_treestore(urlpath, mode, deserialize, **kwargs)
     if urlpath.endswith(".b2e"):
         if offset != 0:
             raise ValueError("Offset must be 0 for EmbedStore")
@@ -1887,9 +1898,7 @@ def _open_special_store(urlpath, mode, offset, *, deserialize=DeserializeMode.SA
         if "b2tree" in schunk_meta:
             if offset != 0:
                 raise ValueError("Offset must be 0 for TreeStore")
-            from blosc2.tree_store import TreeStore
-
-            return TreeStore(urlpath, mode=mode, deserialize=deserialize, **kwargs)
+            return _open_local_treestore(urlpath, mode, deserialize, **kwargs)
         if "b2embed" in schunk_meta:
             if offset != 0:
                 raise ValueError("Offset must be 0 for EmbedStore")
@@ -2058,8 +2067,15 @@ def _open_treestore_root_object(store, urlpath, mode):
     if manifest["kind"] == "ctable":
         if mode not in {"r", "a"}:
             return store
-        # Reuse the TreeStore that was opened to inspect the root manifest.
-        # This avoids a second TreeStore open when dispatching root CTables.
+        from blosc2.tree_store import TreeStorePython
+
+        if not isinstance(store, TreeStorePython):
+            # CTable still depends on the Python TreeStore's storage internals.
+            deserialize, mmap_mode = store.deserialize, store.mmap_mode
+            store.close()
+            store = blosc2.TreeStore(
+                urlpath, mode=mode, deserialize=deserialize, mmap_mode=mmap_mode, _c_api=False
+            )
         return blosc2.CTable._open_from_existing_filestore(urlpath, mode=mode, store=store)
 
     return store
@@ -2318,7 +2334,9 @@ def _open_localized_fsspec(localized, mode, offset, kwargs, source_format, datas
         from blosc2.tree_store import TreeStore
 
         return _open_treestore_root_object(
-            TreeStore(localized, mode=mode, deserialize=deserialize), localized, mode
+            TreeStore(localized, mode=mode, deserialize=deserialize, _c_api=kwargs.pop("_c_api", True)),
+            localized,
+            mode,
         )
     if dataset is not None or hdf5_index is not None:
         raise NotImplementedError("dataset and hdf5_index are only supported with lazy=True")
@@ -2522,7 +2540,12 @@ def _open_fsspec_url(urlpath: str, mode: str, offset: int, kwargs: dict, deseria
     _validate_non_lazy_fsspec_options(immutable_present, remote_array_options, cache_path, max_concurrency)
 
     if cache_dir is not None:
-        localized = localize_fsspec_url(urlpath, cache_dir, storage_options=storage_options)
+        localized = localize_fsspec_url(
+            urlpath,
+            cache_dir,
+            storage_options=storage_options,
+            suffix=".b2z" if source_format == "b2z" else "",
+        )
         return _open_localized_fsspec(
             localized, mode, offset, kwargs, source_format, dataset, hdf5_index, deserialize
         )

@@ -655,7 +655,7 @@ class RemoteCTable(RemoteObject, CTable):
                     local.attrs[name] = value
             if destination.endswith(".b2z"):
                 staged = os.path.join(staging, "table.b2z")
-                with blosc2.TreeStore(working, mode="r") as packed:
+                with blosc2.TreeStore(working, mode="r", _c_api=False) as packed:
                     packed.to_b2z(filename=staged)
             else:
                 staged = working

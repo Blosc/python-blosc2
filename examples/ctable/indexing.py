@@ -68,7 +68,7 @@ try:
     if bundle_path.exists():
         bundle_path.unlink()
 
-    store = blosc2.TreeStore(str(table_path), mode="r")
+    store = blosc2.TreeStore(str(table_path), mode="r", _c_api=False)
     try:
         packed_path = store.to_b2z(filename=str(bundle_path), overwrite=True)
     finally:

@@ -742,7 +742,7 @@ class RemoteDiscovery:
     def _b2z_key_decoder(self, members, fixed=None):
         from blosc2.b2z_source import member_meta
         from blosc2.dict_store import DictStore
-        from blosc2.tree_store import TreeStore
+        from blosc2.tree_store import TreeStorePython as TreeStore
 
         if "embed.b2e" not in members:
             return TreeStore._logical_key_from_relpath

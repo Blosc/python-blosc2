@@ -26,6 +26,25 @@ children/descendants, or focus on a subtree view with ``get_subtree()``.
 TreeStore also supports read-only memory-mapped opens via ``mmap_mode="r"``
 (constructor or :func:`blosc2.open`) for both ``.b2d`` and ``.b2z`` formats.
 
+Backend selection
+-----------------
+
+``blosc2.TreeStore()`` and :func:`blosc2.open` select the C-backed TreeStore by
+default. Pass ``_c_api=False`` to either function to use the original Python
+backend. Both implementations satisfy ``isinstance(store, blosc2.TreeStore)``;
+subtree views retain their parent's backend.
+
+CTable storage continues to use the Python backend internally. Opening a store
+whose root is a CTable still returns a CTable with Python-backed storage,
+including legacy ``.b2t`` containers. To create or open a TreeStore containing
+inline CTables, explicitly use ``_c_api=False``. The native wrapper does not
+implement inline CTable or its object registry.
+
+Legacy registry-only RemoteStore links, inter-process locking, custom ``tmpdir``,
+fixed ``storage.meta`` metadata and nonstandard store paths also require the
+Python backend. Native persistent TreeStore paths must end in ``.b2d`` or
+``.b2z``.
+
 Quick example
 -------------
 
@@ -65,8 +84,7 @@ Quick example
 C-backed scoped attributes
 -------------------------
 
-The C-backed wrapper, currently available as
-``from blosc2.tree_store_ import TreeStore``, exposes ``attrs`` and its alias
+The default C-backed wrapper exposes ``attrs`` and its alias
 ``vlmeta`` as mutable mappings. The root and each subtree have independent
 attributes:
 
@@ -101,8 +119,8 @@ outside the removed subtree and objects already returned to the caller.
 C-backed compatibility
 ----------------------
 
-The opt-in wrapper in ``blosc2.tree_store_`` does not replace the public
-``blosc2.TreeStore`` or change ``blosc2.open()`` dispatch.
+The native wrapper remains directly available in ``blosc2.tree_store_``;
+``blosc2.tree_store.TreeStorePython`` explicitly selects the legacy class.
 
 Besides arrays and SChunks, native leaves support ObjectArray, BatchArray,
 ListArray, lazy recipes and RemoteArray carriers. Pending ListArray batch rows
@@ -116,10 +134,9 @@ views. Embedded leaves read by the Python backend also retain their store
 identity, allowing lazy recipes to be reconstructed and saved again.
 
 Both backends can read ordinary leaves and scoped attributes written by the
-other. The Python backend can append to a native V2 store. Native modification
-of a legacy V1 EmbedStore index is not yet a supported migration: the native
-flush writes V2 index records without updating the V1 version marker.
-Keep using the Python backend to modify such stores.
+other. Both backends can append to stores written by the other. When a writable
+V1 index is flushed by C, both the index and its version marker are upgraded to
+V2. Read-only opens and exports do not migrate the source.
 
 The following features remain unsupported by the native wrapper:
 
@@ -177,9 +194,9 @@ contain portable cache preferences, not credentials, local cache paths or
 connections. Runtime credentials/cache options are supplied to ``open_remote``.
 This layout changes neither the C API nor the EmbedStore index format.
 
-The public Python wrapper continues to read older registry-only links. The
-opt-in native wrapper reads the new carrier layout; older registry-only links
-still require the Python wrapper. Current RemoteStore B2Z discovery recognizes
+The original Python wrapper continues to read older registry-only links. The
+default native wrapper reads the new carrier layout; older registry-only links
+require ``_c_api=False``. Current RemoteStore B2Z discovery recognizes
 both layouts, including nested links. Materialization resolves reachable links,
 copies metadata and detects cycles before publishing the destination.
 

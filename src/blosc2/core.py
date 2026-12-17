@@ -905,19 +905,20 @@ def storage_options_fingerprint(storage_options: dict | None) -> str:
 
 
 @cache
-def _basename_cache_mapper():
+def _basename_cache_mapper(suffix=""):
     """Keep a localized file's recognizable, dispatchable basename."""
     from fsspec.implementations.cache_mapper import AbstractCacheMapper
 
     class BasenameCacheMapper(AbstractCacheMapper):
         def __call__(self, path: str) -> str:
-            return cache_path_component(urllib.parse.unquote(pathlib.PurePosixPath(path).name))
+            name = cache_path_component(urllib.parse.unquote(pathlib.PurePosixPath(path).name))
+            return name if not suffix or name.endswith(suffix) else name + suffix
 
     return BasenameCacheMapper()
 
 
 def localize_fsspec_url(
-    urlpath: str, cache_storage: str | pathlib.Path, storage_options: dict | None = None
+    urlpath: str, cache_storage: str | pathlib.Path, storage_options: dict | None = None, *, suffix: str = ""
 ) -> str:
     """Materialize the container at *urlpath* under *cache_storage*, return its local path.
 
@@ -938,9 +939,11 @@ def localize_fsspec_url(
         # cached copy of an array that changed remotely -- the worst failure mode
         # this feature has, and worth one HEAD per open to avoid.
         opts = {
-            "cache_storage": fsspec_cache_path(urlpath, cache_storage, storage_options=storage_options),
+            "cache_storage": fsspec_cache_path(
+                urlpath, cache_storage, suffix=suffix, storage_options=storage_options
+            ),
             "check_files": True,
-            "cache_mapper": _basename_cache_mapper(),
+            "cache_mapper": _basename_cache_mapper(suffix),
         }
         with fsspec.filesystem("filecache", fs=fs, **opts).open(path, "rb") as f:
             return f.name

@@ -232,9 +232,9 @@ def test_cframe_of_a_null_free_table_carries_no_sidecar():
 
 def test_sidecar_survives_inline_treestore(tmp_path):
     path = str(tmp_path / "tree.b2d")
-    with blosc2.TreeStore(path, mode="w") as store:
+    with blosc2.TreeStore(path, mode="w", _c_api=False) as store:
         store["/tbl"] = make_table()
-    with blosc2.TreeStore(path, mode="r") as store:
+    with blosc2.TreeStore(path, mode="r", _c_api=False) as store:
         assert null_positions(store["/tbl"]) == list(NULL_POSITIONS)
 
 

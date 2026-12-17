@@ -17,6 +17,7 @@ import numpy as np
 import blosc2
 from blosc2.dict_store import DictStore
 from blosc2.store_links import REMOTE_STORE_LEAF
+from blosc2.tree_store_ import TreeStore
 
 if TYPE_CHECKING:
     from blosc2.c2array import C2Array
@@ -84,7 +85,7 @@ class vlmetaProxy(MutableMapping):
         return len(self._inner)
 
 
-class TreeStore(DictStore):
+class TreeStorePython(DictStore):
     """
     A hierarchical tree-based storage container for Blosc2 data.
 
@@ -155,10 +156,10 @@ class TreeStore(DictStore):
     >>> table = blosc2.CTable(Row)
     >>> _ = table.append(Row(x=1, y=1.5))
     >>> _ = table.append(Row(x=2, y=3.0))
-    >>> with blosc2.TreeStore("bundle.b2z", mode="w") as ts:
+    >>> with blosc2.TreeStore("bundle.b2z", mode="w", _c_api=False) as ts:
     ...     ts["/data/array"] = blosc2.arange(5)
     ...     ts["/data/table"] = table
-    >>> with blosc2.open("bundle.b2z", mode="r") as ts:
+    >>> with blosc2.open("bundle.b2z", mode="r", _c_api=False) as ts:
     ...     print(sorted(ts.keys()))
     ...     arr = ts["/data/array"]
     ...     tbl = ts["/data/table"]
@@ -463,7 +464,7 @@ class TreeStore(DictStore):
         ...     x: int = 0
         >>> t = blosc2.CTable(Row)
         >>> _ = t.append(Row(x=10))
-        >>> with blosc2.TreeStore("store.b2z", mode="w") as ts:
+        >>> with blosc2.TreeStore("store.b2z", mode="w", _c_api=False) as ts:
         ...     ts["/arr"] = blosc2.zeros(5, dtype="i4")
         ...     ts["/table"] = t   # CTable stored inline
 
@@ -624,16 +625,16 @@ class TreeStore(DictStore):
         ...     x: int = 0
         >>> t = blosc2.CTable(Row)
         >>> _ = t.append(Row(x=42))
-        >>> with blosc2.TreeStore("store.b2z", mode="w") as ts:
+        >>> with blosc2.TreeStore("store.b2z", mode="w", _c_api=False) as ts:
         ...     ts["/arr"] = blosc2.zeros(3, dtype="i4")
         ...     ts["/group/val"] = blosc2.ones(2, dtype="f4")
         ...     ts["/table"] = t
-        >>> with blosc2.open("store.b2z", mode="r") as ts:
+        >>> with blosc2.open("store.b2z", mode="r", _c_api=False) as ts:
         ...     arr = ts["/arr"]            # NDArray leaf
         ...     sub = ts["/group"]           # TreeStore subtree view
         ...     tbl = ts["/table"]           # CTable object
         ...     print(type(arr).__name__, type(sub).__name__, type(tbl).__name__)
-        NDArray TreeStore CTable
+        NDArray TreeStorePython CTable
         """
         key = self._validate_key(key)
         if self._is_vlmeta_key(key):
@@ -680,7 +681,7 @@ class TreeStore(DictStore):
         ...     x: int = 0
         >>> t = blosc2.CTable(Row)
         >>> _ = t.append(Row(x=1))
-        >>> with blosc2.TreeStore("store.b2z", mode="w") as ts:
+        >>> with blosc2.TreeStore("store.b2z", mode="w", _c_api=False) as ts:
         ...     ts["/arr"] = blosc2.zeros(3, dtype="i4")
         ...     ts["/table"] = t
         ...     del ts["/table"]          # removes all CTable leaves + registry entry
@@ -778,7 +779,7 @@ class TreeStore(DictStore):
         ...     x: int = 0
         >>> t = blosc2.CTable(Row)
         >>> _ = t.append(Row(x=7))
-        >>> with blosc2.TreeStore("store.b2z", mode="w") as ts:
+        >>> with blosc2.TreeStore("store.b2z", mode="w", _c_api=False) as ts:
         ...     ts["/arr"] = blosc2.zeros(2, dtype="i4")
         ...     ts["/table"] = t
         ...     print("/table" in ts)       # object root: True
@@ -820,7 +821,7 @@ class TreeStore(DictStore):
         ...     x: int = 0
         >>> t = blosc2.CTable(Row)
         >>> _ = t.append(Row(x=1))
-        >>> with blosc2.TreeStore("store.b2z", mode="w") as ts:
+        >>> with blosc2.TreeStore("store.b2z", mode="w", _c_api=False) as ts:
         ...     ts["/arr"] = blosc2.zeros(3, dtype="i4")
         ...     ts["/group/val"] = blosc2.ones(2, dtype="f4")
         ...     ts["/table"] = t
@@ -1082,7 +1083,7 @@ class TreeStore(DictStore):
 
         # Create a new TreeStore instance that shares the same underlying storage
         # but with a different subtree_path
-        subtree = TreeStore(_from_parent_store=self)
+        subtree = type(self)(_from_parent_store=self)
         subtree.subtree_path = full_path
 
         return subtree
@@ -1211,6 +1212,9 @@ class TreeStore(DictStore):
         if hasattr(self, "_inline_handles"):
             self._inline_handles.clear()
         super().discard()
+
+
+TreeStore.register(TreeStorePython)
 
 
 if __name__ == "__main__":

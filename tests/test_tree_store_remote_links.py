@@ -10,6 +10,7 @@ import pytest
 
 import blosc2
 from blosc2.store_links import REMOTE_STORE_LEAF
+from blosc2.tree_store import TreeStorePython
 from blosc2.tree_store_ import TreeStore
 
 fsspec = pytest.importorskip("fsspec")
@@ -32,7 +33,7 @@ def remote_source(tmp_path):
     }
 
 
-@pytest.mark.parametrize("writer", [TreeStore, blosc2.TreeStore])
+@pytest.mark.parametrize("writer", [TreeStore, TreeStorePython])
 @pytest.mark.parametrize("suffix", ["b2d", "b2z"])
 def test_link_roundtrip_between_backends(tmp_path, remote_source, writer, suffix):
     path = tmp_path / f"catalog.{suffix}"
@@ -42,7 +43,7 @@ def test_link_roundtrip_between_backends(tmp_path, remote_source, writer, suffix
             tree["/local"] = np.arange(2)
     if suffix == "b2d":
         assert not (path / "catalog").exists()  # No external descriptor, even at threshold=0.
-    for reader in (TreeStore, blosc2.TreeStore):
+    for reader in (TreeStore, TreeStorePython):
         with reader(path, mode="r") as tree:
             assert set(tree) == {"/catalog", "/catalog/weather", "/local"}
             assert tree.get_children("/catalog") == ["/catalog/weather"]
@@ -225,10 +226,10 @@ def test_materialization_cycle_preserves_destination(tmp_path):
 
 def test_legacy_registry_links_still_resolve(tmp_path, remote_source):
     path = tmp_path / "legacy.b2z"
-    with blosc2.TreeStore(path, mode="w") as tree:
+    with TreeStorePython(path, mode="w") as tree:
         tree._register_object(
             "/legacy", kind="remote_store", version=1, layout="reference", source=remote_source, strict=True
         )
-    with blosc2.open(path) as tree:
+    with blosc2.open(path, _c_api=False) as tree:
         with tree["/legacy"] as linked:
             np.testing.assert_array_equal(linked["data"][:], np.arange(6))
