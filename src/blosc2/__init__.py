@@ -69,6 +69,37 @@ def _configure_libtcc_runtime_path():
 
 _configure_libtcc_runtime_path()
 
+_WINDOWS_DLL_DIRECTORIES = ()
+
+
+def _configure_windows_dll_path():
+    """Make the bundled C-Blosc2 DLL discoverable before loading blosc2_ext."""
+    global _WINDOWS_DLL_DIRECTORIES
+    if platform.system() != "Windows" or not hasattr(os, "add_dll_directory"):
+        return
+
+    spec = importlib.util.find_spec("blosc2.blosc2_ext")
+    origin = None if spec is None else spec.origin
+    package_dir = Path(_PACKAGE_DIR)
+    candidates = [package_dir, package_dir / "lib", package_dir.parent / "lib"]
+    if origin:
+        ext_dir = Path(origin).resolve().parent
+        candidates.extend((ext_dir, ext_dir / "lib", ext_dir.parent / "lib"))
+
+    handles = []
+    seen = set()
+    for candidate in candidates:
+        key = str(candidate)
+        if key in seen or not candidate.is_dir():
+            continue
+        seen.add(key)
+        with contextlib.suppress(OSError):
+            handles.append(os.add_dll_directory(key))
+    _WINDOWS_DLL_DIRECTORIES = tuple(handles)
+
+
+_configure_windows_dll_path()
+
 _WASM_MINIEXPR_ENABLED = not IS_WASM
 
 __version__ = __version__
