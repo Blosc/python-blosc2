@@ -166,7 +166,7 @@ async def test_notebook_saved_plots_inline_and_raw_toggle(tmp_path, monkeypatch,
             assert app.query_one("#preview", Static).content == ""
         elif widget == "missing":
             assert "textual-image" in str(container.children[0].render())
-            from rich.console import Console
+            Console = pytest.importorskip("rich.console").Console
 
             console = Console()
             with console.capture() as capture:
@@ -196,7 +196,7 @@ def test_cells_and_outputs_are_passive_and_safe():
     assert "T: raw/notebook" in preview["message"]
     assert "O:" not in preview["message"]
     assert file.reads == [(0, file.nbytes)]
-    from rich.console import Console
+    Console = pytest.importorskip("rich.console").Console
 
     console = Console(record=True, width=100)
     header, body = make_preview_renderables(preview)

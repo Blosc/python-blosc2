@@ -13,13 +13,18 @@ import threading
 import time
 import traceback
 
-import httpx
 import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
 
-_NETWORK_ERRORS = (httpx.HTTPError,)
+_NETWORK_ERRORS = ()
+try:
+    import httpx
+except ImportError:
+    pass
+else:
+    _NETWORK_ERRORS += (httpx.HTTPError,)
 try:
     from botocore.exceptions import ProfileNotFound
 except ImportError:

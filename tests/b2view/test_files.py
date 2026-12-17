@@ -66,6 +66,7 @@ def test_missing_image_dependency_does_not_read(monkeypatch):
     ],
 )
 def test_file_action_hints_match_capabilities(name, external, toggle):
+    pytest.importorskip("rich")
     from blosc2.b2view.file_preview import file_actions, file_fallback
     from blosc2.b2view.render import make_preview_renderables
 
@@ -117,7 +118,7 @@ async def test_read_failure_preserves_metadata_and_has_safe_fallback(file_source
         assert "O: open externally" in body
         assert "T:" not in body
         assert app._selected_info.kind == "file"
-        from rich.console import Console
+        Console = pytest.importorskip("rich.console").Console
 
         console = Console(file=io.StringIO(), width=120)
         console.print(app.query_one("#metadata", Static).content)

@@ -36,9 +36,6 @@ dependencies = [
     "numpy>=1.26",
     "ndindex",
     "msgpack",
-    "pydantic",
-    "httpx[http2]",
-    "rich",
     "threadpoolctl; platform_machine != 'wasm32'",
 ]
 version = "5.0.0.alpha1"
@@ -67,6 +64,8 @@ hires = ["blosc2[images]", "matplotlib"]
 # backends (s3fs, gcsfs, adlfs...) are the caller's install:
 # `pip install "blosc2[fsspec]" s3fs`.
 fsspec = ["fsspec[http]"]
+# Remote Caterva2/HTTP access (C2Array, RemoteCTable, b2view remote downloads).
+remote = ["httpx[http2]"]
 
 [project.scripts]
 parquet-to-blosc2 = "blosc2.cli.parquet_to_blosc2:main"
@@ -81,6 +80,7 @@ dev = [
     "dask",
     "h5py",
     "hdf5plugin",
+    "httpx[http2]",
     "jupyterlab",
     "matplotlib",
     "pandas",
@@ -126,6 +126,7 @@ test = [
     "psutil; platform_machine != 'wasm32'",
     # torch is optional because it is quite large (but will still be used if found)
     # "torch; platform_machine != 'wasm32'",
+    "httpx[http2]; platform_machine != 'wasm32'",
 ]
 doc = [
     "sphinx>=8",

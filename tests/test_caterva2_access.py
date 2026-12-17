@@ -110,7 +110,7 @@ def test_direct_lookup_and_recursive_list(caterva2_source):  # noqa: F811
 
 
 def test_listing_failure_can_retry_and_limits_are_atomic(caterva2_source):  # noqa: F811
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     base, _, _, stats = caterva2_source
     with blosc2.RemoteStore(blosc2.URLPath("@public", urlbase=base), _max_nodes=5) as store:
@@ -208,7 +208,7 @@ def test_direct_format_does_not_probe(monkeypatch):
 
 @pytest.mark.parametrize("status", [401, 403, 500, 503])
 def test_discovery_preserves_http_failure(caterva2_source, status):  # noqa: F811
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     base, _, _, stats = caterva2_source
     stats["roots_status"] = status
@@ -229,7 +229,7 @@ def test_invalid_discovery_falls_back_only_in_auto(caterva2_source, monkeypatch,
 
 
 def test_discovery_redirects_timeout_and_response_limits(monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     from blosc2.caterva2_url import discover_service
 
@@ -273,7 +273,7 @@ def test_discovery_redirects_timeout_and_response_limits(monkeypatch):
 
 @pytest.mark.parametrize("encoding", ["gzip", "br", "deflate"])
 def test_discovery_rejects_encoding_before_reading(encoding, monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     from blosc2.caterva2_url import discover_service
 
@@ -294,7 +294,7 @@ def test_discovery_rejects_encoding_before_reading(encoding, monkeypatch):
 
 @pytest.mark.parametrize("fragmented", [False, True])
 def test_discovery_checks_size_before_copying(fragmented, monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     import blosc2.caterva2_url as discovery
 
@@ -321,7 +321,7 @@ def test_discovery_checks_size_before_copying(fragmented, monkeypatch):
 
 
 def test_discovery_accepts_identity_at_exact_byte_limit(monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     from blosc2.caterva2_url import discover_service
 
@@ -357,7 +357,7 @@ def test_repository_freezes_auth_context(caterva2_source):  # noqa: F811
     ],
 )
 def test_auto_discovery_scopes_ambient_credentials(destination, expected, monkeypatch):
-    import httpx
+    httpx = pytest.importorskip("httpx")
 
     from blosc2.caterva2_url import discover_service
 

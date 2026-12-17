@@ -8,11 +8,12 @@
 import pathlib
 import random
 
-import httpx
 import numpy as np
 import pytest
 
 import blosc2
+
+httpx = pytest.importorskip("httpx")
 
 pytestmark = pytest.mark.network
 
