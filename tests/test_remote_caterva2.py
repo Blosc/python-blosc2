@@ -548,7 +548,7 @@ def test_caterva2_hierarchy_materialization(caterva2_source, tmp_path):
     destination = tmp_path / "local-tree.b2z"
     with blosc2.RemoteStore(source) as store:
         store.materialize(destination)
-    with blosc2.TreeStore(destination, mode="r") as local:
+    with blosc2.TreeStore(destination, mode="r", _c_api=False) as local:
         assert local.attrs["name"] == "fixture"
         with local["table"] as copied:
             np.testing.assert_array_equal(copied.ident[:], table.ident[:])
