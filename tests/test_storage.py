@@ -145,6 +145,41 @@ def test_cparams_defaults():
     assert cparams.nthreads == blosc2.nthreads
 
 
+def test_blizz_defaults(tmp_path):
+    codec = blosc2.Codec.BLIZZ
+    assert codec.value == 6
+    if codec not in blosc2.compressor_list():
+        pytest.skip("requires a C-Blosc2 build with Blizz")
+    assert blosc2.clib_info(codec)[0] == b"Blizz"
+    data = b"Blizz" * 200
+    assert blosc2.decompress(blosc2.compress(data, codec=codec)) == data
+    with pytest.raises(ValueError, match="Cannot compress"):
+        blosc2.compress(data, codec=codec, filter=blosc2.Filter.BITSHUFFLE)
+    params = blosc2.CParams(codec=6)
+    assert params.filters == [blosc2.Filter.NOFILTER] * 6
+    assert params.splitmode is blosc2.SplitMode.NEVER_SPLIT
+    data = np.arange(1024, dtype=np.int32)
+    for value in (6, codec):
+        chunk = blosc2.compress2(data, codec=value)
+        assert blosc2.get_clib(chunk) == "Blizz"
+        assert blosc2.decompress2(chunk) == data.tobytes()
+
+    path = tmp_path / "blizz.b2nd"
+    a = blosc2.arange(data.size, dtype=data.dtype, cparams={"codec": codec}, urlpath=path)
+    assert a.cparams.filters == params.filters
+    assert a.cparams.splitmode is params.splitmode
+    del a
+    reopened = blosc2.open(path)
+    assert reopened.cparams.codec is codec
+    np.testing.assert_array_equal(reopened[:], data)
+
+    # A Blizz destination must use buffered writes instead of a compression prefilter.
+    src = blosc2.asarray(data, chunks=(512,), blocks=(128,))
+    result = (src + 1).compute(cparams={"codec": codec})
+    assert result.cparams.codec is codec
+    np.testing.assert_array_equal(result[:], data + 1)
+
+
 def test_storage_uses_default_clevel():
     assert blosc2.cparams_dflts["clevel"] == 1
     assert blosc2.SChunk().cparams.clevel == 1

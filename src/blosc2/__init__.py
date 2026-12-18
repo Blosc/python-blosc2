@@ -136,6 +136,7 @@ class Codec(Enum):
     LZ4HC = 2
     ZLIB = 4
     ZSTD = 5
+    BLIZZ = 6  #: Adaptive lossless compression with internal filters and optional BF16 packing.
     NDLZ = 32
     ZFP_ACC = 33
     ZFP_PREC = 34

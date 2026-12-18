@@ -366,6 +366,13 @@ def compute_storage_if_eligible(lazy, kwargs):
     """Stream lane-local maps or exactly aligned generator groups into storage."""
     import blosc2
 
+    # Decline before creating any file. Blizz cannot compress through a prefilter.
+    output = kwargs.get("out")
+    cp = output.cparams if isinstance(output, blosc2.NDArray) else kwargs.get("cparams") or {}
+    codec = cp.codec if isinstance(cp, blosc2.CParams) else cp.get("codec", blosc2.cparams_dflts["codec"])
+    if codec in (blosc2.Codec.BLIZZ, blosc2.Codec.BLIZZ.value):
+        return None
+
     if not lazy.inputs:
         return _compute_generator_prefilter(lazy, kwargs)
     extension = blosc2.blosc2_ext

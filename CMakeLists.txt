@@ -16,9 +16,7 @@ project(python-blosc2)
 
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 3.8.0)
-set(BLOSC2_BUNDLED_VERSION v3.9.2)
-# Or use a specific SHA:
-#set(BLOSC2_BUNDLED_VERSION 7a60bce339bd8f3b0e40d67e64eb478bb75699fd)
+set(BLOSC2_BUNDLED_VERSION 0f8f828aede7fece255f94be50dd3db8fd131570)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
