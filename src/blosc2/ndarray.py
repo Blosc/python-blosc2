@@ -41,6 +41,7 @@ from blosc2.info import InfoReporter, format_nbytes_info
 from blosc2.schunk import SChunk
 
 from .linalg import matmul
+from .storage_readers import prefilter_output_supported
 from .utils import (
     chunk_flat_index,
     get_chunks_idx,
@@ -3865,7 +3866,14 @@ def detect_aligned_chunks(
 
 
 _LOSSLESS_CODECS = frozenset(
-    (blosc2.Codec.BLOSCLZ, blosc2.Codec.LZ4, blosc2.Codec.LZ4HC, blosc2.Codec.ZLIB, blosc2.Codec.ZSTD)
+    (
+        blosc2.Codec.BLOSCLZ,
+        blosc2.Codec.LZ4,
+        blosc2.Codec.LZ4HC,
+        blosc2.Codec.ZLIB,
+        blosc2.Codec.ZSTD,
+        blosc2.Codec.BLIZZ,
+    )
 )
 _LOSSLESS_FILTERS = frozenset(
     (
@@ -6801,6 +6809,7 @@ def materialize_generator(kernel, shape, dtype, options, *, diagonal=None):
         not shape
         or not dtype.isnative
         or options.get("out") is not None
+        or not prefilter_output_supported(options)
         or not getattr(blosc2_ext, "_generator_available", lambda: False)()
     ):
         return None
@@ -6919,9 +6928,10 @@ def _ramp_fits_integer_dtype(start, step, size, dtype):
     return bounds.min <= math.trunc(start) <= bounds.max and bounds.min <= math.trunc(last) <= bounds.max
 
 
-def _native_constructor_policy(execution):
+def _native_constructor_policy(execution, options):
     return (
-        execution["jit"] in (None, False)
+        prefilter_output_supported(options)
+        and execution["jit"] in (None, False)
         and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
         and not builtins.any(
             execution.get(k)
@@ -6947,7 +6957,7 @@ def _compute_menudet_ramp(
         # byte order. Use it for the allocation as well as for the kernel.
         dtype = dtype.newbyteorder("=")
     storage_kwargs = {key: value for key, value in kwargs.items() if key not in execution}
-    if _native_constructor_policy(execution) and (
+    if _native_constructor_policy(execution, storage_kwargs) and (
         (integer_inputs and getattr(blosc2_ext, "_integer_affine_available", lambda: False)())
         or (
             dtype.kind == "f"
@@ -7006,8 +7016,10 @@ def _ramp_storage_defaults(kwargs):
     if "codec" not in cparams and blosc2.cparams_dflts["codec"] == _INITIAL_DEFAULT_CODEC:
         cparams["codec"] = blosc2.Codec.BLOSCLZ
     global_filters = blosc2.cparams_dflts["filters"]
+    codec = cparams.get("codec", blosc2.cparams_dflts["codec"])
     if (
         "filters" not in cparams
+        and codec not in (blosc2.Codec.BLIZZ, blosc2.Codec.BLIZZ.value)
         and global_filters is _INITIAL_DEFAULT_FILTERS
         and tuple(global_filters) == _INITIAL_DEFAULT_FILTER_VALUES
     ):
@@ -7489,7 +7501,7 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         return blosc2.empty(shape, dtype=dtype, **kwargs)
     if k >= shape[1] or k <= -shape[0]:
         return blosc2.zeros(shape, dtype=dtype, **kwargs)
-    direct_eye = _native_constructor_policy(execution) and (
+    direct_eye = _native_constructor_policy(execution, kwargs) and (
         (
             dtype.isnative
             and (dtype.kind in "biu" or (dtype.kind == "f" and dtype.itemsize in (4, 8)))

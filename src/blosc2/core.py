@@ -97,7 +97,8 @@ def compress(
         The filter to be activated. The
         default is :py:obj:`Filter.SHUFFLE <Filter>`.
     codec: :class:`Codec` (optional)
-        The compressor used internally in Blosc. The default is :py:obj:`Codec.BLOSCLZ <Codec>`.
+        The default is :py:obj:`Codec.ZSTD <Codec>`. With :py:obj:`Codec.BLIZZ <Codec>`,
+        the default shuffle is omitted because Blizz chooses filters per block.
     _ignore_multiple_size : bool (optional)
         If True, ignores the requirement that the length of `src` must be a multiple of `typesize`.
 

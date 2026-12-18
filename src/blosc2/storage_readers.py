@@ -412,9 +412,22 @@ def execute_native_storage_plan(lazy, output):
     )
 
 
+def prefilter_output_supported(kwargs):
+    """Check the destination before a native constructor or map creates a file."""
+    import blosc2
+
+    output = kwargs.get("out")
+    cp = output.cparams if isinstance(output, blosc2.NDArray) else kwargs.get("cparams") or {}
+    codec = cp.codec if isinstance(cp, blosc2.CParams) else cp.get("codec", blosc2.cparams_dflts["codec"])
+    return codec not in (blosc2.Codec.BLIZZ, blosc2.Codec.BLIZZ.value)
+
+
 def compute_storage_if_eligible(lazy, kwargs):
     """Stream lane-local maps or exactly aligned generator groups into storage."""
     import blosc2
+
+    if not prefilter_output_supported(kwargs):
+        return None
 
     if not lazy.inputs:
         return _compute_generator_prefilter(lazy, kwargs)

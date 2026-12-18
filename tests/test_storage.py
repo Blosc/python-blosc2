@@ -153,28 +153,47 @@ def test_cparams_defaults():
     assert cparams.nthreads == blosc2.nthreads
 
 
-def test_blosc2lz_defaults():
-    assert blosc2.Codec.BLOSC2LZ.value == 6
-    assert blosc2.Codec.BLOSC2LZ in blosc2.compressor_list()
-    data = b"Blosc2LZ" * 100
-    assert blosc2.decompress(blosc2.compress(data, codec=blosc2.Codec.BLOSC2LZ)) == data
+def test_blizz_defaults(tmp_path):
+    codec = blosc2.Codec.BLIZZ
+    assert codec.value == 6
+    if codec not in blosc2.compressor_list():
+        pytest.skip("requires a C-Blosc2 build with Blizz")
+    assert blosc2.clib_info(codec)[0] == b"Blizz"
+    data = b"Blizz" * 200
+    assert blosc2.decompress(blosc2.compress(data, codec=codec)) == data
     with pytest.raises(ValueError, match="Cannot compress"):
-        blosc2.compress(data, codec=blosc2.Codec.BLOSC2LZ, filter=blosc2.Filter.BITSHUFFLE)
+        blosc2.compress(data, codec=codec, filter=blosc2.Filter.BITSHUFFLE)
     params = blosc2.CParams(codec=6)
     assert params.filters == [blosc2.Filter.NOFILTER] * 6
     assert params.splitmode is blosc2.SplitMode.NEVER_SPLIT
     data = np.arange(1024, dtype=np.int32)
-    for codec in (6, blosc2.Codec.BLOSC2LZ):
-        chunk = blosc2.compress2(data, codec=codec)
+    for value in (6, codec):
+        chunk = blosc2.compress2(data, codec=value)
+        assert blosc2.get_clib(chunk) == "Blizz"
         assert blosc2.decompress2(chunk) == data.tobytes()
+
+    path = tmp_path / "blizz.b2nd"
+    a = blosc2.arange(data.size, dtype=data.dtype, cparams={"codec": codec}, urlpath=path)
+    assert a.cparams.filters == params.filters
+    assert a.cparams.splitmode is params.splitmode
+    del a
+    reopened = blosc2.open(path)
+    assert reopened.cparams.codec is codec
+    np.testing.assert_array_equal(reopened[:], data)
+
+    # A Blizz destination must use buffered writes instead of a compression prefilter.
+    src = blosc2.asarray(data, chunks=(512,), blocks=(128,))
+    result = (src + 1).compute(cparams={"codec": codec})
+    assert result.cparams.codec is codec
+    np.testing.assert_array_equal(result[:], data + 1)
 
 
 def test_second_codec_chunks(tmp_path):
-    # Repeat a packed group of noisy BF16 weights so a second codec can shrink it.
-    words = np.random.default_rng(42).integers(0, 65536, 64, dtype="<u2")
-    bits = np.tile((words & 0x83FF) | 0x3C00, 256).astype("<u2")
+    # Repeat noisy BF16 weights out of phase with Blizz's midpoint probe.
+    words = np.random.default_rng(42).integers(0, 65536, 96, dtype="<u2")
+    bits = np.resize((words & 0x83FF) | 0x3C00, 16384).astype("<u2")
     params = {
-        "codec": blosc2.Codec.BLOSC2LZ,
+        "codec": blosc2.Codec.BLIZZ,
         "typesize": 2,
         "filters": [],
         "splitmode": blosc2.SplitMode.NEVER_SPLIT,
@@ -191,7 +210,7 @@ def test_second_codec_chunks(tmp_path):
     assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
     schunk.append_data(raw)
     with pytest.raises(ValueError, match="second codec"):
-        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.BLOSC2LZ)
+        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.BLIZZ)
     assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
     schunk.append_data(raw)
     schunk.cparams = blosc2.CParams(**params, second_codec=None)

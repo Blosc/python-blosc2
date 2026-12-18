@@ -1,4 +1,4 @@
-"""Prepare matching Blosc2LZ/GEMV fixtures and time public Python calls.
+"""Prepare matching Blizz/GEMV fixtures and time public Python calls.
 
 Example: bf16_gemv.py prepare /tmp/random-matrix random
          bf16_gemv.py public /tmp/random-matrix fused --threads 1
@@ -32,7 +32,7 @@ QWEN_PROJECTIONS = {
 }
 
 
-def blosc2lz_stats(array):
+def blizz_stats(array):
     """Count escapes from v1 wire lengths, outside the timed interval."""
     import struct
 
@@ -89,14 +89,14 @@ def prepare(args):
     for row in range(0, len(ref), 64):
         ref[row : row + 64] = a[row : row + 64].astype("f8") @ x.astype("f8")
     ref.tofile(args.directory / "ref.bin")
-    for name in ("raw", "lz4", "blosc2lz", "fp32"):
+    for name in ("raw", "lz4", "blizz", "fp32"):
         data = a.astype("f4") if name == "fp32" else a
         cp = {
-            "codec": blosc2.Codec.BLOSC2LZ if name == "blosc2lz" else blosc2.Codec.LZ4,
-            "clevel": int(name in ("blosc2lz", "lz4")),
+            "codec": blosc2.Codec.BLIZZ if name == "blizz" else blosc2.Codec.LZ4,
+            "clevel": int(name in ("blizz", "lz4")),
             "nthreads": 1,
         }
-        if name == "blosc2lz":
+        if name == "blizz":
             cp.update(filters=[blosc2.Filter.NOFILTER] * 6, splitmode=blosc2.SplitMode.NEVER_SPLIT)
         start = time.perf_counter()
         arr = blosc2.asarray(
@@ -115,7 +115,7 @@ def prepare(args):
         print(
             json.dumps(
                 dict(
-                    **(blosc2lz_stats(arr) if name == "blosc2lz" else {}),
+                    **(blizz_stats(arr) if name == "blizz" else {}),
                     arm=name,
                     bytes=arr.schunk.cbytes,
                     file_bytes=Path(arr.schunk.urlpath).stat().st_size,
@@ -134,15 +134,15 @@ def codec(args):
     step = source.chunks[0]
     bands = [words[i : i + step] for i in range(0, len(words), step)]
     dest = [np.empty_like(b) for b in bands]
-    for name in ("raw", "lz4", "blosc2lz"):
+    for name in ("raw", "lz4", "blizz"):
         params = {
-            "codec": blosc2.Codec.BLOSC2LZ if name == "blosc2lz" else blosc2.Codec.LZ4,
+            "codec": blosc2.Codec.BLIZZ if name == "blizz" else blosc2.Codec.LZ4,
             "clevel": int(name != "raw"),
             "typesize": 2,
             "nthreads": 1,
             "blocksize": int(np.prod(source.blocks)) * 2,
         }
-        if name == "blosc2lz":
+        if name == "blizz":
             params.update(filters=[blosc2.Filter.NOFILTER] * 6, splitmode=blosc2.SplitMode.NEVER_SPLIT)
         enc, dec = [], []
         for i in range(args.repeat + 1):
@@ -171,7 +171,7 @@ def codec(args):
 
 
 def public(args):
-    filename = "blosc2lz" if args.arm in ("auto", "fused", "buffered") else args.arm
+    filename = "blizz" if args.arm in ("auto", "fused", "buffered") else args.arm
     path = args.directory / f"{filename}.b2nd"
     a = (
         blosc2.open(path, mode="r")
@@ -209,10 +209,10 @@ def public(args):
 
 
 def public_gemm(args):
-    """Time public matmul including allocation, final rounding, and Blosc2LZ output compression."""
-    w = blosc2.ndarray_from_cframe((args.directory / "blosc2lz.b2nd").read_bytes(), copy=False)
+    """Time public matmul including allocation, final rounding, and Blizz output compression."""
+    w = blosc2.ndarray_from_cframe((args.directory / "blizz.b2nd").read_bytes(), copy=False)
     seed = np.fromfile(args.directory / "x.bin", "<u2").view(bf16)
-    cp = {"codec": blosc2.Codec.BLOSC2LZ, "nthreads": args.threads}
+    cp = {"codec": blosc2.Codec.BLIZZ, "nthreads": args.threads}
     with blas_threads(args.threads):
         for n in (1, 2, 4, 8, 16, 32, 64):
             x = np.stack([np.roll(seed, -37 * j) for j in range(n)], axis=1)
@@ -226,7 +226,7 @@ def public_gemm(args):
                 samples.append((time.perf_counter_ns() - start) / 1e6)
                 if i == 0:
                     assert y._native_execution_report["route"].startswith("native-bf16-")
-                    assert y.schunk.cparams.codec == blosc2.Codec.BLOSC2LZ
+                    assert y.schunk.cparams.codec == blosc2.Codec.BLIZZ
                     for row in range(0, w.shape[0], w.shape[0] // 3 + 1):
                         ref = w[row].astype("f8") @ x.astype("f8")
                         np.testing.assert_allclose(y[row].astype("f4"), ref, rtol=0.005, atol=0.001)
@@ -272,7 +272,7 @@ def production_projection(args):
         raise ValueError("repeat and threads must be positive")
     params = {
         "raw": {"codec": blosc2.Codec.LZ4, "clevel": 0, "nthreads": args.threads},
-        "blosc2lz": {"codec": blosc2.Codec.BLOSC2LZ, "clevel": 1, "nthreads": args.threads},
+        "blizz": {"codec": blosc2.Codec.BLIZZ, "clevel": 1, "nthreads": args.threads},
     }
     weights = {}
     for name in params:
@@ -282,13 +282,13 @@ def production_projection(args):
             if args.file
             else blosc2.ndarray_from_cframe(path.read_bytes(), copy=False)
         )
-    raw, blosc2lz = weights["raw"], weights["blosc2lz"]
-    assert raw.dtype == blosc2lz.dtype == np.dtype(bf16)
-    assert raw.shape == blosc2lz.shape
-    assert raw.chunks == blosc2lz.chunks
-    assert raw.blocks == blosc2lz.blocks
+    raw, blizz = weights["raw"], weights["blizz"]
+    assert raw.dtype == blizz.dtype == np.dtype(bf16)
+    assert raw.shape == blizz.shape
+    assert raw.chunks == blizz.chunks
+    assert raw.blocks == blizz.blocks
     assert raw.schunk.cparams.clevel == 0
-    assert blosc2lz.schunk.cparams.codec == blosc2.Codec.BLOSC2LZ
+    assert blizz.schunk.cparams.codec == blosc2.Codec.BLIZZ
     m, k = raw.shape
     batches = (1, 8, 32, 64)
     x = np.random.default_rng(42).standard_normal((max(batches), k), dtype=np.float32).astype(bf16)
@@ -297,7 +297,7 @@ def production_projection(args):
     for start in range(0, m, raw.chunks[0]):
         region = slice(start, min(start + raw.chunks[0], m))
         w = raw[region]
-        np.testing.assert_array_equal(w.view("u2"), blosc2lz[region].view("u2"))
+        np.testing.assert_array_equal(w.view("u2"), blizz[region].view("u2"))
         ref[:, region] = x64 @ w.astype("f8").T
     del x64, w
 
@@ -308,7 +308,7 @@ def production_projection(args):
                 x[:batch],
                 chunks=(batch, min(2048, k)),
                 blocks=(batch, min(256, k)),
-                cparams=params["blosc2lz"],
+                cparams=params["blizz"],
             )
             chunks, blocks = (batch, min(256, m)), (batch, min(64, m))
             layouts = ("default_grid",) if args.default_grid else ("transpose_b", "weight_first")

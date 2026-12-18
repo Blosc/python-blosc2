@@ -40,7 +40,7 @@ class CParams:
     ----------
     codec: :class:`Codec` or int
         The compressor code. Default is :py:obj:`Codec.ZSTD <Codec>`.
-        Blosc2LZ selects filters internally and defaults to unsplit blocks.
+        Blizz selects filters internally and defaults to unsplit blocks.
         At levels 1–5 it can pack BF16 weights losslessly for direct use in matrix products.
     codec_meta: int
         The metadata for the compressor code. Default is 0.
@@ -106,7 +106,7 @@ class CParams:
             with contextlib.suppress(ValueError):
                 self.tuner = blosc2.Tuner(self.tuner)
 
-        if self.codec == blosc2.Codec.BLOSC2LZ:
+        if self.codec == blosc2.Codec.BLIZZ:
             if self.filters == default_filters() and not any(self.filters_meta):
                 self.filters = [blosc2.Filter.NOFILTER] * 6
             if self.splitmode in (blosc2.SplitMode.AUTO_SPLIT, blosc2.SplitMode.FORWARD_COMPAT_SPLIT):

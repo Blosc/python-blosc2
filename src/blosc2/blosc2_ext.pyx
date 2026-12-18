@@ -4510,7 +4510,7 @@ cpdef compress(src, int32_t typesize=8, int clevel=9, filter=blosc2.Filter.SHUFF
     cdef int32_t len_dest =  <int32_t> len(dest)
     cdef int size
     cdef int filter_ = filter.value if isinstance(filter, Enum) else 0
-    if codec == blosc2.Codec.BLOSC2LZ and filter == blosc2.Filter.SHUFFLE:
+    if codec == blosc2.Codec.BLIZZ and filter == blosc2.Filter.SHUFFLE:
         filter_ = 0
     _dest = <void*> <char *> dest
     if _nogil_enter(RELEASEGIL):
@@ -4635,10 +4635,13 @@ def clib_info(codec):
     if blosc2_compname_to_compcode(codec) < 0:
         raise ValueError("The compression library is not supported.")
     rc = blosc2_get_complib_info(codec, &clib, &version)
-    if rc >= 0:
-        return clib, version
-    else:
+    if rc < 0:
         raise ValueError("The compression library is not supported.")
+    try:
+        return clib, version
+    finally:
+        free(clib)
+        free(version)
 
 def get_clib(bytesobj):
     rc = blosc2_cbuffer_complib(<void *> <char*> bytesobj)
@@ -4887,9 +4890,9 @@ cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
         cparams.nthreads = 1
     cparams.blocksize = kwargs.get('blocksize', blosc2.cparams_dflts['blocksize'])
     splitmode = kwargs.get('splitmode', blosc2.cparams_dflts['splitmode'])
-    if cparams.compcode == blosc2.Codec.BLOSC2LZ.value:
-        if splitmode in (blosc2.SplitMode.AUTO_SPLIT, blosc2.SplitMode.FORWARD_COMPAT_SPLIT):
-            splitmode = blosc2.SplitMode.NEVER_SPLIT
+    cdef bint blizz = cparams.compcode == blosc2.Codec.BLIZZ.value
+    if blizz and splitmode in (blosc2.SplitMode.AUTO_SPLIT, blosc2.SplitMode.FORWARD_COMPAT_SPLIT):
+        splitmode = blosc2.SplitMode.NEVER_SPLIT
     cparams.splitmode = splitmode.value
     # TODO: support the commented ones in the future
     #schunk_c = kwargs.get('schunk', blosc2.cparams_dflts['schunk'])
@@ -4900,7 +4903,7 @@ cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs):
         cparams.filters_meta[i] = 0
 
     filters = kwargs.get('filters', blosc2.cparams_dflts['filters'])
-    if cparams.compcode == blosc2.Codec.BLOSC2LZ.value and 'filters' not in kwargs:
+    if blizz and 'filters' not in kwargs:
         filters = [blosc2.Filter.NOFILTER] * BLOSC2_MAX_FILTERS
     if len(filters) > BLOSC2_MAX_FILTERS:
         raise ValueError(f"filters list cannot exceed {BLOSC2_MAX_FILTERS}")
@@ -10206,6 +10209,9 @@ def menudet_prefilter_inputs_eligible(inputs, allow_numpy=False, output=None, ou
     if not b2_artifact_descriptor_available() or blosc2.IS_WASM or len(inputs) > 128:
         return False
     if not inputs and not isinstance(output, NDArray):
+        return False
+    # Blizz needs a complete input block and cannot run a prefilter.
+    if isinstance(output, NDArray) and (<NDArray>output).array.sc.compcode == blosc2.Codec.BLIZZ.value:
         return False
     first = next((source for source in inputs.values() if isinstance(source, NDArray)), None)
     if first is None and (allow_numpy or not inputs):

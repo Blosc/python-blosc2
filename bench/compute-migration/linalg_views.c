@@ -116,7 +116,7 @@ static int bf16_replay(int argc, char **argv) {
   REQUIRE(file || !strcmp(argv[6], "ram"));
   REQUIRE(stored || !strcmp(argv[7], "fp32"));
   REQUIRE(fused || fp32 || !strcmp(arm, "buffered") || !strcmp(arm, "lz4") || !strcmp(arm, "raw"));
-  const char *name = fused || !strcmp(arm, "buffered") ? "blosc2lz" : arm;
+  const char *name = fused || !strcmp(arm, "buffered") ? "blizz" : arm;
   char filename[64], path[4096];
   snprintf(filename, sizeof(filename), "%s.b2nd", name);
   REQUIRE(snprintf(path, sizeof(path), "%s/%s", dir, filename) < (int)sizeof(path));
@@ -249,7 +249,7 @@ static int bf16_gemm_replay(int argc, char **argv) {
   blosc2_set_nthreads((int16_t)threads);
   REQUIRE(b2nd_init_cblas() >= 0);
   size_t bytes;
-  void *frame = load_file(dir, raw ? "raw.b2nd" : "blosc2lz.b2nd", &bytes);
+  void *frame = load_file(dir, raw ? "raw.b2nd" : "blizz.b2nd", &bytes);
   b2nd_array_t *w = NULL;
   REQUIRE(b2nd_from_cframe(frame, (int64_t)bytes, false, &w) == 0 && w->ndim == 2);
   int64_t m = w->shape[0], k = w->shape[1];
