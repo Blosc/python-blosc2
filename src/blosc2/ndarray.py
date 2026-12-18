@@ -3854,7 +3854,14 @@ def detect_aligned_chunks(
 
 
 _LOSSLESS_CODECS = frozenset(
-    (blosc2.Codec.BLOSCLZ, blosc2.Codec.LZ4, blosc2.Codec.LZ4HC, blosc2.Codec.ZLIB, blosc2.Codec.ZSTD)
+    (
+        blosc2.Codec.BLOSCLZ,
+        blosc2.Codec.LZ4,
+        blosc2.Codec.LZ4HC,
+        blosc2.Codec.ZLIB,
+        blosc2.Codec.ZSTD,
+        blosc2.Codec.BLIZZ,
+    )
 )
 _LOSSLESS_FILTERS = frozenset(
     (
@@ -6905,8 +6912,10 @@ def _ramp_storage_defaults(kwargs):
     if "codec" not in cparams and blosc2.cparams_dflts["codec"] == _INITIAL_DEFAULT_CODEC:
         cparams["codec"] = blosc2.Codec.BLOSCLZ
     global_filters = blosc2.cparams_dflts["filters"]
+    codec = cparams.get("codec", blosc2.cparams_dflts["codec"])
     if (
         "filters" not in cparams
+        and codec not in (blosc2.Codec.BLIZZ, blosc2.Codec.BLIZZ.value)
         and global_filters is _INITIAL_DEFAULT_FILTERS
         and tuple(global_filters) == _INITIAL_DEFAULT_FILTER_VALUES
     ):

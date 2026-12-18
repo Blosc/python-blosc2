@@ -92,12 +92,13 @@ def compress(
         The data type size. The default is 8, or `src.itemsize` if it exists.
     clevel: int (optional)
         The compression level from 0 (no compression) to 9
-        (maximum compression).  The default is 9.
+        (maximum compression). The default is 1.
     filter: :class:`Filter` (optional)
         The filter to be activated. The
         default is :py:obj:`Filter.SHUFFLE <Filter>`.
     codec: :class:`Codec` (optional)
-        The compressor used internally in Blosc. The default is :py:obj:`Codec.BLOSCLZ <Codec>`.
+        The default is :py:obj:`Codec.ZSTD <Codec>`. With :py:obj:`Codec.BLIZZ <Codec>`,
+        the default shuffle is omitted because Blizz chooses filters per block.
     _ignore_multiple_size : bool (optional)
         If True, ignores the requirement that the length of `src` must be a multiple of `typesize`.
 
@@ -1425,8 +1426,14 @@ def compressor_list(plugins: bool = False) -> list:
     :func:`~blosc2.set_compressor`
 
     """
-    cap = blosc2.GLOBAL_REGISTERED_CODECS_STOP if plugins else blosc2.DEFINED_CODECS_STOP
-    return [key for key in blosc2.Codec if key.value <= cap]
+    # Older extensions do not expose the native compressor list.
+    builtin = getattr(blosc2_ext, "BUILTIN_CODECS", ("BLOSCLZ", "LZ4", "LZ4HC", "ZLIB", "ZSTD"))
+    return [
+        codec
+        for codec in blosc2.Codec
+        if codec.name in builtin
+        or (plugins and blosc2.DEFINED_CODECS_STOP < codec.value <= blosc2.GLOBAL_REGISTERED_CODECS_STOP)
+    ]
 
 
 def set_blocksize(blocksize: int = 0) -> None:
