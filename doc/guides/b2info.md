@@ -161,7 +161,7 @@ $ b2info temps.b2nd --json --attrs
 | `tuple` | `{"__type__": "tuple", "items": [...]}` |
 | `set` | `{"__type__": "set", "items": [...]}`, with the items sorted |
 | NaN, infinity | `{"__type__": "float", "value": "NaN"}` (or `"Infinity"`, `"-Infinity"`) |
-| `dict` with keys that are not strings | `{"__type__": "dict", "items": [[key, value], ...]}` |
+| `dict` with keys that are not strings, or with a `"__type__"` key | `{"__type__": "dict", "items": [[key, value], ...]}` |
 | any other type | `{"__type__": "repr", "repr": "..."}` |
 
 Strings, numbers, booleans, `None`, lists and dictionaries with string keys are

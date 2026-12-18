@@ -51,11 +51,22 @@ def _read_attrs(obj) -> dict | None:
     return None if attrs is None else dict(attrs)
 
 
+def _store_summary_items(obj) -> list[tuple[str, object]]:
+    """The store fields of ``info_items`` minus ``contents``: entries are counted, not sorted or drawn."""
+    return [
+        ("type", type(obj).__name__),
+        ("urlpath", obj.localpath),
+        ("mode", obj.mode),
+        ("format", "b2z" if obj.is_zip_store else "b2d"),
+        ("entries", len(obj.keys())),  # not len(obj): it also counts a TreeStore's internal keys
+    ]
+
+
 def _summary_items(obj, tree: bool = False, attrs: bool = False) -> list[tuple[str, object]]:
-    items = obj.info_items
     if isinstance(obj, blosc2.DictStore) and not tree:
-        # A store's hierarchy is shown only with --tree.
-        items = [(key, value) for key, value in items if key != "contents"]
+        items = _store_summary_items(obj)  # a store's hierarchy is built only with --tree
+    else:
+        items = obj.info_items
     if attrs:
         user_attrs = _read_attrs(obj)
         if user_attrs is None:
@@ -108,8 +119,9 @@ def attrs_to_json(value):
             items = sorted(value, key=repr)
         return {"__type__": "set", "items": [attrs_to_json(v) for v in items]}
     if isinstance(value, dict):
-        if all(isinstance(k, str) for k in value):
+        if "__type__" not in value and all(isinstance(k, str) for k in value):
             return {k: attrs_to_json(v) for k, v in value.items()}
+        # Non-string keys, or a "__type__" key that would look like one of our tags.
         return {
             "__type__": "dict",
             "items": [[attrs_to_json(k), attrs_to_json(v)] for k, v in value.items()],

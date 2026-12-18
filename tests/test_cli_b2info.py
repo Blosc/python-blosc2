@@ -19,6 +19,7 @@ import pytest
 
 import blosc2
 from blosc2.cli.b2info import attrs_to_json, main
+from blosc2.info import info_text_report
 
 # --------------------------------------------------------------------------
 # Fixtures: every container is built inside tmp_path
@@ -93,6 +94,7 @@ ATTRS_VALUES = {
     "floor": float("-inf"),
     "header": {b"SIMPLE": True},
     "nested": {"inner": [b"\x01", float("nan"), (3, 4)]},
+    "fake_tag": {"__type__": "bytes", "base64": "YQ=="},  # a plain dict, not bytes
 }
 
 
@@ -161,6 +163,32 @@ def test_text_empty_store(capsys, tmp_path):
     code, out, _ = run(capsys, str(path))
     assert code == 0
     assert "entries : 0" in out
+
+
+@pytest.mark.parametrize("fixture", ["dictstore_path", "treestore_path"])
+def test_text_store_summary_matches_info_items(request, capsys, fixture):
+    # The store summary keeps every info_items field except contents, with the same values.
+    path = request.getfixturevalue(fixture)
+    store = blosc2.open(path)
+    expected = info_text_report([(key, value) for key, value in store.info_items if key != "contents"])
+    store.close()
+    code, out, _ = run(capsys, path)
+    assert code == 0
+    assert out == expected
+
+
+@pytest.mark.parametrize("fixture", ["dictstore_path", "treestore_path"])
+def test_text_store_summary_builds_no_tree(request, capsys, monkeypatch, fixture):
+    def no_tree(self, keys):
+        raise AssertionError("the store tree was built")
+
+    for cls in (blosc2.DictStore, blosc2.TreeStore):
+        monkeypatch.setattr(cls, "_info_contents", no_tree)
+    path = request.getfixturevalue(fixture)
+    code, _, err = run(capsys, path)
+    assert code == 0, err
+    with pytest.raises(AssertionError, match="tree was built"):  # --tree still builds it
+        main([path, "--tree"])
 
 
 def test_text_matches_info(capsys, ndarray_path):
@@ -371,6 +399,10 @@ def attrs_json(capsys, attrs_path):
                 ]
             },
         ),
+        (
+            "fake_tag",
+            {"__type__": "dict", "items": [["__type__", "bytes"], ["base64", "YQ=="]]},
+        ),
     ],
 )
 def test_attrs_json_encoding(attrs_json, key, expected):
@@ -407,6 +439,25 @@ def test_attrs_json_treestore_root_only(capsys, treestore_path):
     ],
 )
 def test_attrs_to_json_direct(value, expected):
+    assert attrs_to_json(value) == expected
+
+
+# A user dict with a "__type__" key is escaped, so it can't pass for one of our tags.
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            {"__type__": "bytes", "base64": "YQ=="},
+            {"__type__": "dict", "items": [["__type__", "bytes"], ["base64", "YQ=="]]},
+        ),
+        (  # only the inner dict is escaped
+            {"meta": {"__type__": "x"}},
+            {"meta": {"__type__": "dict", "items": [["__type__", "x"]]}},
+        ),
+        ({"type": "sensor"}, {"type": "sensor"}),  # only the exact "__type__" key counts
+    ],
+)
+def test_attrs_to_json_escapes_type_key(value, expected):
     assert attrs_to_json(value) == expected
 
 
@@ -452,12 +503,28 @@ def test_error_non_container_store_file(capsys, tmp_path, name, extra):
     )
 
 
-@pytest.fixture
-def ref_attrs_path(tmp_path):
-    path = tmp_path / "withref.b2nd"
-    arr = blosc2.zeros(3, dtype="i4", urlpath=str(path), mode="w")
-    arr.attrs["ref"] = blosc2.Ref.urlpath_ref(str(tmp_path / "other.b2nd"))
-    return str(path)
+@pytest.fixture(params=["ndarray", "schunk", "treestore", "nested"])
+def ref_attrs_path(request, tmp_path):
+    """A container with a stored blosc2.Ref in its attrs, for each attrs-bearing type."""
+    ref = blosc2.Ref.urlpath_ref(str(tmp_path / "other.b2nd"))
+    if request.param == "ndarray":
+        path = str(tmp_path / "withref.b2nd")
+        arr = blosc2.zeros(3, dtype="i4", urlpath=path, mode="w")
+        arr.attrs["ref"] = ref
+    elif request.param == "schunk":
+        path = str(tmp_path / "withref.b2frame")
+        schunk = blosc2.SChunk(chunksize=40, urlpath=path, mode="w")
+        schunk.attrs["ref"] = ref
+    elif request.param == "treestore":
+        path = str(tmp_path / "withref.b2z")
+        with blosc2.TreeStore(path, mode="w") as store:
+            store["/a"] = blosc2.zeros(3, dtype="i4")
+            store.attrs["ref"] = ref
+    else:  # a Ref nested inside a value, not at the top level
+        path = str(tmp_path / "nestedref.b2nd")
+        arr = blosc2.zeros(3, dtype="i4", urlpath=path, mode="w")
+        arr.attrs["refs"] = [1, ref]
+    return path
 
 
 @pytest.mark.parametrize("extra", [["--attrs"], ["--json", "--attrs"]])
