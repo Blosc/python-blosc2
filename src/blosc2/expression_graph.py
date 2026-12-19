@@ -1462,6 +1462,7 @@ def _numpy1_array_types():
         blosc2.NDArray,
         blosc2.NDField,
         blosc2.SimpleProxy,
+        blosc2.C2Array,
         blosc2.RemoteArray,
         blosc2.Proxy,
         blosc2.ProxyNDField,
