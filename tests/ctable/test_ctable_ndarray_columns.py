@@ -71,6 +71,70 @@ def test_ndarray_col_axis_reductions_and_where():
     np.testing.assert_array_equal(filtered.id[:], np.array([2], dtype=np.int32))
 
 
+@pytest.mark.parametrize("storage", ["mask", "sentinel"])
+def test_ordered_column_reductions_bind_physical_rows(monkeypatch, storage):
+    @dataclass
+    class Vectors:
+        key: int = blosc2.field(blosc2.int32())
+        v: object = blosc2.field(blosc2.ndarray((2,), dtype=np.float32, nullable=True, null_storage=storage))
+
+    values = [(0, [3, 4]), (1, [1, 0]), (2, None), (3, [0, 8]), (4, [1, 2])]
+    table = blosc2.CTable(Vectors, new_data=values, expected_size=12)
+    table.delete([1])
+    col = table.sort_by("key", ascending=False, view=True).v
+    raw = col._raw_col
+    getitem = blosc2.NDArray.__getitem__
+
+    def no_gather(source, item):
+        assert source is not raw
+        return getitem(source, item)
+
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", no_gather)
+    assert col.is_null().tolist() == [False, False, True, False]
+    assert col.null_count() == 1
+    np.testing.assert_array_equal(col.sum(axis=1), [3, 8, 7])
+    np.testing.assert_array_equal(col.sum(axis=1, where="key != 4"), [8, 7])
+    np.testing.assert_array_equal(col.argmax(axis=0), [2, 1])
+    np.testing.assert_allclose(col.norm(axis=-1), [np.sqrt(5), 8, 5])
+    assert col.norm(ord=1) == 14
+    assert col.sum(where=np.array([True, False, True, False])) == 3
+
+
+def test_boolean_array_column_reductions():
+    @dataclass
+    class Flags:
+        flags: object = blosc2.field(blosc2.ndarray((2,), dtype=np.bool_))
+
+    table = blosc2.CTable(Flags, new_data=[([False, True],), ([True, True],)])
+    assert table.flags.any()
+    assert not table.flags.all()
+    table.delete([0])
+    assert table.flags.all()
+    table.delete([0])
+    assert not table.flags.any()
+    assert table.flags.all()
+
+
+def test_row_views_read_selected_storage(monkeypatch):
+    t = table()
+    t.append((3, np.arange(3, dtype="f4"), np.arange(12, dtype="f4").reshape(2, 2, 3)))
+    t.delete([0])
+    data = t.image[:]
+    view = t.image.row_transformer[::-1, 0, None, :]
+
+    def no_materialization(self, key):
+        pytest.fail("A row reduction read the full logical column")
+
+    monkeypatch.setattr(type(t.image), "__getitem__", no_materialization)
+    expected = data[:, ::-1, 0, None, :]
+    np.testing.assert_array_equal(view.sum(axis=-1).evaluate_existing(t), expected.sum(axis=-1))
+    flat = expected.reshape(len(data), -1)
+    np.testing.assert_array_equal(view.argmax().evaluate_existing(t), flat.argmax(axis=1))
+    np.testing.assert_allclose(view.norm().evaluate_existing(t), np.linalg.norm(flat, axis=1))
+    assert "min(norm(axis=1))" in t.image.summary()
+    assert t.id.sum(axis=-1) == 5
+
+
 def test_generated_col_transformer_lifecycle():
     """Append, refresh, and a vector-returning transformer, in one lifecycle."""
     t = table()

@@ -69,8 +69,7 @@ Both functions accept the same keyword-only parameters:
     * - ``fp_accuracy``
       - ``FPAccuracy.DEFAULT``
        - Floating-point function accuracy for supported miniexpr kernels,
-         including interpreted execution. It is not a compiler flag and
-         does not control NumPy fallbacks. Use a :class:`blosc2.FPAccuracy` member.
+         including interpreted execution. Use a :class:`blosc2.FPAccuracy` member.
          Eligible typed expressions preserve NumPy-style intermediate dtypes
          while using SLEEF's 1 ULP mode for ``HIGH`` when SLEEF is available and
          the math backend is automatic or explicitly set to ``"sleef"``.

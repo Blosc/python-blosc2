@@ -1297,8 +1297,8 @@ def set_nthreads(nthreads: int) -> int:
     variable (e.g., ``export BLOSC_NTHREADS=1``), which :attr:`~blosc2.nthreads`
     then starts from. While it is set, C-Blosc2 uses it for every compression and
     decompression, over this function and the ``nthreads`` of :class:`CParams` and
-    :class:`DParams`. Expression execution uses native miniexpr scheduling or
-    explicit NumPy fallbacks; NumExpr thread settings do not affect Blosc2.
+    :class:`DParams`. C-Blosc2 schedules built-in expressions.
+    NumExpr thread settings do not affect Blosc2.
 
     The maximum number of threads for Blosc is :math:`2^{31} - 1`. In some
     cases, Blosc gets better results if you set the number of threads

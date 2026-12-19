@@ -184,8 +184,10 @@ def public(args):
     ref = np.fromfile(args.directory / "ref.bin", "<f8")
     selection = nullcontext()
     if args.arm in ("buffered", "fused"):
-        call = partial(blosc2.blosc2_ext._matmul_float, bf16_fused=args.arm == "fused")
-        selection = patch.object(blosc2.blosc2_ext, "_matmul_float", call)
+        ext = blosc2.blosc2_ext
+        entry = "_contract_views" if hasattr(ext, "_contract_views") else "_matmul_float"
+        call = partial(getattr(ext, entry), bf16_fused=args.arm == "fused")
+        selection = patch.object(ext, entry, call)
     with selection, blas_threads(args.threads):
         samples = []
         for i in range(args.repeat + 1):

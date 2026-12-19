@@ -187,27 +187,14 @@ class MenudetFunction:
 
     def _specialize(self, inputs):
         from . import jit_config
-        from .menudet_kernel import MENUDET_EXECUTION_ENV
+        from .menudet_kernel import MENUDET_EXECUTION_ENV, specialization_environment
 
         dtypes = {name: np.dtype(value.dtype).newbyteorder("=") for name, value in inputs.items()}
         options = jit_config.configured_execution_options()
         key = (
             tuple((name, dtype.str) for name, dtype in dtypes.items()),
             tuple(options.items()),
-            tuple(
-                (name, os.environ.get(name))
-                for name in (
-                    "ME_DSL_JIT",
-                    "BLOSC_ME_JIT",
-                    "ME_DSL_JIT_COMPILER",
-                    "ME_SIMD_MATH_BACKEND",
-                    "ME_DSL_FP_MODE",
-                    "CC",
-                    "CFLAGS",
-                    "ME_DSL_JIT_TCC_OPTIONS",
-                    "ME_DSL_JIT_LIBTCC_PATH",
-                )
-            ),
+            specialization_environment(),
         )
         with self._lock:
             if key not in self._kernels:

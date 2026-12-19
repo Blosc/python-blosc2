@@ -12,11 +12,6 @@ from blosc2.graph_plan import NativeGraph
 from blosc2.typed_exec import lower_typed_graph, prepare_typed_plan
 from conftest import requires_fp_observation, requires_parallel_threads
 
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires the opt-in C-Blosc2 typed executor",
-)
-
 
 @pytest.mark.parametrize(
     "expression",
@@ -41,7 +36,7 @@ def test_general_stages_adapter_parity_and_budget(expression, dtype, monkeypatch
     def forbidden(*args, **kwargs):
         pytest.fail("typed stage prepare/inspect/specialize/execute reached the adapter")
 
-    monkeypatch.setattr("blosc2.graph_plan.NativeGraphHandle", forbidden)
+    monkeypatch.setattr("blosc2.blosc2_ext.NativeGraphHandle", forbidden)
     schedule = native.specialize({"x": (values.dtype, values.shape)}, tile_items=3)
     budget = schedule.info()["intermediate_bytes"]
     assert budget > 0
@@ -122,16 +117,20 @@ def test_general_source_stage_preflight_and_no_replay():
     assert report["stages"] == 3
 
 
-def test_compressed_stage_capability_rejects_without_materialization(monkeypatch):
+def test_compressed_stages_without_materialization(monkeypatch):
     graph = NativeGraph.from_expression("x - sum(x)", {"x": "float64"}, jit=False, _executor="c-blosc2")
     array = blosc2.asarray(np.arange(8, dtype="float64"))
 
     def forbidden(*args, **kwargs):
-        pytest.fail("staged capability rejection read a compressed operand")
+        pytest.fail("Staged graph materialized the compressed operand")
 
     monkeypatch.setattr(blosc2.NDArray, "__getitem__", forbidden)
-    with pytest.raises(NotImplementedError, match="Compressed staged"):
-        graph.evaluate_sources({"x": array})
+    result = graph.evaluate_sources({"x": array})
+    np.testing.assert_array_equal(result, np.arange(8.0) - 28)
+    with pytest.raises(NotImplementedError, match="resident output"):
+        graph.evaluate_sources({"x": array}, out=array)
+    schedule = graph.specialize({"x": (array.dtype, array.shape)})
+    assert not schedule.admit_array_output({"x": array}, array)
 
 
 @pytest.mark.parametrize("shape", [(0, 4), (2, 0), ()])
@@ -373,7 +372,7 @@ def test_imported_menudet_stages_without_native_artifact_parser(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("typed imported stages consulted a native interchange/artifact parser")
 
-    monkeypatch.setattr("blosc2.graph_plan.NativeGraphHandle", forbidden)
+    monkeypatch.setattr("blosc2.blosc2_ext.NativeGraphHandle", forbidden)
     typed = NativeGraph(document, jit=False, _executor="c-blosc2")
     typed = NativeGraph.from_json(typed.to_json(), jit=False, _executor="c-blosc2")
     assert typed.stages == baseline.stages

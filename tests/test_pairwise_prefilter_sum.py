@@ -8,17 +8,14 @@ import pytest
 import blosc2
 
 pytestmark = pytest.mark.skipif(
-    blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)(),
+    (blosc2.IS_WASM),
     reason="Requires native fixed-leaf pairwise sums",
 )
 
 
 @pytest.fixture
-def automatic_pairwise(monkeypatch, automatic_native_runtime):
-    from blosc2 import native_graph, resident_execution
+def automatic_pairwise(monkeypatch, native_graph_runtime):
 
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
-    monkeypatch.setattr(resident_execution, "MINIMUM_WORKER_ITEMS", 1)
     previous = blosc2.nthreads
     yield
     blosc2.set_nthreads(previous)

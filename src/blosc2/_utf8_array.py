@@ -62,17 +62,9 @@ _DATA_CHUNKS = (2**21,)  # 2 MiB chunks of UTF-8 bytes
 # when the gap between consecutive row indices exceeds this many rows.
 _GATHER_GAP = 1024
 
-# Multiplier for the byte-hash in factorize_span (same mixer as
-# groupby._factorize_fixed_width_str).
-_HASH_MIX = np.uint64(0x9E3779B97F4A7C15)
-
-#: Nominal row span for evaluating an expression over utf8 operands.
-UTF8_EXPR_SPAN = 65536
-
-#: Byte ceiling for one span's fixed-width ``<Un`` materialization.  A span is
-#: sized to the *longest* value in it, so a single 4 KB row among short ones
-#: would otherwise cost 65536 x 4096 x 4 = 1 GiB.
-UTF8_EXPR_BUDGET = 64 << 20
+# Zero selects the C executor's defaults. Smaller limits exercise bounded execution.
+UTF8_EXPR_SPAN = 0
+UTF8_EXPR_BUDGET = 0
 
 
 def utf8_compute_error(lead: str, *, source: str, compute: str, assignable: bool = True) -> str:
@@ -98,44 +90,54 @@ def utf8_compute_error(lead: str, *, source: str, compute: str, assignable: bool
     )
 
 
-def utf8_span_dtype(span: np.ndarray) -> np.dtype:
-    """Fixed-width ``U`` dtype wide enough for every value in *span*.
+def _bind_utf8_comparisons(tree, columns, operands, arrays, sentinels, valids, n, n_phys):
+    import ast
 
-    The width is span-local and data-dependent, whereas miniexpr bakes output
-    widths in at compile time, so round it up to a power of two: a column then
-    costs a handful of distinct compilations instead of one per span.
-    """
-    longest = max((len(s) for s in span), default=0)
-    return np.dtype(f"<U{1 << max(0, longest - 1).bit_length()}")
+    class Comparisons(ast.NodeTransformer):
+        # MiniExpr orders numeric keys. UTF-8 orders the original byte strings.
+        def visit_Compare(self, node):
+            if len(node.ops) != 1:
+                return self.generic_visit(node)
+            op = {
+                ast.Eq: "eq",
+                ast.NotEq: "ne",
+                ast.Lt: "lt",
+                ast.LtE: "le",
+                ast.Gt: "gt",
+                ast.GtE: "ge",
+            }.get(type(node.ops[0]))
+            left, right = node.left, node.comparators[0]
+            if op and isinstance(left, ast.Constant):
+                op = {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}.get(op, op)
+                left, right = right, left
+            if not op or not isinstance(left, ast.Name) or left.id not in arrays:
+                return self.generic_visit(node)
+            if isinstance(right, ast.Name) and right.id in arrays:
+                name, other = right.id, arrays[right.id]
+            elif isinstance(right, ast.Constant) and isinstance(right.value, str):
+                name, other = None, right.value
+            else:
+                return self.generic_visit(node)
+            mask = arrays[left.id].compare_span(
+                other,
+                op,
+                0,
+                n,
+                size=n_phys,
+                valid=valids.get(left.id),
+                sentinel=sentinels[left.id],
+                other_valid=valids.get(name),
+                other_sentinel=sentinels.get(name),
+            )
+            key = f"cmp{len(columns)}"
+            while key in columns:
+                key += "_"
+            columns[key] = (mask, None, None, False, None, None)
+            return ast.Name(key, ast.Load())
 
-
-def utf8_spans(arrays: dict, n_logical: int, span_rows: int, budget: int):
-    """Yield ``(start, stop)`` row spans to materialize, longest value first.
-
-    Splits the nominal *span_rows* further whenever the widest value in it
-    would push the ``<Un`` buffer past *budget*.  The widths come from the
-    offsets-derived byte lengths, which bound the codepoint count, so no span
-    is read twice to size it.
-    """
-    for start in range(0, n_logical, span_rows):
-        stop = min(start + span_rows, n_logical)
-        widest = max(a._span_max_bytes(start, stop) for a in arrays.values())
-        per_row = 4 * max(1, 1 << max(0, widest - 1).bit_length()) * len(arrays)
-        rows = max(1, min(stop - start, budget // per_row))
-        for a in range(start, stop, rows):
-            yield a, min(a + rows, stop)
-
-
-def _span_null_mask(raw: np.ndarray, sentinel, valid, start: int, stop: int) -> np.ndarray | None:
-    """Which rows of one span are null, or ``None`` when the operand has no nulls.
-
-    Whichever channel the operand uses: a sentinel found among *raw*'s values,
-    or a slice of a mask-storage column's validity sidecar.
-    """
-    if sentinel is not None:
-        return raw == sentinel
-    if valid is not None:
-        return ~np.asarray(valid[start:stop], dtype=bool)
+    tree = Comparisons().visit(tree)
+    if isinstance(tree.body, ast.Name) and tree.body.id in columns.keys() - arrays.keys() - operands.keys():
+        return columns[tree.body.id][0]
     return None
 
 
@@ -151,109 +153,74 @@ def utf8_span_eval(
     span_rows: int = UTF8_EXPR_SPAN,
     budget: int = UTF8_EXPR_BUDGET,
 ):
-    """Evaluate *expr* in row spans, materializing utf8 operands per span.
+    """Bind UTF-8 bytes, offsets and null channels to one native formula.
 
-    *arrays* maps operand name to :class:`UTF8Array`, *sentinels* maps the same
-    names to each one's null sentinel (or ``None``), and *n_phys* is the length
-    of the result; rows past the utf8 operands' logical length keep the zero
-    value of the result dtype.  A bool or numeric result is a NumPy array; a
-    **string** result is a :class:`UTF8Array`, following the contagion rule --
-    a string-returning expression with a utf8 operand stays variable-width
-    rather than widening every row to miniexpr's compile-time bound.  It is
-    built by extending span by span, so only one span's ``<Un`` block is ever
-    live.
-
-    Nulls are materialized to ``""`` so no string kernel ever sees a sentinel,
-    and nullity is re-applied afterwards: a boolean result is forced ``False``
-    (SQL ``WHERE`` semantics), a string result gets the sentinel back.  A string
-    result therefore needs the operands to agree on one sentinel, and raises
-    ``ValueError`` when they do not.
-
-    A **mask-storage** operand has no sentinel to find in its values -- its null
-    rows already hold the ``""`` fill, which other rows may legitimately share --
-    so it names its validity sidecar in *valids* instead (physical, ``True`` =
-    not null).  Either channel feeds the same per-span *nulls*, so a boolean
-    result is forced ``False`` for those rows just the same.  A **string** result
-    keeps the fill: there is no sentinel to write back, and a bare
-    :class:`UTF8Array` has nowhere to carry a validity channel of its own.
-
-    Span operands are handed over as blosc2 arrays rather than NumPy ones: the
-    NumPy route evaluates through ``slices_eval``, which never reaches
-    miniexpr, so the string kernels would be bypassed for correct-looking
-    results.  *strict* (``strict_miniexpr``) is the assertion that pins that
-    down; tests set it, callers leave the numpy fallback in place.
+    A Boolean result rejects rows with missing values. Text keeps a common
+    sentinel, or the physical fill for a mask-backed column. Table capacity
+    beyond the logical rows stays empty. Both modes use the native executor.
     """
+    import ast
+
     import blosc2
+    from blosc2.lazyexpr import evaluation_mode, get_expr_globals, get_expr_operands, validate_expr
+    from blosc2.utils import canonicalize_miniexpr_functions
 
-    n_logical = min(len(a) for a in arrays.values())
-    compute_kwargs = {"strict_miniexpr": True} if strict else {}
-    # One result column, so one sentinel.  Reading it off whichever operand came
-    # first would make the answer depend on the operand mapping's order, so a
-    # disagreement is refused instead -- but only where it shows, on a string
-    # result; a boolean one forces nulls False whatever they were spelled as.
-    distinct_sentinels = sorted({v for v in sentinels.values() if v is not None})
-    null_value = distinct_sentinels[0] if distinct_sentinels else None
+    n = min(len(a) for a in arrays.values())
+    if not n:
+        return np.zeros(n_phys, dtype=bool)
+    validate_expr(expr)
+    tree = ast.parse(expr, mode="eval")
+    if evaluation_mode() != "safe":
+        allowed = get_expr_globals(expr)
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id not in allowed
+            ):
+                raise NameError(f"name {node.func.id!r} is not defined")
+    if not get_expr_operands(expr).intersection(arrays):
+        # An unused UTF-8 binding only supplies the requested row extent.
+        result = np.asarray(blosc2.lazyexpr(expr, operands).compute(strict_miniexpr=strict))
+        out = np.zeros(n_phys, dtype=result.dtype)
+        out[:n] = result
+        return out
+    valids = valids or {}
+    columns = {name: (v, None, None, False, None, None) for name, v in operands.items()}
+    for name, arr in arrays.items():
+        arr.flush()
+        columns[name] = (arr.data, valids.get(name), sentinels[name], False, arr.offsets, None)
 
-    out = None
-    utf8_out = None
-    for start, stop in utf8_spans(arrays, n_logical, span_rows, budget):
-        span = {k: blosc2.asarray(np.asarray(v[start:stop])) for k, v in operands.items()}
-        nulls = None
-        for name, arr in arrays.items():
-            raw = np.asarray(arr[start:stop])
-            mask = _span_null_mask(
-                raw, sentinels[name], None if valids is None else valids.get(name), start, stop
-            )
-            if mask is not None and mask.any():
-                nulls = mask if nulls is None else (nulls | mask)
-                raw = np.where(mask, "", raw)
-            span[name] = blosc2.asarray(raw.astype(utf8_span_dtype(raw)))
-        res = np.asarray(blosc2.lazyexpr(expr, span).compute(**compute_kwargs))
-        if nulls is not None:
-            if res.dtype.kind == "b":
-                res = res & ~nulls
-            elif res.dtype.kind == "U" and null_value is not None:
-                # The sentinel may be wider than the computed values.
-                res = np.where(
-                    nulls,
-                    null_value,
-                    res.astype(f"<U{max(res.dtype.itemsize // 4, len(null_value))}"),
-                )
-        if res.dtype.kind == "U":
-            if len(distinct_sentinels) > 1:
-                raise ValueError(
-                    f"utf8 operands carry different null sentinels ({distinct_sentinels}); "
-                    "a string result can only have one, and picking one of them would "
-                    "silently relabel the other's nulls. Give the operands a common "
-                    "null_value, or compute on fixed-width arrays (blosc2.from_utf8)."
-                )
-            if utf8_out is None:
-                utf8_out = UTF8Array(blosc2.utf8(null_value=null_value))
-            # tolist() gives plain str, which is UTF8Array.extend's fast path.
-            utf8_out.extend(res.tolist())
-            continue
-        if out is None:
-            out = np.zeros(n_phys, dtype=res.dtype)
-        out[start:stop] = res
-    if utf8_out is not None:
-        # Rows past the utf8 operands' logical length: the string zero value.
-        utf8_out.extend([""] * (n_phys - len(utf8_out)))
-        utf8_out.flush()
-        return utf8_out
-    if out is None:  # no rows at all
-        out = np.zeros(n_phys, dtype=np.bool_)
-    return out
+    direct = _bind_utf8_comparisons(tree, columns, operands, arrays, sentinels, valids, n, n_phys)
+    if direct is not None:
+        return direct
+    expr = canonicalize_miniexpr_functions(ast.unparse(tree))
+    dtypes = {k: np.dtype("U1" if k in arrays else v[0].dtype) for k, v in columns.items()}
+    dtypes = {k: np.dtype("f4") if v.kind == "f" and v.itemsize == 2 else v for k, v in dtypes.items()}
+    dtype = blosc2.blosc2_ext.me_output_dtype(expr, dtypes)
+    if dtype is None:
+        raise ValueError(f"Unsupported UTF8 expression: {expr}")
+    if dtype.kind != "U":
+        out = np.zeros(n_phys, dtype=dtype)
+        blosc2.blosc2_ext._eval_utf8(expr, columns, n, span_rows, budget, output=out)
+        return out
+    distinct = sorted({v for v in sentinels.values() if v is not None})
+    if len(distinct) > 1:
+        raise ValueError(
+            f"utf8 operands carry different null sentinels ({distinct}). Give them a common null_value."
+        )
+    spec = blosc2.utf8(null_value=distinct[0] if distinct else None)
+    offsets, data = _new_backend_arrays()
+    offsets.resize((n_phys + 1,))
+    blosc2.blosc2_ext._eval_utf8(expr, columns, n, span_rows, budget, offsets=offsets, data=data)
+    return UTF8Array(spec, offsets, data)
 
 
 class UTF8LazyExpr:
     """A deferred expression with at least one :class:`UTF8Array` operand.
 
-    ``LazyExpr`` cannot hold one: a variable-width column is not an expression
-    operand, and wrapping it widens every row to a fixed ``<Un`` and drops
-    evaluation into the NumPy ``slices_eval`` path.  This evaluates through
-    :func:`utf8_span_eval` instead, so the span budget applies, miniexpr is
-    actually reached, and a string result comes back as a ``UTF8Array``
-    (the contagion rule) rather than a fixed-width array.
+    The native executor reads offset and data arrays on independent grids.
+    Text results keep the variable-width layout.
 
     Only whole-array evaluation is offered — ``compute()``, ``[:]`` — matching
     the DSL-kernel columns in :class:`~blosc2.CTable`, which materialize for
@@ -279,8 +246,7 @@ class UTF8LazyExpr:
         """Evaluate the whole expression.
 
         Returns a :class:`UTF8Array` for a string result and a NumPy array for
-        a boolean or numeric one.  ``strict_miniexpr=True`` asserts that
-        evaluation really did reach miniexpr rather than a NumPy fallback.
+        a boolean or numeric one. ``strict_miniexpr`` remains accepted.
         """
         if item not in ((), slice(None), Ellipsis):
             raise NotImplementedError(
@@ -313,7 +279,7 @@ class UTF8LazyExpr:
         return f"UTF8LazyExpr({self.expression!r}, shape={self.shape})"
 
 
-# Fallback for comparisons against anything that is not a scalar str.
+# NumPy-compatible comparison spellings.
 _COMPARE_OPS = {
     "==": operator.eq,
     "!=": operator.ne,
@@ -322,30 +288,6 @@ _COMPARE_OPS = {
     ">": operator.gt,
     ">=": operator.ge,
 }
-
-
-def _factorize_byte_rows(mat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Exact factorization of the rows of a ``(k, L)`` uint8 matrix.
-
-    Returns ``(rep_rows, inverse)`` where ``rep_rows`` holds one representative
-    row index per distinct byte string (in unspecified group order — the
-    caller re-sorts groups) and ``inverse`` maps each row to its group.
-    Hashes each row into one uint64 and factorizes the integers, with a
-    vectorized verify pass; on a hash collision, falls back to an exact sort
-    of the raw rows.
-    """
-    h = mat[:, 0].astype(np.uint64)
-    for i in range(1, mat.shape[1]):
-        h = (h * _HASH_MIX) ^ mat[:, i]
-    hash_uniques, inverse = np.unique(h, return_inverse=True)
-    rep_rows = np.empty(len(hash_uniques), dtype=np.int64)
-    rep_rows[inverse] = np.arange(len(mat))
-    if not (mat == mat[rep_rows][inverse]).all():  # collision: exact fallback
-        as_void = np.ascontiguousarray(mat).view([("", np.uint8, mat.shape[1])]).ravel()
-        void_uniques, inverse = np.unique(as_void, return_inverse=True)
-        rep_rows = np.empty(len(void_uniques), dtype=np.int64)
-        rep_rows[inverse] = np.arange(len(mat))
-    return rep_rows, inverse
 
 
 def have_string_dtype() -> bool:
@@ -390,6 +332,33 @@ def _encode_utf8_kernel():
     except ImportError:
         return None
     return getattr(utf8_ext, "encode_utf8_span", None)
+
+
+def _encode_rows(values: list[str]):
+    kernel = _encode_utf8_kernel()
+    if kernel is not None and values:
+        data_arr, lengths = kernel(values)
+    elif values and all(v.isascii() for v in values):
+        data_arr = np.frombuffer("".join(values).encode("ascii"), dtype=np.uint8)
+        lengths = np.fromiter(map(len, values), dtype=np.int64, count=len(values))
+    else:
+        encoded = [v.encode("utf-8") for v in values]
+        data_arr = np.frombuffer(b"".join(encoded), dtype=np.uint8)
+        lengths = np.fromiter((len(e) for e in encoded), dtype=np.int64, count=len(encoded))
+    return data_arr, lengths
+
+
+def utf8_literal_column(other):
+    """Bind scalar or sequence literals for comparison and membership."""
+    if isinstance(other, str):
+        data = np.frombuffer(other.encode("utf-8"), dtype=np.uint8)
+        offsets = np.array([0, data.size], dtype=np.int64)
+    else:
+        data, lengths = _encode_rows(other)
+        offsets = np.empty(len(other) + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(lengths, out=offsets[1:])
+    return data, None, None, False, offsets, None
 
 
 def _new_backend_arrays(cparams=None, dparams=None, *, offsets_urlpath=None, data_urlpath=None):
@@ -529,27 +498,6 @@ class UTF8Array:
             out[i] = blob[rel[i] : rel[i + 1]].decode("utf-8")
         return out
 
-    def _span_max_bytes(self, a: int, b: int) -> int:
-        """Longest UTF-8 byte length among rows ``[a, b)``.
-
-        Read from the offsets alone -- no row is decoded.  A byte length bounds
-        the codepoint count, so callers sizing a fixed-width ``U`` buffer can
-        use this directly.
-        """
-        b = min(b, len(self))
-        if b <= a:
-            return 0
-        np_rows = self._persisted_rows
-        widest = 0
-        if a < np_rows:
-            offs = np.asarray(self._offsets[a : min(b, np_rows) + 1], dtype=np.int64)
-            if offs.size > 1:
-                widest = int(np.diff(offs).max())
-        if b > np_rows:
-            pending = self._pending[max(0, a - np_rows) : b - np_rows]
-            widest = max(widest, max((len(s.encode("utf-8")) for s in pending), default=0))
-        return widest
-
     def _gather_persisted(self, indices: np.ndarray) -> np.ndarray:
         """Gather persisted rows at *indices* (any order) as a StringDType array.
 
@@ -613,16 +561,7 @@ class UTF8Array:
         ``pos + len(values)`` becomes the new persisted row count; the byte
         blob and offsets after ``pos`` are rewritten.
         """
-        kernel = _encode_utf8_kernel()
-        if kernel is not None and values:
-            data_arr, lengths = kernel(values)
-        elif values and all(v.isascii() for v in values):
-            data_arr = np.frombuffer("".join(values).encode("ascii"), dtype=np.uint8)
-            lengths = np.fromiter(map(len, values), dtype=np.int64, count=len(values))
-        else:
-            encoded = [v.encode("utf-8") for v in values]
-            data_arr = np.frombuffer(b"".join(encoded), dtype=np.uint8)
-            lengths = np.fromiter((len(e) for e in encoded), dtype=np.int64, count=len(encoded))
+        data_arr, lengths = _encode_rows(values)
         if pos == 0:
             start = 0
         elif pos == self._persisted_rows:
@@ -845,22 +784,43 @@ class UTF8Array:
     # Comparisons
     # ------------------------------------------------------------------
 
-    def _compare(self, other: Any, op: str) -> np.ndarray:
-        """Element-wise comparison, returning a boolean mask.
+    def compare_span(
+        self,
+        other,
+        op,
+        start,
+        stop,
+        *,
+        size=None,
+        valid=None,
+        sentinel=None,
+        other_valid=None,
+        other_sentinel=None,
+    ):
+        """Compare UTF-8 bytes directly, with optional table null channels."""
+        import blosc2
 
-        A scalar ``str`` is answered by the raw-byte scanners, which never
-        decode a row.  Anything else (a list, an ndarray, another
-        :class:`UTF8Array`) is materialized and handed to NumPy.
-        """
-        if isinstance(other, str):
-            n = len(self)
-            if op in ("==", "!="):
-                mask = self.equal_mask_span(other, 0, n)
-                return ~mask if op == "!=" else mask
-            lt, gt = self.order_masks_span(other, 0, n)
-            return {"<": lt, ">": gt, "<=": ~gt, ">=": ~lt}[op]
-        right = other[:] if isinstance(other, UTF8Array) else other
-        return _COMPARE_OPS[op](np.asarray(self[:]), right)
+        self.flush()
+        left = (self.data, valid, sentinel, False, self.offsets, None)
+        if isinstance(other, UTF8Array):
+            other.flush()
+            right = (other.data, other_valid, other_sentinel, False, other.offsets, None)
+        else:
+            right = utf8_literal_column(other)
+        n = stop - start
+        return blosc2.blosc2_ext._compare_utf8(left, right, op, start, n, n if size is None else size)
+
+    def _compare(self, other: Any, op: str) -> np.ndarray:
+        """Return a Boolean mask in logical row order."""
+        fn = _COMPARE_OPS[op]
+        if isinstance(other, np.ndarray) and other.ndim <= 1 and other.dtype.kind in "UT":
+            other = other.tolist()
+        if isinstance(other, tuple | list) and all(isinstance(v, str) for v in other):
+            other = list(other)
+        elif not isinstance(other, str | UTF8Array):
+            return fn(np.asarray(self[:]), other)
+        n = len(self) if isinstance(other, str) else np.broadcast_shapes(self.shape, (len(other),))[0]
+        return self.compare_span(other, fn.__name__, 0, n)
 
     # Identity hashing is kept: these objects were hashable before __eq__ was
     # defined, and an element-wise __eq__ never returns a bool for the hash
@@ -986,90 +946,24 @@ class UTF8Array:
         array of the distinct values sorted ascending and ``codes`` (int64,
         length ``b - a``) maps each row to its value — the same contract as
         ``np.unique(values, return_inverse=True)``, but computed from the raw
-        offsets/bytes buffers via :class:`UTF8Factorizer`: only the distinct
-        values are ever decoded to ``str``.  Pending rows are flushed first.
+        offsets/bytes buffers. Only distinct values are decoded.
         """
-        fact = self.factorizer()
-        codes = fact.codes_for_span(a, b)
-        uniques = fact.uniques()
-        order = np.argsort(uniques, kind="stable")
-        rank = np.empty(len(order), dtype=np.int64)
-        rank[order] = np.arange(len(order))
-        return rank[codes], uniques[order]
+        codes, strings = self._factorize(a, b)
+        return codes, np.asarray(strings, dtype=self._dtype)
+
+    def _factorize(self, start, stop, **kwargs):
+        import blosc2
+
+        self.flush()
+        return blosc2.blosc2_ext._factorize_utf8(self.data, self.offsets, start, stop - start, **kwargs)
 
     def equal_mask_span(self, value: str, a: int, b: int) -> np.ndarray:
-        """Boolean mask for persisted rows ``[a, b)``: row bytes == *value*'s UTF-8 bytes.
-
-        Compares raw bytes with no decode: rows are first filtered by byte
-        length, then the surviving candidates are compared byte-by-byte with
-        whole-array gathers (one comparison per byte position of *value*).
-        """
-        self.flush()
-        enc = value.encode("utf-8")
-        length = len(enc)
-        target = np.frombuffer(enc, dtype=np.uint8)
-        offs = np.asarray(self._offsets[a : b + 1], dtype=np.int64)
-        rel = offs - int(offs[0])
-        data = np.asarray(self._data[int(offs[0]) : int(offs[-1])])
-        lengths = np.diff(rel)
-        mask = lengths == length
-        if length and mask.any():
-            cand = np.flatnonzero(mask)
-            idx = rel[cand]
-            hit = np.ones(len(idx), dtype=np.bool_)
-            for i in range(length):
-                hit &= data[idx] == target[i]
-                idx = idx + 1
-            mask[cand[~hit]] = False
-        return mask
+        """Return the raw byte equality mask for rows in [a, b)."""
+        return self.compare_span(value, "eq", a, b)
 
     def order_masks_span(self, value: str, a: int, b: int) -> tuple[np.ndarray, np.ndarray]:
-        """Return ``(lt, gt)`` boolean masks comparing rows ``[a, b)`` to *value*.
-
-        Byte-lexicographic comparison, which equals Unicode code-point order
-        for valid UTF-8.  A row where neither mask is True is equal to
-        *value*.  Rows are grouped by byte length (each row touched once);
-        within a group, bytes are compared position by position against
-        *value*'s bytes with whole-array gathers.
-        """
-        self.flush()
-        target = np.frombuffer(value.encode("utf-8"), dtype=np.uint8)
-        probe_len = len(target)
-        n = b - a
-        lt = np.zeros(n, dtype=np.bool_)
-        gt = np.zeros(n, dtype=np.bool_)
-        if n == 0:
-            return lt, gt
-        offs = np.asarray(self._offsets[a : b + 1], dtype=np.int64)
-        rel = offs - int(offs[0])
-        data = np.asarray(self._data[int(offs[0]) : int(offs[-1])])
-        lengths = np.diff(rel)
-        starts = rel[:-1]
-        if int(lengths.max()) <= 65536:
-            distinct_lengths = np.flatnonzero(np.bincount(lengths))
-        else:
-            distinct_lengths = np.unique(lengths)
-        for length in distinct_lengths:
-            length = int(length)
-            rows = np.flatnonzero(lengths == length)
-            m = min(length, probe_len)
-            undecided = np.ones(len(rows), dtype=np.bool_)
-            row_lt = np.zeros(len(rows), dtype=np.bool_)
-            row_gt = np.zeros(len(rows), dtype=np.bool_)
-            idx = starts[rows]
-            for i in range(m):
-                byte = data[idx]
-                row_lt |= undecided & (byte < target[i])
-                row_gt |= undecided & (byte > target[i])
-                undecided &= byte == target[i]
-                idx = idx + 1
-            if length < probe_len:
-                row_lt |= undecided  # row is a strict byte-prefix of value
-            elif length > probe_len:
-                row_gt |= undecided  # value is a strict byte-prefix of row
-            lt[rows] = row_lt
-            gt[rows] = row_gt
-        return lt, gt
+        """Return the less-than and greater-than masks for rows in [a, b)."""
+        return self.compare_span(value, "lt", a, b), self.compare_span(value, "gt", a, b)
 
     def arrow_slice(self, pa, a: int, b: int, null_value: str | None = None, *, valid=None):
         """Persisted rows ``[a, b)`` as a ``pyarrow.LargeStringArray``.
@@ -1113,40 +1007,7 @@ class UTF8Array:
             n, pa.py_buffer(rel), pa.py_buffer(data), validity, null_count
         )
 
-    def _max_char_len(self, *, span_rows: int = UTF8_EXPR_SPAN) -> int:
-        """Longest value in codepoints, without decoding a row.
-
-        A UTF-8 codepoint starts at every byte that is *not* a continuation
-        byte (``0b10xxxxxx``), so counting those over a row's byte range gives
-        its length in characters -- the width a fixed-width ``U`` array needs.
-        Byte lengths alone would only bound it, over-allocating up to 4x on
-        non-ASCII text.
-
-        Byte lengths come from the offsets, so a span whose longest row cannot
-        beat the running best is skipped without reading any data at all, and
-        an all-ASCII span settles from the offsets alone.
-        """
-        self.flush()
-        n = len(self)
-        widest = 0
-        for start in range(0, n, span_rows):
-            stop = min(start + span_rows, n)
-            offs = np.asarray(self._offsets[start : stop + 1], dtype=np.int64)
-            byte_max = int(np.diff(offs).max(initial=0))
-            if byte_max <= widest:
-                continue  # bytes bound codepoints, so this span cannot win
-            raw = np.asarray(self._data[offs[0] : offs[-1]], dtype=np.uint8)
-            if not (raw & 0x80).any():
-                widest = byte_max  # pure ASCII: one byte per codepoint
-                continue
-            # Cumulative sums rather than reduceat: empty rows repeat an offset,
-            # which reduceat reads as "to the end" instead of as a zero count.
-            cumulative = np.concatenate(([0], np.cumsum((raw & 0xC0) != 0x80)))
-            rel = offs - offs[0]
-            widest = max(widest, int((cumulative[rel[1:]] - cumulative[rel[:-1]]).max(initial=0)))
-        return widest
-
-    def astype(self, dtype=None, *, span_rows: int = UTF8_EXPR_SPAN) -> np.ndarray:
+    def astype(self, dtype=None, *, span_rows: int = 65536) -> np.ndarray:
         """Materialize as a fixed-width NumPy ``U`` array.
 
         This is the conversion half of the rule utf8 columns follow for
@@ -1178,20 +1039,19 @@ class UTF8Array:
         >>> arr.astype().dtype
         dtype('<U5')
         """
+        import blosc2
+
+        if span_rows <= 0:
+            raise ValueError("span_rows must be positive")
+        dtype = np.dtype("U" if dtype is None else dtype)
+        if dtype.kind != "U":
+            raise ValueError(f"astype() on a UTF8Array needs a U dtype, got {dtype!r}.")
         self.flush()
-        if dtype is None or (isinstance(dtype, str) and dtype in ("U", "<U", ">U", "=U")):
-            dtype = np.dtype(f"<U{max(1, self._max_char_len(span_rows=span_rows))}")
-        else:
-            dtype = np.dtype(dtype)
-            if dtype.kind != "U":
-                raise ValueError(f"astype() on a UTF8Array needs a U dtype, got {dtype!r}.")
-            if dtype.itemsize == 0:
-                dtype = np.dtype(f"<U{max(1, self._max_char_len(span_rows=span_rows))}")
-        n = len(self)
-        out = np.empty(n, dtype=dtype)
-        for start in range(0, n, span_rows):
-            stop = min(start + span_rows, n)
-            out[start:stop] = self._read_span(start, stop)
+        if not dtype.itemsize:
+            width = blosc2.blosc2_ext._unpack_utf8(self.data, self.offsets, span_rows)
+            dtype = np.dtype(f"U{max(1, width)}")
+        out = np.empty(len(self), dtype=dtype)
+        blosc2.blosc2_ext._unpack_utf8(self.data, self.offsets, span_rows, out)
         return out
 
     def copy(self, spec=None, **kwargs: Any) -> UTF8Array:
@@ -1208,8 +1068,6 @@ def repeated_utf8(count: int, fill: str) -> UTF8Array:
     """Construct the offsets and byte storage of a repeated UTF-8 scalar."""
     import blosc2
 
-    if not getattr(blosc2.blosc2_ext, "_repeat_bytes_available", lambda: False)():
-        return to_utf8(itertools.repeat(fill, count))
     if count <= 0:
         return UTF8Array(blosc2.utf8())
     pattern = fill.encode("utf-8")
@@ -1372,101 +1230,21 @@ def asarray_utf8(array, copy=None, **kwargs) -> UTF8Array:
 
 
 class UTF8Factorizer:
-    """Incremental factorizer over a :class:`UTF8Array`'s rows.
-
-    Successive :meth:`codes_for_span` calls share a vocabulary: each row is
-    hashed from its raw bytes and matched against the known values of its
-    byte length (``np.searchsorted`` on sorted hashes plus a vectorized
-    byte-equality verify), so only rows carrying *new* values pay a sort
-    (via :func:`_factorize_byte_rows`).  Codes are global across spans, in
-    first-appearance order; :meth:`uniques` returns the decoded vocabulary in
-    that same order.  No row is ever decoded — only the distinct values.
-
-    A hash collision between a new value and an already-known value of the
-    same byte length is not resolved: the new value always gets a fresh
-    code, even in the (unhandled) case where its decoded string equals an
-    existing vocabulary entry's. No downstream consumer merges groups by
-    decoded value, so such a collision would silently split what should be
-    one group into two rather than being caught -- an accepted, unmitigated
-    risk given how vanishingly rare it is with 64-bit hashes, not a
-    guarantee that it is otherwise resolved.
-    """
+    """Assign first-occurrence codes across spans, decoding only new keys."""
 
     def __init__(self, arr: UTF8Array) -> None:
-        arr.flush()
+        import blosc2
+
         self._arr = arr
+        self._history = blosc2.blosc2_ext._UTF8History()
         self._values: list[str] = []
-        self._empty_code: int | None = None
-        # byte length -> (sorted hashes, codes aligned to them, (D, L) rep bytes)
-        self._by_len: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
 
     def uniques(self) -> np.ndarray:
         """The vocabulary so far, decoded, in global code order."""
         return np.array(self._values, dtype=self._arr._dtype)
 
     def codes_for_span(self, a: int, b: int) -> np.ndarray:
-        """Global codes (int64) for persisted rows ``[a, b)``."""
-        n = b - a
-        codes = np.empty(max(n, 0), dtype=np.int64)
-        if n <= 0:
-            return codes
-        offs = np.asarray(self._arr._offsets[a : b + 1], dtype=np.int64)
-        start, end = int(offs[0]), int(offs[-1])
-        rel = offs - start
-        data = np.asarray(self._arr._data[start:end]) if end > start else np.empty(0, dtype=np.uint8)
-        lengths = np.diff(rel)
-        if int(lengths.max()) <= 65536:
-            distinct_lengths = np.flatnonzero(np.bincount(lengths))
-        else:
-            distinct_lengths = np.unique(lengths)
-        for length in distinct_lengths:
-            length = int(length)
-            rows = np.flatnonzero(lengths == length)
-            if length == 0:
-                if self._empty_code is None:
-                    self._empty_code = len(self._values)
-                    self._values.append("")
-                codes[rows] = self._empty_code
-                continue
-            # Column-wise gather: reusing one index vector is ~2x faster than
-            # materializing the (k, L) int64 index matrix of a 2-D gather.
-            mat = np.empty((len(rows), length), dtype=np.uint8)
-            idx = rel[rows]
-            for i in range(length):
-                mat[:, i] = data[idx]
-                idx += 1
-            h = mat[:, 0].astype(np.uint64)
-            for i in range(1, length):
-                h = (h * _HASH_MIX) ^ mat[:, i]
-            miss = np.ones(len(rows), dtype=np.bool_)
-            entry = self._by_len.get(length)
-            if entry is not None:
-                sorted_h, code_at, rep_mat = entry
-                pos = np.searchsorted(sorted_h, h)
-                pos[pos == len(sorted_h)] = 0  # equality check below rejects
-                hit = sorted_h[pos] == h
-                if hit.any():
-                    # One full-row compare beats gathering the hit rows out of
-                    # mat first (hits are usually nearly all rows).
-                    good = np.flatnonzero(hit & (mat == rep_mat[pos]).all(axis=1))
-                    codes[rows[good]] = code_at[pos[good]]
-                    miss[good] = False
-            if miss.any():
-                miss_mat = mat[miss]
-                rep_rows, inverse = _factorize_byte_rows(miss_mat)
-                base = len(self._values)
-                self._values.extend(bytes(miss_mat[j]).decode("utf-8") for j in rep_rows)
-                codes[rows[miss]] = base + inverse
-                new_h = np.empty(len(rep_rows), dtype=np.uint64)
-                new_rep = miss_mat[rep_rows]
-                new_h[:] = new_rep[:, 0]
-                for i in range(1, length):
-                    new_h = (new_h * _HASH_MIX) ^ new_rep[:, i]
-                new_codes = np.arange(base, base + len(rep_rows), dtype=np.int64)
-                if entry is not None:
-                    new_h = np.concatenate([entry[0], new_h])
-                    new_codes = np.concatenate([entry[1], new_codes])
-                    new_rep = np.concatenate([entry[2], new_rep])
-                order = np.argsort(new_h, kind="stable")
-                self._by_len[length] = (new_h[order], new_codes[order], new_rep[order])
+        """Global codes (int64) for rows in [a, b)."""
+        codes, strings = self._arr._factorize(a, b, history=self._history)
+        self._values.extend(strings)
         return codes

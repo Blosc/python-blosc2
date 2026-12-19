@@ -89,6 +89,4 @@ def test_get_1d_span_numpy_python_callbacks(kind, nthreads):
 
 @pytest.mark.parametrize("kind", ["codec", "filter"])
 def test_graph_native_spans_python_callbacks(kind, native_graph_runtime):
-    if not blosc2.blosc2_ext.native_graph_sources_available():
-        pytest.skip("Installed extension does not implement graph storage readers")
     run_child(kind, GRAPH_SCRIPT)

@@ -70,6 +70,8 @@ def test_native_required_staged_adapter():
     result = expr.compute(_require_native=True)
     np.testing.assert_array_equal(result[:], x[:] - np.sum(x[:], axis=0))
     assert expr._native_execution_report["stages"] == 2
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+    assert sum(expr._native_execution_report["source_chunk_decodes"].values()) > 0
     with pytest.raises(ValueError, match="partial"):
         expr.compute(slice(1, None), _require_native=True)
 

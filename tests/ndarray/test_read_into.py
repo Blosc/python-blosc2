@@ -354,8 +354,6 @@ def test_random_views(seed):
 
 
 def test_selection_broadcasts_predicate_in_logical_order():
-    if not getattr(blosc2.blosc2_ext, "_select_broadcast_available", lambda: False)():
-        pytest.skip("Requires broadcastable native predicate sources")
     values = np.arange(60, dtype=np.int32).reshape(6, 10)
     thresholds = np.arange(10, dtype=np.int32) * 4
     x = blosc2.asarray(values, chunks=(2, 4), blocks=(1, 2))

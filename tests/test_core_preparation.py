@@ -12,12 +12,7 @@ def test_formula_width_discovery():
     assert blosc2.blosc2_ext.me_output_dtype("x", {"x": "S7"}) == np.dtype("S7")
 
 
-def test_jit_probe_uses_portable_preparation(monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("portable JIT probe used the legacy ND compiler")
-
-    monkeypatch.setattr(blosc2.NDArray, "_dsl_jit_status", forbidden)
-
+def test_jit_probe_uses_portable_preparation():
     def scale(x, n):
         return x * n
 
@@ -29,7 +24,7 @@ def test_jit_probe_uses_portable_preparation(monkeypatch):
 
 @pytest.mark.parametrize("jit", [False, True])
 @pytest.mark.parametrize("strings", [False, True])
-def test_formula_grid_prefilter_padded_rows(jit, strings):
+def test_formula_padded_rows(jit, strings):
     shape, chunks, blocks = (3, 5), (2, 4), (2, 3)
     if strings:
         x = np.full(shape, "abc", dtype="U3")
@@ -44,30 +39,18 @@ def test_formula_grid_prefilter_padded_rows(jit, strings):
         "y": blosc2.asarray(y, chunks=chunks, blocks=blocks),
     }
     out = blosc2.empty(shape, dtype=expected.dtype, chunks=chunks, blocks=blocks)
-    out._set_pref_expr("x + y", operands, blosc2.FPAccuracy.DEFAULT, jit=jit)
-    try:
-        data = np.empty(out.schunk.chunksize, dtype="uint8")
-        for chunk in range(out.schunk.nchunks):
-            out.schunk.update_data(chunk, data, copy=False)
-    finally:
-        out.schunk.remove_prefilter("miniexpr")
+    expr = blosc2.lazyexpr("x + y", operands)
+    assert expr.compute(out=out, jit=jit) is out
     np.testing.assert_array_equal(out[:], expected)
+    assert not out.schunk._has_prefilter
 
 
-def test_rejected_formula_does_not_install_prefilter():
+def test_rejected_formula_leaves_destination_usable():
     x = blosc2.asarray(np.arange(8, dtype="float64"))
-    out = blosc2.empty(x.shape, dtype=x.dtype, chunks=x.chunks, blocks=x.blocks)
-    with pytest.raises(NotImplementedError, match="Cannot compile"):
-        out._set_pref_expr("unknown(x)", {"x": x}, blosc2.FPAccuracy.DEFAULT, jit=True)
-    # A successful installation on the same destination proves rejection did
-    # not leave callback state installed. Removal releases both handle kinds.
-    out._set_pref_expr("x + 1", {"x": x}, blosc2.FPAccuracy.DEFAULT, jit=False)
-    try:
-        with pytest.raises(ValueError, match="already has a prefilter"):
-            out._set_pref_expr("x + 2", {"x": x}, blosc2.FPAccuracy.DEFAULT)
-        data = np.empty(out.schunk.chunksize, dtype="uint8")
-        for chunk in range(out.schunk.nchunks):
-            out.schunk.update_data(chunk, data, copy=False)
-    finally:
-        out.schunk.remove_prefilter("miniexpr")
+    out = blosc2.zeros(x.shape, dtype=x.dtype, chunks=x.chunks, blocks=x.blocks)
+    with pytest.raises((ValueError, NameError, TypeError)):
+        blosc2.lazyexpr("unknown(x)", {"x": x}).compute(out=out, jit=True)
+    np.testing.assert_array_equal(out[:], np.zeros(8))
+    assert not out.schunk._has_prefilter
+    assert (x + 1).compute(out=out) is out
     np.testing.assert_array_equal(out[:], np.arange(8) + 1)

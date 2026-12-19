@@ -1,6 +1,5 @@
 """Native Menudet kernels over immutable logical partitions, independent of storage tiles."""
 
-from itertools import product
 from math import prod
 
 import numpy as np
@@ -98,6 +97,10 @@ class MenudetLazyArray(LazyArray):
         return self._shape
 
     @property
+    def ndim(self):
+        return len(self._shape)
+
+    @property
     def dtype(self):
         return self.kernel.output_dtype
 
@@ -117,348 +120,225 @@ class MenudetLazyArray(LazyArray):
     def blocks(self):
         return self.chunks
 
-    def _cblosc2_partition_values(self, selection):
-        handle = getattr(self.kernel, "_cblosc2_handle", lambda: None)()
-        if handle is None:
+    def _selection(self, item):
+        if item is None:
+            item = ()
+        elif not isinstance(item, tuple):
+            item = (item,)
+        if any(
+            part is not None and part is not Ellipsis and type(part) not in (int, slice) for part in item
+        ):
             return None
-        for value in self.inputs.values():
-            if isinstance(value, (np.ndarray, blosc2.NDArray)):
+        if sum(part is Ellipsis for part in item) > 1:
+            raise IndexError("Only one ellipsis is allowed")
+        missing = len(self.shape) - sum(type(part) in (int, slice) for part in item)
+        if missing < 0:
+            raise IndexError("Too many indices")
+        padding = (slice(None),) * missing
+        if Ellipsis in item:
+            pos = item.index(Ellipsis)
+            item = item[:pos] + padding + item[pos + 1 :]
+        else:
+            item += padding
+        shape, axes = [], []
+        for part in item:
+            if part is None:
+                shape.append(1)
                 continue
-            if (
-                hasattr(value, "dtype")
-                and hasattr(value, "shape")
-                and callable(getattr(value, "read", None))
-                and not isinstance(value, LazyArray)
-            ):
-                continue
-            return None
-        sel_start, sel_stop, squeeze = [], [], []
-        for axis, (part, size) in enumerate(zip(selection, self.shape, strict=True)):
-            if isinstance(part, int):
+            size = self.shape[len(axes)]
+            if type(part) is int:
                 index = part + size if part < 0 else part
                 if not 0 <= index < size:
                     raise IndexError("Menudet output index out of range")
-                sel_start.append(index)
-                sel_stop.append(index + 1)
-                squeeze.append(axis)
+                axes.append((index, index + 1, 1))
             else:
                 start, stop, step = part.indices(size)
-                if step != 1:
-                    return None
-                if stop < start:
-                    stop = start
-                sel_start.append(start)
-                sel_stop.append(stop)
-        full_sel = all(s == 0 and e == n for s, e, n in zip(sel_start, sel_stop, self.shape, strict=True))
-        sel_arg = None if full_sel else (tuple(sel_start), tuple(sel_stop))
-        # Admission above is metadata-only. Once execution starts, even a reader's
-        # NotImplementedError must propagate without trying another executor.
+                length = len(range(start, stop, step))
+                shape.append(length)
+                if length < 2:
+                    first = start if length else 0
+                    axes.append((first, first + length, 1))
+                elif step < 0:
+                    axes.append((stop + 1, start + 1, step))
+                else:
+                    axes.append((start, stop, step))
+        full = all(axis == (0, n, 1) for axis, n in zip(axes, self.shape, strict=True))
+        return None if full else tuple(zip(*axes, strict=True)), tuple(shape)
+
+    def _bind_partition_source(self, projection, target):
+        handle = self.kernel._cblosc2_handle()
+        if handle is None or any(type(v) not in (np.ndarray, blosc2.NDArray) for v in self.inputs.values()):
+            return False
+        selection = None
+        if projection is not None:
+            selectors = []
+            for start, step, count in projection[0]:
+                last = start + step * (count - 1) if count else start
+                selectors.append((min(start, last), max(start, last) + bool(count), step))
+            selection = tuple(zip(*selectors, strict=True))
+        return handle.evaluate_partitions(
+            self.inputs,
+            self._domain,
+            self._partitions,
+            selection=selection,
+            _chunk_shape=getattr(self, "_partition_chunks", None),
+            _source=target,
+        )
+
+    def _cblosc2_partition_values(self, selection, output=None, *, adapters=False):
+        from .storage_readers import StorageReader
+
+        handle = self.kernel._cblosc2_handle()
+        if handle is None:
+            return None
+        sel_arg, shape = self._selection(selection)
+        inputs = {}
+        for name, value in self.inputs.items():
+            external = callable(getattr(value, "read", None)) and not isinstance(value, LazyArray)
+            if adapters and not external:
+                value = StorageReader(value, value.shape)
+            elif not external and type(value) not in (np.ndarray, blosc2.NDArray):
+                return None
+            inputs[name] = value
         result = handle.evaluate_partitions(
-            self.inputs, self._domain, self._partitions, selection=sel_arg, _allow_unsupported=True
+            inputs,
+            self._domain,
+            self._partitions,
+            selection=sel_arg,
+            _allow_unsupported=not adapters,
+            _output=output,
+            _chunk_shape=getattr(self, "_partition_chunks", None),
         )
         if result is None:
             return None
-        values, report = result
-        self._source_execution_report = report
-        return np.squeeze(values, axis=tuple(squeeze)) if squeeze else values
+        values, self._source_execution_report = result
+        return values if output is not None or values.shape == shape else values.reshape(shape)
 
-    def _values(self, selection=None):  # noqa: C901 -- bounded readers plus original partition/context paths
-        if selection is None:
-            selection = tuple(slice(None) for _ in self.shape)
-        elif not isinstance(selection, tuple):
-            selection = (selection,)
-        if any(
-            part is None or isinstance(part, bool) or not isinstance(part, (slice, int, type(Ellipsis)))
-            for part in selection
-        ):
+    def _partition_result(self, selection, output=None):
+        values = self._cblosc2_partition_values(selection, output)
+        if values is None:
+            # Metadata-only rejection. C keeps the same logical groups when an
+            # external reader must supply data (e.g. a Python postfilter).
+            values = self._cblosc2_partition_values(selection, output, adapters=True)
+        if values is None:
+            raise NotImplementedError("This Menudet kernel cannot bind to C-Blosc2")
+        return values
+
+    def _mapped(self, item, shape, output=None):
+        from .native_graph import _project_selections, _select_owners, _selected_source_geometry
+        from .resident_execution import prepare_kernel_schedule, typed_storage_inputs_eligible
+
+        if not typed_storage_inputs_eligible(self.inputs) or self.kernel.native_partitionable is not True:
+            return None
+        parts = _selected_source_geometry(self._domain, item)
+        if parts is None or parts[1] != shape:
+            return None
+        geometry, _, kept = parts
+        selections = _project_selections(self.inputs, geometry, kept)
+        plan = prepare_kernel_schedule(self.kernel, self.inputs, selections=selections)
+        if plan is None or plan.info()["shape"] != shape:
+            return None
+        owners = _select_owners(self.inputs, selections, False)
+        if output is not None:
+            from .native_graph import _has_output_callback
+
+            if _has_output_callback(output) or not shape or not all(shape):
+                return None
+        if selections:
+            result = blosc2.blosc2_ext._execute_selected_schedule(plan, owners, selections, out=output)
+            if result is None:
+                return None
+        else:
+            if output is not None and not plan.admit_array_output(owners, output):
+                return None
+            result = plan.execute_arrays(
+                owners,
+                out=output,
+                workers=1 if blosc2.IS_WASM else blosc2.nthreads,
+                max_worker_scratch=64 * 1024**2,
+            )
+        values, self._source_execution_report = result
+        return values
+
+    def _values(self, selection=None):
+        geometry = self._selection(selection)
+        if geometry is None:
             return self._values()[selection]
-        if sum(part is Ellipsis for part in selection) > 1:
-            raise IndexError("Only one ellipsis is allowed")
-        if Ellipsis in selection:
-            position = selection.index(Ellipsis)
-            selection = (
-                selection[:position]
-                + (slice(None),) * (len(self.shape) - len(selection) + 1)
-                + selection[position + 1 :]
-            )
-        selection += (slice(None),) * (len(self.shape) - len(selection))
-        if len(selection) != len(self.shape):
-            raise IndexError("Too many indices")
-        # Proven lane-local numeric maps may be retiled without changing their
-        # authored partitions. Everything else first uses borrowed-kernel group
-        # traversal, whose metadata-only admission leaves compatibility explicit.
-        if all(
-            isinstance(part, slice) and part.indices(size) == (0, size, 1)
-            for part, size in zip(selection, self.shape, strict=True)
-        ):
-            from .resident_execution import (
-                MINIMUM_WORKER_ITEMS,
-                prepare_kernel_schedule,
-                typed_storage_inputs_eligible,
-            )
+        # Only a compiler-proven lane-local map may ignore authored groups.
+        if geometry == (None, self.shape):
+            from .resident_execution import prepare_kernel_schedule, typed_storage_inputs_eligible
 
-            if typed_storage_inputs_eligible(self.inputs):
-                workers = 1 if blosc2.IS_WASM else blosc2.nthreads
-                tile = 65536  # The borrowed plan asks capable C executors for an automatic schedule.
-                if not blosc2.blosc2_ext._b2nd_exec_automatic_schedule_available():
-                    count = prod(self._domain)
-                    workers = max(1, min(workers, 32, count // MINIMUM_WORKER_ITEMS))
-                    tile = min(4096, max(1, count // workers))
-                signature = (
-                    tile,
-                    tuple((name, value.dtype.str, value.shape) for name, value in self.inputs.items()),
-                )
-                cached = getattr(self, "_borrowed_native", None)
-                prepared = (
-                    cached[1]
-                    if cached is not None and cached[0] == signature
-                    else prepare_kernel_schedule(self.kernel, self.inputs, tile_items=tile)
-                )
-                self._borrowed_native = signature, prepared
-                if prepared is not None:
-                    values, report = prepared.execute_arrays(
-                        self.inputs, workers=workers, max_worker_scratch=64 * 1024 * 1024
-                    )
-                    self._source_execution_report = report
-                    return values
-        partitioned = self._cblosc2_partition_values(selection)
-        if partitioned is not None:
-            return partitioned
-        plan = getattr(self.kernel, "_resident_plan", None)
-        if (
-            plan is not None
-            and all(part == slice(None) for part in selection)
-            and all(value.shape == self._domain for value in self.inputs.values())
-        ):
-            from .native_graph import execute_resident, prepare_resident
-
-            prepared = prepare_resident(
-                self.kernel._resident_expression,
-                self.inputs,
-                jit=self.kernel.has_jit,
-                cached=getattr(self, "_resident_native", None),
-                plan=plan,
-                explicit=True,
-            )
-            if prepared is not None:
-                self._resident_native = prepared
-                values, report = execute_resident(prepared, self.inputs)
-                self._source_execution_report = {
-                    **report,
-                    "route": "parallel-resident" if report["tasks"] > 1 else "native-resident",
-                    "threads": report["tasks"],
-                    "input_buffer_bytes": 0,
-                    "output_copy_bytes": 0,
-                }
-                return values
-        from .storage_readers import evaluate_storage_if_eligible
-
-        # Complex has no native storage shortcut yet. Use the general block
-        # path, which is also the Menudet-schedule fallback on wasm32.
-        complex_domain = self.kernel.output_dtype.kind == "c" or any(
-            dtype.kind == "c" for dtype in self.kernel.input_dtypes.values()
-        )
-        streamed = None if complex_domain else evaluate_storage_if_eligible(self, selection)
-        if streamed is not None:
-            values, self._source_execution_report = streamed
-            return values
-        from .resident_execution import (
-            evaluate_resident_if_eligible,
-            evaluate_resident_selection_if_eligible,
-        )
-
-        selected = None if complex_domain else evaluate_resident_selection_if_eligible(self, selection)
-        if selected is not None:
-            values, self._source_execution_report = selected
-            return values
-        resident = None if complex_domain else evaluate_resident_if_eligible(self, selection)
-        if resident is not None:
-            values, self._source_execution_report = resident
-            return values
-        if (
-            self.kernel.result_cardinality == "elementwise"
-            and all(groups == 1 for groups in self._grid)
-            and all(
-                isinstance(part, slice) and part.indices(size) == (0, size, 1)
-                for part, size in zip(selection, self.shape, strict=True)
-            )
-        ):
-            # One complete original group needs neither coordinate index arrays
-            # nor advanced-index copies. Keep evaluate_block (not evaluate_array):
-            # block reductions and native coordinates must see that entire group.
-            domain = self._domain
-            dtypes = self.kernel.input_dtypes
-            operands = {}
-            exact = not self.kernel.context_ndim
-            for name, value in self.inputs.items():
-                array = np.asarray(value[()])
-                if type(array) is np.ndarray and array.shape == domain and array.dtype == dtypes.get(name):
-                    operands[name] = array
-                else:
-                    exact = False
-                    operands[name] = np.broadcast_to(array, domain)
-            if exact and all(
-                value.dtype.isnative and value.flags.c_contiguous and value.flags.aligned
-                for value in operands.values()
+            if (
+                typed_storage_inputs_eligible(self.inputs)
+                and np.broadcast_shapes(*(v.shape for v in self.inputs.values())) == self._domain
             ):
-                return self.kernel.evaluate_block(operands, block_shape=domain, _validated=True)
-            context = (
-                {"logical_shape": self._domain, "block_origin": (0,) * len(self._domain)}
-                if self.kernel.context_ndim
-                else {}
-            )
-            return self.kernel.evaluate_block(operands, block_shape=self._domain, **context)
-        if self.kernel.result_cardinality == "elementwise" and all(
-            isinstance(part, slice) and part.indices(size)[2] == 1
-            for part, size in zip(selection, self.shape, strict=True)
-        ):
-            return self._contiguous_values(selection)
-        selected, squeeze = [], []
-        for axis, (part, size) in enumerate(zip(selection, self.shape, strict=True)):
-            if isinstance(part, int):
-                index = part + size if part < 0 else part
-                if not 0 <= index < size:
-                    raise IndexError("Menudet output index out of range")
-                selected.append(np.array([index], dtype=np.intp))
-                squeeze.append(axis)
-            else:
-                selected.append(np.arange(*part.indices(size), dtype=np.intp))
-        result = np.empty(tuple(len(indices) for indices in selected), dtype=self.dtype)
-        scalar = self.kernel.result_cardinality == "block_scalar"
-        groups = [
-            np.unique(indices if scalar else indices // p)
-            for indices, p in zip(selected, self._partitions, strict=True)
-        ]
-        # Always read complete original groups. Output slicing/rechunking never
-        # changes reduction membership or the domain used by native coordinates.
-        for index in product(*groups):
-            index = tuple(int(i) for i in index)
-            origin = tuple(i * p for i, p in zip(index, self._partitions, strict=True))
-            extent = tuple(
-                min(p, n - o) for p, n, o in zip(self._partitions, self._domain, origin, strict=True)
-            )
-            item = tuple(slice(o, o + n) for o, n in zip(origin, extent, strict=True))
-            operands = {}
-            for name, value in self.inputs.items():
-                rank = len(value.shape)
-                source_item = (
-                    tuple(
-                        slice(0, 1) if size == 1 else part
-                        for size, part in zip(value.shape, item[len(item) - rank :], strict=True)
+                signature = tuple((name, v.dtype.str, v.shape) for name, v in self.inputs.items())
+                cached = getattr(self, "_borrowed_native", None)
+                if cached is None or cached[0] != signature:
+                    cached = signature, prepare_kernel_schedule(self.kernel, self.inputs)
+                    self._borrowed_native = cached
+                if cached[1] is not None:
+                    values, self._source_execution_report = cached[1].execute_arrays(
+                        self.inputs,
+                        workers=1 if blosc2.IS_WASM else blosc2.nthreads,
+                        max_worker_scratch=64 * 1024**2,
                     )
-                    if rank
-                    else ()
-                )
-                operands[name] = np.broadcast_to(np.asarray(value[source_item]), extent)
-            context = (
-                {"logical_shape": self._domain, "block_origin": origin} if self.kernel.context_ndim else {}
-            )
-            block = self.kernel.evaluate_block(operands, block_shape=extent, **context)
-            positions = [
-                np.flatnonzero(indices == i)
-                if scalar
-                else np.flatnonzero((indices >= o) & (indices < o + n))
-                for indices, i, o, n in zip(selected, index, origin, extent, strict=True)
-            ]
-            local = [indices[pos] - o for indices, pos, o in zip(selected, positions, origin, strict=True)]
-            if not self.shape:
-                result[...] = block
-            else:
-                result[np.ix_(*positions)] = block if scalar else block[np.ix_(*local)]
-        return np.squeeze(result, axis=tuple(squeeze)) if squeeze else result
-
-    def _contiguous_values(self, selection):
-        """Intersect rectangular slices with original groups without lane index arrays."""
-        bounds = [part.indices(size)[:2] for part, size in zip(selection, self.shape, strict=True)]
-        result = np.empty(tuple(max(stop - start, 0) for start, stop in bounds), dtype=self.dtype)
-        if not result.size:
-            return result
-        groups = [
-            range(start // p, (stop - 1) // p + 1)
-            for (start, stop), p in zip(bounds, self._partitions, strict=True)
-        ]
-        for index in product(*groups):
-            origin = tuple(i * p for i, p in zip(index, self._partitions, strict=True))
-            extent = tuple(
-                min(p, n - o) for p, n, o in zip(self._partitions, self._domain, origin, strict=True)
-            )
-            item = tuple(slice(o, o + n) for o, n in zip(origin, extent, strict=True))
-            operands = {}
-            for name, value in self.inputs.items():
-                rank = len(value.shape)
-                source_item = (
-                    tuple(
-                        slice(0, 1) if size == 1 else part
-                        for size, part in zip(value.shape, item[len(item) - rank :], strict=True)
-                    )
-                    if rank
-                    else ()
-                )
-                operands[name] = np.broadcast_to(np.asarray(value[source_item]), extent)
-            context = (
-                {"logical_shape": self._domain, "block_origin": origin} if self.kernel.context_ndim else {}
-            )
-            block = self.kernel.evaluate_block(operands, block_shape=extent, **context)
-            overlap = [
-                (max(start, o), min(stop, o + n))
-                for (start, stop), o, n in zip(bounds, origin, extent, strict=True)
-            ]
-            target = tuple(
-                slice(lo - start, hi - start) for (lo, hi), (start, _) in zip(overlap, bounds, strict=True)
-            )
-            source = tuple(slice(lo - o, hi - o) for (lo, hi), o in zip(overlap, origin, strict=True))
-            result[target] = block[source]
-        return result
+                    return values
+        elif geometry[0] is not None:
+            values = self._mapped(selection, geometry[1])
+            if values is not None:
+                return values
+        return self._partition_result(selection)
 
     def __getitem__(self, item):
         return self._values(item)
 
     def compute(self, item=None, **kwargs):
-        """Materialize into Blosc2 storage, honoring output storage options.
+        """Write the selected result into Blosc2 storage while preserving logical groups."""
+        from .lazyexpr import check_reopened_output, inherited_operand_cparams
+        from .storage_readers import compute_storage_if_eligible
 
-        Eligible lane-local float or proven modular integer kernels over matching
-        compressed 1-D or full-width row-slab inputs write directly through a native prefilter. Omitted chunks/blocks
-        retain the input grid on this path. Partial selections and different
-        output grids keep the general partition-preserving implementation.
-        Input-free numeric 1-D kernels also use native block workers when output
-        blocks exactly match their logical partitions and chunks contain whole blocks.
-        Fixed-width string programs over matching compressed 1-D inputs likewise
-        use native workers only when physical blocks exactly match original
-        logical partitions. Other string layouts retain general group execution.
-        """
-        if kwargs.get("cparams") is None and kwargs.get("out") is None:
-            from .lazyexpr import inherited_operand_cparams
-
+        geometry = self._selection(item)
+        output = kwargs.get("out")
+        check_reopened_output(self.inputs, output, kwargs.get("urlpath"))
+        if output is not None and any(output is value for value in self.inputs.values()):
+            raise ValueError("An output must not overwrite a Menudet input")
+        if kwargs.get("cparams") is None and output is None:
             inherited = inherited_operand_cparams(self.inputs.values(), self.dtype)
             if inherited is not None:
                 kwargs["cparams"] = inherited
-        if item is not None:
+        if geometry is None:
             return blosc2.asarray(self._values(item), **kwargs)
-        if not self.inputs:
-            from .ndarray import materialize_ramp
+        if item is None:
+            if not self.inputs:
+                from .ndarray import materialize_ramp
 
-            output = materialize_ramp(self, kwargs)
-            if output is not None:
-                self._source_execution_report = {"route": "c-blosc2-generator"}
-                return output
-        from .storage_readers import compute_storage_if_eligible
-
-        streamed = compute_storage_if_eligible(self, kwargs)
-        if streamed is not None:
-            output, self._source_execution_report = streamed
-            return output
-        output = blosc2.empty(self.shape, dtype=self.dtype, **kwargs)
-        if not self.shape:
-            output[()] = self._values()
-            return output
-        # Output storage tiles may intersect several immutable source groups.
-        # Re-evaluation at a tile boundary is permitted, repartitioning is not.
-        for origin in product(*(range(0, n, c) for n, c in zip(self.shape, output.chunks, strict=True))):
-            item = tuple(
-                slice(o, min(o + c, n)) for o, c, n in zip(origin, output.chunks, self.shape, strict=True)
-            )
-            output[item] = self._values(item)
-        return output
+                ramp = materialize_ramp(self, kwargs)
+                if ramp is not None:
+                    self._source_execution_report = {"route": "c-blosc2-generator"}
+                    return ramp
+            streamed = compute_storage_if_eligible(self, kwargs)
+            if streamed is not None:
+                result, self._source_execution_report = streamed
+                return result
+        shape = geometry[1]
+        if output is None:
+            first = next(iter(self.inputs.values()), None)
+            if (
+                item is None
+                and type(first) is blosc2.NDArray
+                and first.shape == shape
+                and not kwargs.keys() & {"chunks", "blocks"}
+            ):
+                kwargs.update(chunks=first.chunks, blocks=first.blocks)
+            output = blosc2.empty(shape, dtype=self.dtype, **kwargs)
+        elif not isinstance(output, blosc2.NDArray) or output.shape != shape or output.dtype != self.dtype:
+            raise ValueError("Incompatible Menudet output")
+        if geometry[0] is not None:
+            values = self._mapped(item, shape, output)
+            if values is not None:
+                return values
+        return self._partition_result(item, output)
 
     def rechunk(self, *, chunks=None, blocks=None, **kwargs):
         """Materialize into a different storage grid, retaining logical groups."""

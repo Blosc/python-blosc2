@@ -1052,20 +1052,15 @@ def test_reductions_where_ndarray_and_lazyexpr():
 
 
 @pytest.mark.parametrize(
-    ("dtype", "op", "ddof", "keepdims", "offset", "miniexpr"),
+    ("dtype", "op", "ddof", "keepdims", "offset"),
     [
-        (dtype, op, (offset_index + dtype_index) % 2, bool((offset_index + op_index) % 2), offset, native)
+        (dtype, op, (offset_index + dtype_index) % 2, bool((offset_index + op_index) % 2), offset)
         for dtype_index, dtype in enumerate((np.float32, np.float64))
         for op_index, op in enumerate(("std", "var"))
         for offset_index, offset in enumerate((0, 1e4, -1e4))
-        for native in (True, False)
     ],
 )
-def test_std_var_full_reduction(monkeypatch, dtype, op, ddof, keepdims, offset, miniexpr):
-    # Full std/var reduce (x - mean) * (x - mean) with the mean inlined as a scalar
-    import importlib
-
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "try_miniexpr", miniexpr)
+def test_std_var_full_reduction(dtype, op, ddof, keepdims, offset):
     rng = np.random.default_rng(42)
     na = (offset + rng.normal(scale=3, size=(37, 40, 50))).astype(dtype)
     a = blosc2.asarray(na, chunks=(10, 20, 50), blocks=(5, 10, 25))
@@ -1128,10 +1123,7 @@ def test_reduction_axis_chunk_layouts(chunks, blocks, axis, op):
 
 
 @pytest.mark.parametrize("case", ["float32_literal", "int64_literal", "int64_inexact_literal"])
-def test_comparison_reduction_preserves_operand_typing(monkeypatch, case):
-    import importlib
-
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "try_miniexpr", True)
+def test_comparison_reduction_preserves_operand_typing(case):
     if case == "float32_literal":
         data = np.full(12, 0.1, dtype=np.float32)
         literal = 0.1
@@ -1142,31 +1134,18 @@ def test_comparison_reduction_preserves_operand_typing(monkeypatch, case):
     expr = a > literal if case == "float32_literal" else a == literal
     expected = data > literal if case == "float32_literal" else data == literal
 
-    def reject_legacy_prefilter(*args, **kwargs):
-        pytest.fail("Comparison reductions must not compile a legacy miniexpr prefilter")
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", reject_legacy_prefilter)
     for name in ("sum", "any", "all"):
         np.testing.assert_array_equal(getattr(expr, name)(), getattr(expected, name)())
     np.testing.assert_array_equal(expr.sum(item=slice(1, 10)), expected[1:10].sum())
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Native scalar reductions are disabled on WASM")
-def test_numeric_reduction_retains_miniexpr(monkeypatch, automatic_native_runtime):
-    import importlib
-
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "try_miniexpr", True)
+def test_numeric_reduction_retains_miniexpr(monkeypatch, native_graph_runtime):
     data = np.arange(12, dtype=np.float32)
     a = blosc2.asarray(data, chunks=(6,), blocks=(3,))
-    if not getattr(blosc2.blosc2_ext, "menudet_prefilter_reductions_available", lambda: False)():
-        pytest.skip("Rebuilt native prefilter reduction bindings are required")
-    native_schedule = getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)()
-    if native_schedule:
-        from blosc2.typed_graph import TypedGraphSchedule
+    from blosc2.typed_graph import TypedGraphSchedule
 
-        owner, method = TypedGraphSchedule, "execute_arrays"
-    else:
-        owner, method = blosc2.NDArray, "_execute_menudet_prefilter"
+    owner, method = TypedGraphSchedule, "execute_arrays"
     original = getattr(owner, method)
     reports = []
 
@@ -1178,10 +1157,7 @@ def test_numeric_reduction_retains_miniexpr(monkeypatch, automatic_native_runtim
     monkeypatch.setattr(owner, method, record_typed)
     np.testing.assert_array_equal(a.sum(), data.sum())
     assert len(reports) == 1
-    if native_schedule:
-        assert reports[0]["route"] == "c-blosc2-typed-storage"
-    else:
-        assert reports[0]["output_destination"] == "reduction"
+    assert reports[0]["route"] == "c-blosc2-typed-storage"
 
 
 @pytest.mark.parametrize(
@@ -1232,3 +1208,51 @@ def test_reduce_bool_padded_blocks(fill, reduce_op, pos):
             res = getattr(arr, reduce_op)(axis=axis)
             np.testing.assert_array_equal(res, getattr(narr, reduce_op)(axis=axis))
             assert np.asarray(res).dtype == np.bool_
+
+
+def test_reduction_dtype_and_storage_bindings(tmp_path):
+    a = np.array([[1.5, 2.5, 3.5], [2, 4, 6]], dtype=np.float64)
+    x = blosc2.asarray(a, chunks=(2, 2), blocks=(1, 2))
+    expr = x + 0
+    path = str(tmp_path / "reduced.b2nd")
+    out = expr.sum(axis=np.int64(1), dtype=np.int16, chunks=(1,), blocks=(1,), urlpath=path)
+    assert out.urlpath == path
+    assert out.chunks == (1,)
+    np.testing.assert_array_equal(out[:], [6, 12])
+    assert expr._native_execution_report
+    np.testing.assert_allclose(expr.var(axis=[1], dtype="i1"), [2 / 3, 8 / 3])
+    assert expr._native_execution_report
+    np.testing.assert_array_equal(expr.cumulative_sum(axis=1, dtype="c16"), a.cumsum(1, dtype="c16"))
+    assert expr._native_execution_report
+
+
+def test_complex_statistics_real_mean_and_filtered_positions():
+    a = np.array([0, 3 + 4j, 0, 1 + 1j, 1 + 1j, 0])
+    x = blosc2.asarray(a, chunks=(3,), blocks=(2,))
+    expr = (x != 0).where(x)
+    assert expr.argmin() == 1
+    assert expr._native_execution_report
+    assert expr.var() == pytest.approx(a[a != 0].var())
+    with pytest.warns(np.exceptions.ComplexWarning):
+        actual = expr.var(dtype=np.float64)
+    assert actual == pytest.approx(np.mean(np.abs(a[a != 0] - a[a != 0].real.mean()) ** 2))
+    with pytest.raises(ValueError, match="zero-size array"):
+        (x == 8).where(x).max()
+
+
+def test_half_variance_rounds_after_accumulation():
+    a = np.random.default_rng(42).integers(0, 4, (3, 7)).astype(np.float16)
+    x = blosc2.asarray(a, chunks=(2, 4), blocks=(1, 3))
+    expected = a.astype(np.float64).var(axis=0).astype(np.float16)
+    result = x.var(axis=0)
+    assert result.dtype == np.dtype("f2")
+    np.testing.assert_array_equal(result, expected)
+
+
+def test_truth_reductions_bind_masks():
+    a = np.arange(33).reshape(3, 11)
+    x = blosc2.asarray(a, chunks=(2, 4), blocks=(1, 3))
+    for op in ("any", "all"):
+        mask = a % 2 == 1
+        result = getattr(x, op)(axis=1, where=mask)
+        np.testing.assert_array_equal(result, getattr(a, op)(axis=1, where=mask))

@@ -149,6 +149,22 @@ def test_dense_bool_ndarray_mask_no_recursion():
     np.testing.assert_array_equal(a[mask], npa)
 
 
+def test_stored_boolean_mask_stays_compressed(monkeypatch):
+    values = np.arange(11 * 19).reshape(11, 19)
+    a = blosc2.asarray(values, chunks=(7, 8), blocks=(3, 5))
+    selected = values % 7 == 1
+    mask = blosc2.asarray(selected, chunks=(5, 6), blocks=(3, 4))
+    read = blosc2.NDArray.__getitem__
+
+    def checked(self, item):
+        assert self is not mask
+        return read(self, item)
+
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", checked)
+    np.testing.assert_array_equal(a[mask], values[selected])
+    np.testing.assert_array_equal(a[selected[:, ::-1]], values[selected[:, ::-1]])
+
+
 def test_lazyexpr_where_full_slice_no_recursion():
     nitems = 60_000
     a = blosc2.linspace(0, 1, nitems, chunks=(20_000,))
@@ -172,23 +188,19 @@ def test_where_full_slice_reuses_shared_cache(tmp_path):
         blosc2.set_nthreads(old_nthreads)
 
 
-def test_where_full_slice_repeat_avoids_scan(monkeypatch):
+def test_where_full_slice_repeat_avoids_scan():
     nitems = 60_000
     expected = np.arange(5, dtype=np.int64)
     a = blosc2.asarray(np.arange(nitems, dtype=np.int64), chunks=(20_000,))
 
     np.testing.assert_allclose(a[a < 5][:], expected)
-    monkeypatch.setattr(
-        blosc2.LazyExpr,
-        "_collect_flat_indices_from_bool_ndarray",
-        staticmethod(lambda _mask: (_ for _ in ()).throw(AssertionError("mask scan should be cached"))),
-    )
-
-    np.testing.assert_allclose(a[a < 5][:], expected)
+    repeated = a[a < 5]
+    np.testing.assert_allclose(repeated[:], expected)
+    assert repeated._native_execution_report["route"] == "cached-selection"
 
 
 @pytest.mark.parametrize("mode", ["r", "a"])
-def test_where_full_slice_hot_cache_no_persist(tmp_path, monkeypatch, mode):
+def test_where_full_slice_hot_cache_no_persist(tmp_path, mode):
     nitems = 60_000
     expected = np.arange(5, dtype=np.int64)
     urlpath = tmp_path / "persisted_readonly.b2nd"
@@ -202,13 +214,9 @@ def test_where_full_slice_hot_cache_no_persist(tmp_path, monkeypatch, mode):
     indexing._hot_cache_clear()
 
     np.testing.assert_allclose(persisted[persisted < 5][:], expected)
-    monkeypatch.setattr(
-        blosc2.LazyExpr,
-        "_collect_flat_indices_from_bool_ndarray",
-        staticmethod(lambda _mask: (_ for _ in ()).throw(AssertionError("mask scan should be cached"))),
-    )
-
-    np.testing.assert_allclose(persisted[persisted < 5][:], expected)
+    repeated = persisted[persisted < 5]
+    np.testing.assert_allclose(repeated[:], expected)
+    assert repeated._native_execution_report["route"] == "cached-selection"
     assert not payload_path.exists()
     assert urlpath.stat().st_size == initial_size
     assert indexing.QUERY_CACHE_VLMETA_KEY not in persisted.schunk.vlmeta
@@ -1193,5 +1201,5 @@ def test_collect_flat_indices_clips_last_chunk(fill, modified, nitems):
     mask = blosc2.full(nitems, fill, dtype=np.bool_, chunks=(300,), blocks=(100,))
     if modified:
         mask[nitems - 50 : nitems - 40] = not fill  # makes the last chunk a regular one
-    indices = blosc2.LazyExpr._collect_flat_indices_from_bool_ndarray(mask)
+    indices = (mask != 0).where(blosc2.asarray(np.arange(nitems)))[:]
     np.testing.assert_array_equal(indices, np.flatnonzero(mask[:]))

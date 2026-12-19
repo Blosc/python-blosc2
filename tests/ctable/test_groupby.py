@@ -14,13 +14,9 @@ import pytest
 import blosc2
 from blosc2 import CTable
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
-from blosc2.groupby import CTableGroupBy
 
 
 def test_native_group_size_uses_live_rows(monkeypatch, tmp_path):
-    if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
-        pytest.skip("Requires the C grouped-count executor")
-
     @dataclass
     class Row:
         key: int = blosc2.field(blosc2.uint16())
@@ -28,10 +24,13 @@ def test_native_group_size_uses_live_rows(monkeypatch, tmp_path):
     table = CTable(Row, new_data={"key": [1, 3, 5, 3, 65535]}, expected_size=12)
     table.delete(0)
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Group size used the compatibility dense-key loop")
+    def forbidden(self, *args, **kwargs):
+        if self is table._cols["key"] or self is table._valid_rows:
+            pytest.fail("Materialized a grouped input")
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(CTableGroupBy, "_try_execute_cython_dense_int_key", forbidden)
+    original = blosc2.NDArray.__getitem__
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", forbidden)
     result = table.group_by("key").size(urlpath=tmp_path / "counts.b2d")
     np.testing.assert_array_equal(result["key"][:], [3, 5, 65535])
     np.testing.assert_array_equal(result["size"][:], [2, 1, 1])
@@ -39,9 +38,6 @@ def test_native_group_size_uses_live_rows(monkeypatch, tmp_path):
 
 @pytest.mark.parametrize("nullable", [False, True])
 def test_native_group_sum_mean_preserves_nulls_and_live_rows(monkeypatch, nullable):
-    if not getattr(blosc2.blosc2_ext, "_group_sum_mean_available", lambda: False)():
-        pytest.skip("Requires native grouped sums and means")
-
     @dataclass
     class Row:
         key: int = blosc2.field(blosc2.uint16())
@@ -56,10 +52,13 @@ def test_native_group_sum_mean_preserves_nulls_and_live_rows(monkeypatch, nullab
     )
     table.delete(0)
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Grouped sum/mean used the compatibility dense-key loop")
+    def forbidden(self, *args, **kwargs):
+        if self is table._cols["key"] or self is table._valid_rows:
+            pytest.fail("Materialized a grouped input")
+        return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(CTableGroupBy, "_try_execute_cython_dense_int_key", forbidden)
+    original = blosc2.NDArray.__getitem__
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", forbidden)
     for op in ("sum", "mean"):
         result = table.group_by("key").agg({"value": op})
         np.testing.assert_array_equal(result["key"][:], [3, 5, 65535])
@@ -427,39 +426,22 @@ def test_group_reduce_numeric_keys_with_none():
     assert sizes.tolist() == [1, 1, 2]
 
 
-@pytest.mark.parametrize(
-    ("kernel_name", "value_dtype"),
-    [
-        ("groupby_dense_int_f64_min_checked", np.float64),
-        ("groupby_dense_int_f64_max_checked", np.float64),
-        ("groupby_dense_int_i64_min_checked", np.int64),
-        ("groupby_dense_int_i64_max_checked", np.int64),
-    ],
-)
-@pytest.mark.parametrize("bad_arg", ["values", "valid", "state"])
-def test_groupby_ext_min_max_checked_validate_shapes(kernel_name, value_dtype, bad_arg):
-    groupby_ext = pytest.importorskip("blosc2.groupby_ext")
-    kernel = getattr(groupby_ext, kernel_name)
-
+@pytest.mark.parametrize("op", ["min", "max"])
+@pytest.mark.parametrize("dtype", [np.float64, np.int64])
+@pytest.mark.parametrize("bad_arg", ["values", "valid", "index"])
+def test_group_rejects_inconsistent_columns(op, dtype, bad_arg):
     keys = np.array([0, 1], dtype=np.int64)
-    values = np.array([10, 20], dtype=value_dtype)
-    valid = np.array([True, True], dtype=np.bool_)
-    state = np.zeros(2, dtype=value_dtype)
-    has_value = np.zeros(2, dtype=np.bool_)
-    keys_present = np.zeros(2, dtype=np.bool_)
-
+    values = np.array([10, 20], dtype=dtype)
+    valid = np.array([True, True])
     if bad_arg == "values":
         values = values[:1]
-        match = "keys, values and valid must have the same length"
     elif bad_arg == "valid":
         valid = valid[:1]
-        match = "keys, values and valid must have the same length"
-    else:
-        has_value = has_value[:1]
-        match = "state arrays must have the same length"
-
-    with pytest.raises(ValueError, match=match):
-        kernel(keys, values, valid, state, has_value, keys_present)
+    columns = [(keys, None, None, False, None, None), (values, valid, None, False, None, None)]
+    with pytest.raises(RuntimeError, match="grouped reduction"):
+        blosc2.blosc2_ext._group_reduce_native(
+            columns, 1, [(op, 2 if bad_arg == "index" else 1)], None, True, True, 0
+        )
 
 
 def test_groupby_rejects_bad_engine():
@@ -496,7 +478,7 @@ def test_groupby_engine_jit_not_implemented():
         (blosc2.uint64, [0, 2, 1, 2, 0]),
     ],
 )
-def test_groupby_cython_fused_integer_key_dtypes(schema_factory, values):
+def test_groupby_native_fused_integer_key_dtypes(schema_factory, values):
     row_type = make_dataclass(
         f"FusedKey{schema_factory.__name__}Row",
         [
@@ -511,7 +493,7 @@ def test_groupby_cython_fused_integer_key_dtypes(schema_factory, values):
     assert rows(out) == [(0, 5), (1, 2), (2, 13)]
 
 
-def test_groupby_cython_integer_key_more_integer_aggs():
+def test_groupby_native_integer_key_more_integer_aggs():
     row_type = make_dataclass(
         "IntKeyMoreIntegerAggsRow",
         [
@@ -526,7 +508,7 @@ def test_groupby_cython_integer_key_more_integer_aggs():
     assert rows(out) == [(0, 2, 2, 3, 1.5, -2, 5), (1, 2, 2, 30, 15.0, 10, 20), (2, 1, 1, 7, 7.0, 7, 7)]
 
 
-def test_groupby_cython_int_key_null_aggs():
+def test_groupby_native_int_key_null_aggs():
     row_type = make_dataclass(
         "IntKeyNullableFloatAggsRow",
         [
@@ -549,7 +531,7 @@ def test_groupby_cython_int_key_null_aggs():
     assert got[2] == (2, 1, 10.0, 10.0, 10.0, 10.0)
 
 
-def test_groupby_cython_arbitrary_float_key_aggs():
+def test_groupby_native_arbitrary_float_key_aggs():
     t = CTable(
         Float64KeyRow,
         new_data=[(0.5, 1.0), (1.25, 10.0), (0.5, 3.0), (-2.5, 4.0), (1.25, 2.0)],
@@ -566,7 +548,7 @@ def test_groupby_cython_arbitrary_float_key_aggs():
     ]
 
 
-def test_groupby_cython_float_key_nan_and_zero():
+def test_groupby_native_float_key_nan_and_zero():
     t = CTable(Float64KeyRow, new_data=[(-0.0, 1.0), (0.0, 2.0), (np.nan, 3.0), (np.nan, 4.0)])
 
     dropped = t.group_by("key").agg({"value": "sum"})
@@ -586,7 +568,7 @@ class TwoIntKeyFloatRow:
     value: float = blosc2.field(blosc2.float64(nullable=True, null_storage="sentinel"), default=0.0)
 
 
-def test_groupby_cython_two_integer_key_hash_aggs():
+def test_groupby_native_two_integer_key_hash_aggs():
     t = CTable(
         TwoIntKeyFloatRow,
         new_data=[(0, 1, 1.0), (0, 1, 3.0), (0, 2, 10.0), (1, 1, np.nan), (1, 1, 5.0)],
@@ -610,7 +592,7 @@ class DictIntKeyFloatRow:
     value: float = blosc2.field(blosc2.float64())
 
 
-def test_groupby_cython_dictionary_integer_key_hash():
+def test_groupby_native_dictionary_integer_key_hash():
     t = CTable(DictIntKeyFloatRow, new_data=[("b", 2, 1.0), ("a", 1, 2.0), ("b", 2, 3.0)])
 
     out = t.group_by(["key0", "key1"], sort=True).agg({"value": "sum"})
@@ -1093,11 +1075,7 @@ def test_agg_udf_empty_table_with_explicit_dtype():
     assert result["rng"].dtype == np.float32
 
 
-def test_factorize_fixed_width_str_matches_np_unique():
-    """The hash-based string-key factorizer must be indistinguishable from
-    np.unique(return_inverse=True), including sort order of the uniques."""
-    from blosc2.groupby import _factorize_fixed_width_str
-
+def test_group_fixed_width_text_matches_np_unique():
     rng = np.random.default_rng(0)
     cases = [
         np.array([], dtype="U8"),
@@ -1111,24 +1089,21 @@ def test_factorize_fixed_width_str_matches_np_unique():
         rng.choice([f"key{i}" for i in range(50)], 20_000).astype("U16"),
     ]
     for arr in cases:
-        ref_u, ref_inv = np.unique(arr, return_inverse=True)
-        got_u, got_inv = _factorize_fixed_width_str(arr)
-        np.testing.assert_array_equal(got_u, ref_u)
-        np.testing.assert_array_equal(got_inv, ref_inv)
+        expected, counts = np.unique(arr, return_counts=True)
+        groups, sizes = blosc2.group_reduce(arr, sort=True)
+        np.testing.assert_array_equal(groups, expected)
+        np.testing.assert_array_equal(sizes, counts)
 
 
-def test_factorize_str_collision_falls_back(monkeypatch):
-    """With the mix constant forced to 0, the row hash degenerates to the last
-    uint32 word, so strings differing only in earlier characters collide --
-    the verify pass must detect it and fall back to exact np.unique."""
-    import blosc2.groupby as gb
+def test_group_collisions_still_compare_full_keys():
+    class Collision(str):
+        def __hash__(self):
+            return 0
 
-    monkeypatch.setattr(gb, "_HASH_MIX", np.uint64(0))
-    arr = np.array(["ax", "bx", "ax", "cx"], dtype="U2")  # all hash to "x"'s word
-    ref_u, ref_inv = np.unique(arr, return_inverse=True)
-    got_u, got_inv = gb._factorize_fixed_width_str(arr)
-    np.testing.assert_array_equal(got_u, ref_u)
-    np.testing.assert_array_equal(got_inv, ref_inv)
+    arr = np.array([Collision(s) for s in ("ax", "bx", "ax", "cx")], dtype=object)
+    groups, sizes = blosc2.group_reduce(arr, sort=True)
+    np.testing.assert_array_equal(groups, ["ax", "bx", "cx"])
+    np.testing.assert_array_equal(sizes, [2, 1, 1])
 
 
 def test_groupby_string_key_end_to_end_matches_pandas():

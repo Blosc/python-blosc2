@@ -74,11 +74,16 @@ int main(int argc, char **argv) {
       cp.compcode = BLOSC_BLOSCLZ;
       cp.clevel = 5;
       cp.nthreads = (int16_t)workers;
+      cp.splitmode = BLOSC_AUTO_SPLIT;
       memset(cp.filters, 0, sizeof(cp.filters));
-      cp.filters[4] = BLOSC_SHUFFLE;
-      cp.filters[5] = BLOSC_FILTER_BYTEDELTA;
+      cp.filters[0] = BLOSC_SHUFFLE;
+      cp.filters[1] = BLOSC_FILTER_BYTEDELTA;
+      cp.filters_meta[1] = (uint8_t)width;
+      blosc2_dparams dp = BLOSC2_DPARAMS_DEFAULTS;
+      dp.nthreads = cp.nthreads;
       blosc2_storage storage = BLOSC2_STORAGE_DEFAULTS;
       storage.cparams = &cp;
+      storage.dparams = &dp;
       int64_t shape[] = {(int64_t)count};
       int32_t chunks[] = {(int32_t)chunk}, blocks[] = {(int32_t)block};
       const char *dtype = fp ? "=f8" : mixed && i == 1 ? "=u4" : "=i4";
@@ -89,9 +94,8 @@ int main(int argc, char **argv) {
       inputs[i].as.array = arrays[i];
     } else {
       inputs[i].kind = B2ND_OPERAND_VIEW;
-      inputs[i].as.view.base = buffers[i];
-      inputs[i].as.view.capacity = count * width;
-      inputs[i].as.view.strides[0] = (int64_t)width;
+      inputs[i].as.view = (b2nd_view_t){.base = buffers[i], .capacity = count * width,
+                                        .strides = {(int64_t)width}};
     }
   }
   b2nd_exec_error_t error = B2ND_EXEC_ERROR_INITIALIZER;
@@ -134,15 +138,16 @@ int main(int argc, char **argv) {
   unsigned char *result = (unsigned char *)&scalar;
   b2nd_output_t output = B2ND_OUTPUT_INITIALIZER;
   output.kind = B2ND_OUTPUT_VIEW;
-  output.as.view.base = result;
-  output.as.view.capacity = sizeof(scalar);
+  output.as.view = (b2nd_output_view_t){.base = result, .capacity = sizeof(scalar)};
   b2nd_run_options_t run = B2ND_RUN_OPTIONS_INITIALIZER;
   run.workers = workers;
   b2nd_exec_report_t report = B2ND_EXEC_REPORT_INITIALIZER;
   start = now();
   check(b2nd_execute(schedule, inputs, 2, &output, &run, &report, &error) == 0, error.message);
   uint64_t cold_ns = now() - start + prepare_ns;
-  printf("{\"prepare_ns\":%" PRIu64 ",\"cold_ns\":%" PRIu64 ",\"samples_ns\":[", prepare_ns, cold_ns);
+  printf("{\"input_cbytes\":[%" PRId64 ",%" PRId64 "],",
+         arrays[0] ? arrays[0]->sc->cbytes : 0, arrays[1] ? arrays[1]->sc->cbytes : 0);
+  printf("\"prepare_ns\":%" PRIu64 ",\"cold_ns\":%" PRIu64 ",\"samples_ns\":[", prepare_ns, cold_ns);
   for (size_t i = 0; i < samples + 2; i++) {
     start = now();
     check(b2nd_execute(schedule, inputs, 2, &output, &run, &report, &error) == 0, error.message);

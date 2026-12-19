@@ -87,6 +87,12 @@ therefore still has overhead beyond the direct scheduler timings.
 
 ## Reproduction and qualification
 
+These measurements predate the C-owned resident scheduler. Use the scripts
+from Python revision `e289f952` to reproduce the historical controls below.
+Current scripts measure one and multiple workers on a shared native plan
+and report C execution counters in the separate profile.
+
+
 - `bench/qualification/bench_resident_prefilter.py`: same-artifact randomized
   controls, geometry sweeps, explicit output and JIT controls; saves raw samples,
   context/preparation timing, native reports, package paths and extension hash.

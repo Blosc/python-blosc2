@@ -301,14 +301,13 @@ def test_native_execution_error_not_replayed(native_graph_runtime, monkeypatch, 
         raise blosc2.MenudetError("Invocation failed", status="evaluation_error")
 
     if route == "resident":
-        if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", failed)
-        else:
-            monkeypatch.setattr("blosc2.native_graph.execute_resident", failed)
+        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", failed)
     else:
-        monkeypatch.delattr(lazy.kernel, "_resident_plan")
-        monkeypatch.setattr(lazy.kernel, "_cblosc2_handle", lambda: None)
-        monkeypatch.setattr(blosc2.MenudetKernel, "evaluate_block", failed)
+        from types import SimpleNamespace
+
+        monkeypatch.setattr("blosc2.resident_execution.prepare_kernel_schedule", lambda *a, **k: None)
+        handle = SimpleNamespace(evaluate_partitions=failed)
+        monkeypatch.setattr(lazy.kernel, "_cblosc2_handle", lambda: handle)
     with pytest.raises(blosc2.MenudetError, match="Invocation failed"):
         lazy[:]
 
@@ -340,15 +339,12 @@ def test_arithmetic_resident_rebinds_and_reuses_schedule(native_graph_runtime, m
     lazy = author(x, y)
     monkeypatch.setattr(blosc2, "nthreads", 2)
     first = lazy[:]
-    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    schedule = lazy._borrowed_native[1] if typed else lazy._resident_native[2]
+    schedule = lazy._borrowed_native[1]
     lazy.inputs["x"] = x + 10
     monkeypatch.setattr(blosc2, "nthreads", 4)
     second = lazy[:]
-    assert (lazy._borrowed_native[1] if typed else lazy._resident_native[2]) is schedule
-    assert lazy._source_execution_report["tasks" if typed else "threads"] == (
-        admitted_tasks(4) if typed else 4
-    )
+    assert lazy._borrowed_native[1] is schedule
+    assert lazy._source_execution_report["tasks"] == admitted_tasks(4)
     assert not np.shares_memory(first, second)
     np.testing.assert_array_equal(first, x + (y - 1))
     np.testing.assert_array_equal(second, x + 10 + (y - 1))
@@ -359,10 +355,6 @@ def test_arithmetic_threadless_large_read(native_graph_runtime, monkeypatch):
     author = blosc2.menudet(inferred.__wrapped__)
     monkeypatch.setattr(blosc2, "IS_WASM", True)
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Threadless arithmetic scheduled host workers")
-
-    monkeypatch.setattr("blosc2.resident_execution.resident_pool", forbidden)
     np.testing.assert_array_equal(author(x, x)[:], x + (x - 1))
 
 

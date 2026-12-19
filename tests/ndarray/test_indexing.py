@@ -5,6 +5,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #######################################################################
 import gc
+import importlib
 import math
 from pathlib import Path
 
@@ -23,6 +24,21 @@ def _public_kind(kind: str) -> blosc2.IndexKind:
         "full": blosc2.IndexKind.FULL,
         "opsi": blosc2.IndexKind.OPSI,
     }[kind]
+
+
+@pytest.mark.parametrize("kind", ["summary", "bucket", "partial", "full", "opsi"])
+def test_index_bound_precision(kind):
+    for data, key in (
+        (np.arange(-6, 8, dtype="i2"), 0.5),
+        (np.array([False, True]), 0.5),
+        (np.array([b"10", b"11"]), b"101"),
+        (np.array([0.0, -0.0, -0.0, 0.0, -1.0, 1.0]), 0.0),
+    ):
+        array = blosc2.asarray(np.tile(data, 100), chunks=(64,), blocks=(16,))
+        array.create_index(kind=_public_kind(kind))
+        for condition in (array < key, array == key, array >= key):
+            expr = condition.where(array)
+            np.testing.assert_array_equal(expr.compute()[:], expr.compute(_use_index=False)[:])
 
 
 @pytest.mark.parametrize("kind", ["summary", "bucket", "partial", "full", "opsi"])
@@ -224,40 +240,24 @@ def test_index_accessor_compact_updates_live_view(tmp_path):
     assert reopened.index("a")["full"]["runs"] == []
 
 
-def test_gather_by_block_avoids_chunk_fallback(monkeypatch):
-    """A read spanning several blocks gathers by block, not by whole chunk."""
-    import blosc2.indexing as indexing
+@pytest.mark.parametrize("persistent", [False, True])
+def test_index_gather_uses_one_sparse_read(monkeypatch, tmp_path, persistent):
+    data = np.arange(37, dtype=np.int64)
+    path = str(tmp_path / "gather.b2nd") if persistent else None
+    source = blosc2.asarray(data, chunks=(10,), blocks=(4,), urlpath=path)
+    sparse = blosc2.NDArray._take_sparse_normalized
+    calls = []
 
-    class FakeSource:
-        def __init__(self, data, chunk_len):
-            self.data = np.asarray(data)
-            self.dtype = self.data.dtype
-            self.chunk_len = chunk_len
-            self.slice_reads = 0
-            self.span_reads = []
+    def spy(self, indices, out=None):
+        calls.append(indices)
+        return sparse(self, indices, out)
 
-        def __getitem__(self, key):
-            self.slice_reads += 1
-            return self.data[key]
-
-        def get_1d_span_numpy(self, out, nchunk, start, nitems):
-            self.span_reads.append((int(nchunk), int(start), int(nitems)))
-            base = int(nchunk) * self.chunk_len + int(start)
-            out[:] = self.data[base : base + int(nitems)]
-
-    chunk_len = 10
-    block_len = 4
-    data = np.arange(40, dtype=np.int64)
-    positions = np.array([1, 5, 7, 12, 19], dtype=np.int64)
-    source = FakeSource(data, chunk_len)
-
-    monkeypatch.setattr(indexing, "_supports_block_reads", lambda _: True)
-
-    gathered = indexing._gather_positions_by_block(source, positions, chunk_len, block_len, len(data))
-
-    np.testing.assert_array_equal(gathered, data[positions])
-    assert source.slice_reads == 0
-    assert source.span_reads == [(0, 1, 1), (0, 5, 3), (1, 2, 1), (1, 9, 1)]
+    monkeypatch.setattr(blosc2.NDArray, "_take_sparse_normalized", spy)
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", lambda *_: pytest.fail("Python slice"))
+    for positions in (np.array([1, 5, 5, 7, 12, 19, 36]), np.array([36, 7, 1, 7, 12])):
+        np.testing.assert_array_equal(indexing.gather_positions(source, positions), data[positions])
+        assert len(calls) == 1
+        np.testing.assert_array_equal(calls.pop(), positions)
 
 
 @pytest.mark.parametrize("kind", ["bucket", "partial", "full"])
@@ -448,8 +448,6 @@ def test_full_float_nan_boundaries_match_scan(tmp_path, persistent):
     arr = blosc2.asarray(values, **kwargs)
     arr.create_index(kind=blosc2.IndexKind.FULL)
 
-    # Use a bounded query so NaNs at the tail of sorted values are not
-    # included (unbounded ``>`` on FULL currently returns tail NaNs).
     expr = ((arr > 100) & (arr < 1_000)).where(arr)
     assert expr.will_use_index() is True
 
@@ -460,8 +458,43 @@ def test_full_float_nan_boundaries_match_scan(tmp_path, persistent):
     np.testing.assert_array_equal(indexed, expected)
 
 
+@pytest.mark.parametrize("kind", [blosc2.IndexKind.SUMMARY, blosc2.IndexKind.FULL])
+def test_query_cache_distinguishes_rebound_fields(kind):
+    rows = np.zeros(71, dtype=[("x", "i4"), ("y", "i4")])
+    rows["x"] = np.arange(71)
+    rows["y"] = 70 - rows["x"]
+    array = blosc2.asarray(rows, chunks=(13,), blocks=(5,))
+    for name in rows.dtype.names:
+        array.create_index(field=name, kind=kind)
+    for name in ("x", "y", "x"):
+        query = (array.fields[name] < 19).where(array)
+        np.testing.assert_array_equal(query[:], rows[rows[name] < 19])
+
+
+@pytest.fixture
+def native_refinement(monkeypatch):
+    def no_python_mask(*args, **kwargs):
+        raise AssertionError("Candidate rows must be refined in C")
+
+    lazy = importlib.import_module("blosc2.lazyexpr")
+    monkeypatch.setattr(lazy, "evaluate_chunk", no_python_mask)
+    monkeypatch.setattr(lazy, "slices_eval", no_python_mask)
+
+
+@pytest.mark.parametrize("dtype", ["i2", ">i4", "f2", "M8[D]", "S4", "U5"])
+def test_summary_last_segment_and_typed_scalar(dtype):
+    data = (np.arange(43) % 8).astype(dtype)
+    array = blosc2.asarray(data, chunks=(17,), blocks=(5,))
+    query = array > data[33]
+    segments = np.arange(7) % 2 == 0
+    plan = indexing.IndexPlan(True, "test candidates", base=array, segment_len=7, candidate_units=segments)
+    positions = indexing.segment_query_positions(query.expression, query.operands, plan)
+    expected = np.flatnonzero(segments[np.arange(len(data)) // 7] & (data > data[33]))
+    np.testing.assert_array_equal(positions, expected)
+
+
 @pytest.mark.parametrize("persistent", [False, True])
-def test_cross_column_exact_refinement_with_full_index(tmp_path, persistent):
+def test_cross_column_exact_refinement_with_full_index(tmp_path, persistent, native_refinement):
     """FULL index on one column refines a multi-column conjunction.
 
     When only one column has a FULL index, the planner should use its
@@ -506,7 +539,7 @@ def test_cross_column_exact_refinement_with_full_index(tmp_path, persistent):
     np.testing.assert_array_equal(indexed, expected)
 
 
-def test_summary_threaded_order_matches_scan(monkeypatch):
+def test_summary_threaded_order_matches_scan(monkeypatch, native_refinement):
     dtype = np.dtype([("id", np.int64), ("payload", np.int32)])
     data = np.zeros(240_000, dtype=dtype)
     data["id"] = np.arange(data.shape[0], dtype=np.int64)
@@ -515,8 +548,6 @@ def test_summary_threaded_order_matches_scan(monkeypatch):
     arr = blosc2.asarray(data, chunks=(12_000,), blocks=(3_000,))
     arr.create_index(field="id", kind=blosc2.IndexKind.SUMMARY)
 
-    indexing = __import__("blosc2.indexing", fromlist=["INDEX_QUERY_MIN_CHUNKS_PER_THREAD"])
-    monkeypatch.setattr(indexing, "INDEX_QUERY_MIN_CHUNKS_PER_THREAD", 1)
     monkeypatch.setattr(blosc2, "nthreads", 4)
 
     expr = blosc2.lazyexpr("(id >= 60_000) & (id < 180_000)", arr.fields).where(arr)
@@ -533,29 +564,38 @@ def test_summary_threaded_order_matches_scan(monkeypatch):
     np.testing.assert_array_equal(indexed, expected)
 
 
-def test_bucket_threaded_downstream_order_matches_scan(monkeypatch):
+def test_bucket_threaded_downstream_order_matches_scan(monkeypatch, native_refinement):
     dtype = np.dtype([("id", np.int64), ("payload", np.int32)])
-    data = np.zeros(240_000, dtype=dtype)
+    # Default index chunks span two array chunks. Twenty of them admit two workers.
+    data = np.zeros(480_000, dtype=dtype)
     data["id"] = np.arange(data.shape[0], dtype=np.int64)
     data["payload"] = np.arange(data.shape[0], dtype=np.int32)
 
     arr = blosc2.asarray(data, chunks=(12_000,), blocks=(3_000,))
     arr.create_index(field="id", kind=blosc2.IndexKind.BUCKET, build="memory")
 
-    indexing = __import__("blosc2.indexing", fromlist=["INDEX_QUERY_MIN_CHUNKS_PER_THREAD"])
-    monkeypatch.setattr(indexing, "INDEX_QUERY_MIN_CHUNKS_PER_THREAD", 1)
     monkeypatch.setattr(blosc2, "nthreads", 4)
+    calls = []
+    lookup = blosc2.blosc2_ext._index_lookup
 
-    # 4 of the 20 chunks: enough to fan out over the thread pool, few enough
-    # blocks that the plan is worth taking.  A 50% span reads over half the
-    # column's blocks, at which point the planner rightly prefers the scan.
+    def record(*args, **kwargs):
+        result = lookup(*args, **kwargs)
+        calls.append(result[3])
+        return result
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_index_lookup", record)
+
+    # The 47-row buckets straddle the 12,000-row chunk boundaries.
     expr = blosc2.lazyexpr("(id >= 60_000) & (id < 108_000)", arr.fields).where(arr)
     explanation = expr.explain()
 
     assert explanation["will_use_index"] is True
     assert explanation["lookup_path"] == "chunk-nav"
+    assert calls
+    assert max(calls) == (1 if blosc2.IS_WASM else 2)
 
     indexed = expr.compute()[:]
+    assert expr._native_execution_report["route"] == "indexed-selection"
     scanned = expr.compute(_use_index=False)[:]
     expected = data[(data["id"] >= 60_000) & (data["id"] < 108_000)]
 
@@ -736,68 +776,30 @@ def test_ultralight_ooc_no_full_materialize(monkeypatch, tmp_path, use_expressio
 
 
 @pytest.mark.parametrize("kind", ["bucket", "partial"])
-def test_intra_chunk_ooc_uses_thread_pool(monkeypatch, kind):
-    """The intra-chunk OOC build uses the thread pool when threads are forced."""
+@pytest.mark.parametrize("build", ["ooc", "memory"])
+def test_chunk_build_delegates_thread_count(monkeypatch, kind, build):
     if blosc2.IS_WASM:
-        pytest.skip("wasm32 does not use Python thread pools for index building")
+        pytest.skip("wasm32 uses one worker")
     data = np.arange(48_000, dtype=np.int64)
     arr = blosc2.asarray(data, chunks=(48_000,), blocks=(1_500,))
-    indexing = __import__("blosc2.indexing", fromlist=["ThreadPoolExecutor"])
     observed_workers = []
+    order = blosc2.blosc2_ext._index_order
 
-    class FakeExecutor:
-        def __init__(self, *, max_workers):
-            observed_workers.append(max_workers)
+    def record(*args, **kwargs):
+        result = order(*args, **kwargs)
+        observed_workers.append(result[2])
+        return result
 
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def map(self, fn, iterable):
-            return [fn(item) for item in iterable]
-
-    monkeypatch.setenv("BLOSC2_INDEX_BUILD_THREADS", "2")
-    monkeypatch.setattr(indexing, "ThreadPoolExecutor", FakeExecutor)
-
-    descriptor = arr.create_index(kind=_public_kind(kind))
-
-    assert descriptor["ooc"] is True
-    assert observed_workers
-    assert observed_workers[0] == 2
-
-
-@pytest.mark.parametrize("kind", ["bucket", "partial"])
-def test_in_memory_chunk_uses_cparams_threads(monkeypatch, kind):
-    if blosc2.IS_WASM:
-        pytest.skip("wasm32 does not use Python thread pools for index building")
-    data = np.arange(48_000, dtype=np.int64)
-    arr = blosc2.asarray(data, chunks=(48_000,), blocks=(1_500,))
-    indexing = __import__("blosc2.indexing", fromlist=["ThreadPoolExecutor"])
-    observed_workers = []
-
-    class FakeExecutor:
-        def __init__(self, *, max_workers):
-            observed_workers.append(max_workers)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            return False
-
-        def map(self, fn, iterable):
-            return [fn(item) for item in iterable]
-
-    monkeypatch.setattr(indexing, "ThreadPoolExecutor", FakeExecutor)
-
-    descriptor = arr.create_index(
-        kind=_public_kind(kind), build="memory", cparams=blosc2.CParams(nthreads=2)
-    )
-
-    assert descriptor["ooc"] is False
-    assert observed_workers
+    monkeypatch.setattr(blosc2.blosc2_ext, "_index_order", record)
+    if build == "ooc":
+        monkeypatch.setenv("BLOSC2_INDEX_BUILD_THREADS", "2")
+        descriptor = arr.create_index(kind=_public_kind(kind))
+    else:
+        monkeypatch.delenv("BLOSC2_INDEX_BUILD_THREADS", raising=False)
+        descriptor = arr.create_index(
+            kind=_public_kind(kind), build="memory", cparams=blosc2.CParams(nthreads=2)
+        )
+    assert descriptor["ooc"] is (build == "ooc")
     assert observed_workers[0] == 2
 
 
@@ -821,52 +823,69 @@ def test_persistent_chunk_local_sidecars_use_cparams(tmp_path, kind):
 
 
 def test_intra_chunk_sort_matches_np_stable():
-    indexing_ext = __import__("blosc2.indexing_ext", fromlist=["intra_chunk_sort_run"])
     values = np.array([4.0, np.nan, 2.0, 2.0, np.nan, 1.0, 4.0], dtype=np.float64)
 
-    sorted_values, positions = indexing_ext.intra_chunk_sort_run(values, 0, np.dtype(np.uint16))
+    sorted_values, positions, _ = blosc2.blosc2_ext._index_order(values)
 
     order = np.argsort(values, kind="stable")
     np.testing.assert_array_equal(sorted_values, values[order])
     np.testing.assert_array_equal(positions, order.astype(np.uint16, copy=False))
 
 
-def test_intra_chunk_merge_matches_lexsort():
-    indexing_ext = __import__("blosc2.indexing_ext", fromlist=["intra_chunk_merge_sorted_slices"])
-    left_values = np.array([1.0, 2.0, 2.0, np.nan], dtype=np.float64)
-    left_positions = np.array([0, 2, 3, 6], dtype=np.uint16)
-    right_values = np.array([1.0, 2.0, 3.0, np.nan], dtype=np.float64)
-    right_positions = np.array([1, 4, 5, 7], dtype=np.uint16)
-
-    merged_values, merged_positions = indexing_ext.intra_chunk_merge_sorted_slices(
-        left_values, left_positions, right_values, right_positions, np.dtype(np.uint16)
-    )
-
-    all_values = np.concatenate((left_values, right_values))
-    all_positions = np.concatenate((left_positions, right_positions))
-    order = np.lexsort((all_positions, all_values))
-    np.testing.assert_array_equal(merged_values, all_values[order])
-    np.testing.assert_array_equal(merged_positions, all_positions[order])
-
-
-def test_intra_chunk_merge_validates_lengths():
-    indexing_ext = __import__("blosc2.indexing_ext", fromlist=["intra_chunk_merge_sorted_slices"])
-    values = np.array([1.0, 2.0], dtype=np.float64)
-    positions = np.array([0, 1], dtype=np.uint16)
-
+def test_stored_merge_matches_lexsort():
+    left_values = np.array([1.0, 2.0, 2.0, np.nan], dtype=">f8")
+    left_positions = np.array([0, 2, 3, 6], dtype=np.int64)
+    right_values = np.array([1.0, 2.0, 3.0, np.nan], dtype=">f8")
+    right_positions = np.array([1, 4, 5, 7], dtype=np.int64)
+    merged = blosc2.empty(8, dtype=left_values.dtype, chunks=(3,), blocks=(2,))
+    ids = blosc2.empty(8, dtype=np.int64, chunks=(3,), blocks=(2,))
+    runs = [blosc2.asarray(a) for a in (left_values, left_positions, right_values, right_positions)]
+    blosc2.blosc2_ext._index_merge(*runs, merged, ids)
+    values = np.concatenate((left_values, right_values))
+    positions = np.concatenate((left_positions, right_positions))
+    order = np.lexsort((positions, values))
+    np.testing.assert_array_equal(merged[:], values[order])
+    np.testing.assert_array_equal(ids[:], positions[order])
+    runs[1] = blosc2.asarray(left_positions[:2])
     with pytest.raises(ValueError, match="values and positions must have matching lengths"):
-        indexing_ext.intra_chunk_merge_sorted_slices(
-            values, positions[:1], values, positions, np.dtype(np.uint16)
-        )
+        blosc2.blosc2_ext._index_merge(*runs, merged, ids)
 
 
 def test_search_boundary_validates_lengths():
-    indexing_ext = __import__("blosc2.indexing_ext", fromlist=["index_search_boundary_bounds"])
     starts = np.array([1, 3], dtype=np.int64)
     ends = np.array([2], dtype=np.int64)
+    plan = indexing.ExactPredicatePlan(starts, {}, {}, None, lower=1)
+    run = (starts, np.arange(2, dtype=np.int64), starts, ends, None, 1, 0)
+    with pytest.raises(RuntimeError, match="Could not query sorted index"):
+        blosc2.blosc2_ext._index_lookup([run], plan)
 
-    with pytest.raises(ValueError, match="starts and ends must have the same length"):
-        indexing_ext.index_search_boundary_bounds(starts, ends, None, True, None, True)
+
+@pytest.mark.parametrize("kind", ["bucket", "partial", "full", "opsi"])
+def test_sorted_index_open_ended_range_excludes_nan(kind):
+    values = np.tile(np.array([1.0, np.nan, 3.0, 3.0, -0.0, -5.0]), 1721)
+    values[2048:] = 0  # Keep the query selective enough to use the bucket index.
+    array = blosc2.asarray(values, chunks=(512,), blocks=(128,))
+    array.create_index(kind=_public_kind(kind))
+    result = (array > 2.0).where(array)
+    assert result.will_use_index()
+    np.testing.assert_array_equal(result[:], values[values > 2.0])
+
+
+def test_summary_build_uses_one_request_for_uneven_grids(monkeypatch):
+    data = np.arange(901, dtype=np.int32)
+    array = blosc2.asarray(data, chunks=(113,), blocks=(23,))
+    calls = []
+    summarize = blosc2.blosc2_ext._index_summaries
+
+    def observe(source, lengths, *args, **kwargs):
+        calls.append((source is array, tuple(lengths)))
+        return summarize(source, lengths, *args, **kwargs)
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_index_summaries", observe)
+    array.create_index(kind=blosc2.IndexKind.SUMMARY, build="ooc", summary_levels=("chunk", "block"))
+    assert calls == [(True, (113, 23))]
+    result = ((array >= 110) & (array < 116)).where(array)
+    np.testing.assert_array_equal(result[:], data[110:116])
 
 
 def test_mutation_marks_stale_rebuild_restores():
@@ -884,6 +903,30 @@ def test_mutation_marks_stale_rebuild_restores():
     rebuilt = arr.rebuild_index()
     assert rebuilt["stale"] is False
     assert expr.will_use_index() is True
+
+
+def test_indexed_append_and_record_rows_stay_native(tmp_path, monkeypatch):
+    data = np.zeros(210, dtype=[("key", "f8"), ("value", ">i4"), ("label", "U2")])
+    data["key"] = np.resize([np.nan, 0.0, -0.0, -3.0, 1.0], data.size)
+    data["value"] = np.arange(data.size) % 7
+    data["label"] = np.resize(["Ā", "ÿ", "x"], data.size)
+    order = ["key", "value", "label"]
+    rows = data.reshape(2, 7, 15)
+    expected = np.argsort(data, order=order, kind="stable")
+    expected_rows = np.argsort(rows, order=order, kind="stable")
+    array = blosc2.asarray(data[:110], chunks=(13,), blocks=(5,))
+    array.create_index("key", kind=blosc2.IndexKind.FULL)
+    array.append(data[110:])
+    matrix = blosc2.asarray(rows, chunks=(2, 4, 7), blocks=(1, 3, 5))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Native index refinement and record sorting must not call NumPy")
+
+    monkeypatch.setattr(np, "argsort", forbidden)
+    np.testing.assert_array_equal(array.argsort(order=order)[:], expected)
+    path = tmp_path / "rows.b2nd"
+    matrix.argsort(order=order, chunks=(1, 3, 5), urlpath=path)
+    np.testing.assert_array_equal(blosc2.open(path)[:], expected_rows)
 
 
 def test_full_index_reuses_primary_order():
@@ -922,7 +965,7 @@ def test_persistent_scalar_argsort_uses_full_index(tmp_path):
     np.testing.assert_array_equal(result[:], np.argsort(data, kind="stable"))
 
 
-def test_filtered_ordered_cross_field_indexes():
+def test_filtered_ordered_cross_field_indexes(monkeypatch, native_refinement):
     dtype = np.dtype([("a", np.int64), ("b", np.int64), ("payload", np.int32)])
     data = np.array(
         [
@@ -948,12 +991,22 @@ def test_filtered_ordered_cross_field_indexes():
     expected_indices = np.where(mask)[0]
     expected_order = np.argsort(data[mask], order=["a", "b"])
 
+    original = indexing.plan_query
+    plans = []
+
+    def trace(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        plans.append(plan)
+        return plan
+
+    monkeypatch.setattr(indexing, "plan_query", trace)
     np.testing.assert_array_equal(
         expr.argsort(order=["a", "b"]).compute()[:], expected_indices[expected_order]
     )
     np.testing.assert_array_equal(
         expr.sort(order=["a", "b"]).compute()[:], np.sort(data[mask], order=["a", "b"])
     )
+    assert len(plans) == 1
 
     explained = expr.sort(order=["a", "b"]).explain()
     assert explained["will_use_index"] is True
@@ -1360,10 +1413,19 @@ def test_forced_ooc_merge_keeps_sidecars(monkeypatch, tmp_path):
 
     arr = blosc2.asarray(data, urlpath=path, mode="w", chunks=(256,), blocks=(64,))
     indexing = __import__("blosc2.indexing", fromlist=["FULL_OOC_RUN_ITEMS", "FULL_OOC_MERGE_BUFFER_ITEMS"])
-    monkeypatch.setattr(indexing, "FULL_OOC_RUN_ITEMS", 512)
+    monkeypatch.setenv("BLOSC2_FULL_OOC_RUN_ITEMS", "512")
     monkeypatch.setattr(indexing, "FULL_OOC_MERGE_BUFFER_ITEMS", 128)
+    merges = []
+    merge = blosc2.blosc2_ext._index_merge
+
+    def observe(*args):
+        merges.append(len(args[-1]))
+        return merge(*args)
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_index_merge", observe)
 
     descriptor = arr.create_index(kind=blosc2.IndexKind.FULL)
+    assert merges == [1024] * 4 + [2048] * 2 + [4096]
     meta = descriptor["full"]
     values_sidecar = blosc2.open(meta["values_path"], mode="r")
     positions_sidecar = blosc2.open(meta["positions_path"], mode="r")
@@ -1966,6 +2028,7 @@ def test_ordered_query_indices_cached(tmp_path, monkeypatch):
     )
 
     np.testing.assert_array_equal(result1, result2)
+    assert result1.dtype == result2.dtype == np.dtype(np.int64)
 
 
 def test_query_cache_distinguishes_orders(tmp_path):

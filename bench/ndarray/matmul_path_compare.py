@@ -7,7 +7,6 @@ import warnings
 import numpy as np
 
 import blosc2
-import blosc2.linalg as linalg
 
 
 def parse_int_tuple(value: str) -> tuple[int, ...]:
@@ -45,22 +44,8 @@ def expected_gflops(shape_a: tuple[int, ...], shape_b: tuple[int, ...], elapsed:
     return flops / elapsed / 1e9
 
 
-def set_path_mode(mode: str) -> bool:
-    original = linalg.try_miniexpr
-    if mode == "chunked":
-        linalg.try_miniexpr = False
-    elif mode == "fast":
-        linalg.try_miniexpr = True
-    elif mode == "auto":
-        linalg.try_miniexpr = original
-    else:
-        raise ValueError(f"unknown mode: {mode}")
-    return original
-
-
 def run_case(
     label: str,
-    mode: str,
     block_backend: str,
     warmup: int,
     repeats: int,
@@ -79,43 +64,19 @@ def run_case(
         # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64.
         warnings.simplefilter("ignore", RuntimeWarning)
         expected = np.matmul(a_np, b_np)
-    original_flag = set_path_mode(mode)
     original_block_backend = blosc2.blosc2_ext.get_matmul_block_backend()
-    original_set_pref_matmul = blosc2.NDArray._set_pref_matmul
-    selected_paths = []
-    selected_block_backend = None
-    times = []
+    times, selected_paths = [], []
     result = None
-
-    def wrapped_set_pref_matmul(self, inputs, fp_accuracy):
-        selected_paths.append("fast")
-        return original_set_pref_matmul(self, inputs, fp_accuracy)
-
-    blosc2.NDArray._set_pref_matmul = wrapped_set_pref_matmul
     blosc2.blosc2_ext.set_matmul_block_backend(block_backend)
     try:
-        selected_block_backend = blosc2.blosc2_ext.get_selected_matmul_block_backend()
-        for _ in range(warmup):
-            before = len(selected_paths)
-            with warnings.catch_warnings():
-                # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64.
-                warnings.simplefilter("ignore", RuntimeWarning)
-                result = blosc2.matmul(a, b, chunks=chunks_out, blocks=blocks_out)
-            if len(selected_paths) == before:
-                selected_paths.append("chunked")
-        for _ in range(repeats):
-            before = len(selected_paths)
+        for i in range(warmup + repeats):
             t0 = time.perf_counter()
-            with warnings.catch_warnings():
-                # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64.
-                warnings.simplefilter("ignore", RuntimeWarning)
-                result = blosc2.matmul(a, b, chunks=chunks_out, blocks=blocks_out)
-            times.append(time.perf_counter() - t0)
-            if len(selected_paths) == before:
-                selected_paths.append("chunked")
+            result = blosc2.matmul(a, b, chunks=chunks_out, blocks=blocks_out)
+            elapsed = time.perf_counter() - t0
+            if i >= warmup:
+                times.append(elapsed)
+                selected_paths.append(result._native_execution_report["route"])
     finally:
-        blosc2.NDArray._set_pref_matmul = original_set_pref_matmul
-        linalg.try_miniexpr = original_flag
         blosc2.blosc2_ext.set_matmul_block_backend(original_block_backend)
 
     if result is None:
@@ -127,10 +88,10 @@ def run_case(
     best = min(times)
     median = statistics.median(times)
     selected_path = selected_paths[0] if selected_paths and len(set(selected_paths)) == 1 else "mixed"
-    reported_block_backend = selected_block_backend if selected_path != "chunked" else None
+    reported_block_backend = result._native_execution_report["backend"]
     return {
         "label": label,
-        "mode": mode,
+        "mode": label,
         "times_s": times,
         "best_s": best,
         "median_s": median,
@@ -191,7 +152,7 @@ def run_numpy_case(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Compare chunked and fast blosc2.matmul paths.")
+    parser = argparse.ArgumentParser(description="Compare the C-Blosc2 matrix backends with NumPy.")
     parser.add_argument("--shape-a", default="2000,2000", help="Comma-separated shape for A.")
     parser.add_argument("--shape-b", default="2000,2000", help="Comma-separated shape for B.")
     parser.add_argument("--dtype", default="float32", choices=["float32", "float64", "int32", "int64"])
@@ -204,13 +165,10 @@ def main() -> None:
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument(
-        "--modes", nargs="+", default=["chunked", "fast", "auto"], choices=["chunked", "fast", "auto"]
-    )
-    parser.add_argument(
         "--block-backend",
         default="auto",
         choices=["auto", "naive", "accelerate", "cblas"],
-        help="Kernel backend for the fast matmul block path.",
+        help="Kernel backend for the native matrix product.",
     )
     parser.add_argument(
         "--json", action="store_true", help="Emit full JSON instead of a compact text summary."
@@ -235,18 +193,17 @@ def main() -> None:
     print(f"  blocks A/B/out: {blocks_a} / {blocks_b} / {blocks_out}")
     print(f"  warmup: {args.warmup}")
     print(f"  repeats: {args.repeats}")
-    print(f"  fast block backend: {args.block_backend}")
+    print(f"  block backend: {args.block_backend}")
     print(f"  matmul library: {blosc2.get_matmul_library()}")
     print()
     print("Results:")
 
     results = []
-    for mode in args.modes:
+    for mode in ["auto", "naive"] if args.block_backend == "auto" else [args.block_backend]:
         results.append(
             run_case(
                 mode,
                 mode,
-                args.block_backend,
                 args.warmup,
                 args.repeats,
                 shape_a,
@@ -260,28 +217,6 @@ def main() -> None:
                 blocks_out,
             )
         )
-
-    if args.block_backend == "auto" and "fast" in args.modes:
-        fast_naive = run_case(
-            "fast-naive",
-            "fast",
-            "naive",
-            args.warmup,
-            args.repeats,
-            shape_a,
-            shape_b,
-            dtype,
-            chunks_a,
-            chunks_b,
-            blocks_a,
-            blocks_b,
-            chunks_out,
-            blocks_out,
-        )
-        if fast_naive["selected_block_backend"] != next(
-            item["selected_block_backend"] for item in results if item["mode"] == "fast"
-        ):
-            results.append(fast_naive)
 
     results.append(
         run_numpy_case(
@@ -312,14 +247,6 @@ def main() -> None:
     }
 
     best_by_label = {item["label"]: item["best_s"] for item in results}
-    if "chunked" in best_by_label and "fast" in best_by_label:
-        summary["speedup_fast_vs_chunked"] = best_by_label["chunked"] / best_by_label["fast"]
-    if "chunked" in best_by_label and "fast-naive" in best_by_label:
-        summary["speedup_fast_naive_vs_chunked"] = best_by_label["chunked"] / best_by_label["fast-naive"]
-    if "fast" in best_by_label and "fast-naive" in best_by_label:
-        summary["speedup_fast_vs_fast_naive"] = best_by_label["fast-naive"] / best_by_label["fast"]
-    if "numpy" in best_by_label and "fast" in best_by_label:
-        summary["speedup_fast_vs_numpy"] = best_by_label["numpy"] / best_by_label["fast"]
     if "numpy" in best_by_label and "auto" in best_by_label:
         summary["speedup_auto_vs_numpy"] = best_by_label["numpy"] / best_by_label["auto"]
 
@@ -327,15 +254,7 @@ def main() -> None:
         print(json.dumps(summary, indent=2, sort_keys=True))
         return
 
-    display_order = ["chunked", "fast-naive", "fast", "auto", "numpy"]
-    ordered_results = sorted(
-        results,
-        key=lambda item: (
-            display_order.index(item["label"]) if item["label"] in display_order else len(display_order)
-        ),
-    )
-
-    for item in ordered_results:
+    for item in results:
         gflops_best = "-" if item["gflops_best"] is None else f"{item['gflops_best']:.3f}"
         if item["label"] == "numpy":
             backend_info = f"library={blosc2.get_matmul_library()}"
@@ -353,14 +272,6 @@ def main() -> None:
             f"{backend_info} "
             f"correct={item['correct']}"
         )
-    if "speedup_fast_vs_chunked" in summary:
-        print(f"Speedup fast vs chunked: {summary['speedup_fast_vs_chunked']:.3f}x")
-    if "speedup_fast_naive_vs_chunked" in summary:
-        print(f"Speedup fast-naive vs chunked: {summary['speedup_fast_naive_vs_chunked']:.3f}x")
-    if "speedup_fast_vs_fast_naive" in summary:
-        print(f"Speedup fast vs fast-naive: {summary['speedup_fast_vs_fast_naive']:.3f}x")
-    if "speedup_fast_vs_numpy" in summary:
-        print(f"Speedup fast vs numpy: {summary['speedup_fast_vs_numpy']:.3f}x")
     if "speedup_auto_vs_numpy" in summary:
         print(f"Speedup auto vs numpy: {summary['speedup_auto_vs_numpy']:.3f}x")
 

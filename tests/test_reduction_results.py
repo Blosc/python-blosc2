@@ -65,6 +65,42 @@ def test_masked_reduction_array_result(op):
     np.testing.assert_allclose(result, getattr(np, op)(values[values > 1]))
 
 
+def test_basic_index_shapes_and_half_math_stay_native():
+    values = np.arange(60, dtype=np.int8).reshape(6, 10)
+    a = blosc2.asarray(values, chunks=(4, 6), blocks=(2, 3))
+    expected = np.sqrt(values)
+    for key in [(None, 1, slice(None, None, -1)), (2, 4), (slice(None), None, ...)]:
+        expr = blosc2.sqrt(a)
+        actual = expr[key]
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected[key].shape
+        np.testing.assert_array_equal(actual, expected[key])
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+def test_resolved_constructor_uses_c_map():
+    values = np.arange(59, dtype=np.int32)
+    a = blosc2.asarray(values, chunks=(11,), blocks=(3,))
+    expr = blosc2.lazyexpr("a + arange(59, dtype='int32')", {"a": a})
+    np.testing.assert_array_equal(expr[2::3], (2 * values)[2::3])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+def test_structured_sources_share_a_single_request(monkeypatch):
+    records = np.empty((11, 8), dtype=[("a", "i2"), ("b", "f8")])
+    records["a"] = np.arange(88).reshape(11, 8)
+    records["b"] = records["a"] / 2
+    a = blosc2.asarray(records, chunks=(3, 5), blocks=(2, 2))
+    expr = a.fields["a"] + a.fields["b"]
+    key = (slice(10, None, -3), slice(None, None, 2))
+    expected = records["a"] + records["b"]
+    monkeypatch.setattr(blosc2.NDField, "__getitem__", lambda *a, **k: pytest.fail("materialized a field"))
+    np.testing.assert_array_equal(expr[key], expected[key])
+    np.testing.assert_array_equal(expr.sum(axis=0), expected.sum(axis=0))
+    np.testing.assert_array_equal(expr.mean(item=key, axis=1), expected[key].mean(axis=1))
+    assert len(expr._native_execution_report["source_chunk_decodes"]) == 2
+
+
 def test_count_nonzero_array_result():
     arr = blosc2.asarray([0, 1, 2])
     result = blosc2.count_nonzero(arr)
@@ -79,12 +115,11 @@ def test_count_nonzero_structured_field(axis, monkeypatch):
     records["value"] = np.arange(35).reshape(5, 7) % 3 - 1
     arr = blosc2.asarray(records, chunks=(3, 4), blocks=(2, 2))
     field = arr.fields["value"]
-    if blosc2.blosc2_ext._field_source_available():
 
-        def reject_field_slice(*args, **kwargs):
-            pytest.fail("Native count materialized a field slice")
+    def reject_field_slice(*args, **kwargs):
+        pytest.fail("Native count materialized a field slice")
 
-        monkeypatch.setattr(type(field), "__getitem__", reject_field_slice)
+    monkeypatch.setattr(type(field), "__getitem__", reject_field_slice)
     result = blosc2.count_nonzero(field, axis=axis)
     assert isinstance(result, np.ndarray)
     np.testing.assert_array_equal(result, np.count_nonzero(records["value"], axis=axis))

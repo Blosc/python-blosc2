@@ -26,6 +26,7 @@ _mode = contextvars.ContextVar("expression_evaluation", default="full")
 _active_operands = contextvars.ContextVar("expression_operand_validation", default=frozenset())
 _active_recipes = contextvars.ContextVar("expression_recipe_resolution", default=())
 _NUMPY_VALUE_PROMOTION = np.lib.NumpyVersion(np.__version__) < "2.0.0"
+FLOAT32_MAX = np.finfo(np.float32).max.item()
 _BLOSC_PLATFORM_ACCUMULATOR_FALLBACK = (
     sys.platform in {"emscripten", "wasi"} and np.dtype(np.intp).itemsize < 8
 )
@@ -599,7 +600,7 @@ def _bind_reduction(name, positional, keywords, backend, *, literal=False):
         _validate_argument(name, key, _literal_argument(value) if literal else value)
     axis = bound.get("axis", _UNKNOWN_ARGUMENT)
     if not literal and axis is not _UNKNOWN_ARGUMENT and axis is not None:
-        _reduction_axes(getattr(positional[0], "shape", ()), axis)
+        reduction_axes(getattr(positional[0], "shape", ()), axis)
     return bound
 
 
@@ -626,15 +627,16 @@ def _reduction_layout(name, backend):
     return layout, allowed
 
 
-def _reduction_axes(shape, axis):
+def reduction_axes(shape, axis):
     rank = len(shape)
     if not rank and axis is not None:
         # NumPy's scalar-axis exceptions differ between operations; leave those
         # to the selected implementation rather than inventing new semantics.
         return None
     axes = tuple(range(rank)) if axis is None else axis if type(axis) is tuple else (axis,)
-    if any(not -rank <= value < rank for value in axes):
-        raise ValueError(f"axis {axis!r} is out of bounds for an array of dimension {rank}")
+    for value in axes:
+        if not -rank <= value < rank:
+            raise np.exceptions.AxisError(value, rank)
     normalized = {int(value) % rank for value in axes}
     if len(normalized) != len(axes):
         raise ValueError("duplicate reduction axes after normalization")
@@ -667,7 +669,7 @@ def _reduced_shape(name, input_shape, arguments):
     axis, keepdims = arguments.get("axis"), arguments.get("keepdims", False)
     shape = None
     if axis is not _UNKNOWN_ARGUMENT and keepdims is not _UNKNOWN_ARGUMENT:
-        normalized = _reduction_axes(input_shape, axis)
+        normalized = reduction_axes(input_shape, axis)
         if normalized is not None:
             shape = (
                 tuple(1 if index in normalized else size for index, size in enumerate(input_shape))
@@ -688,7 +690,7 @@ def _cumulative_shape(name, shape, arguments):
         if len(shape) != 1:
             raise ValueError(f"axis must be specified for {name} of non-1D array")
         axis = 0
-    normalized = _reduction_axes(shape, axis)
+    normalized = reduction_axes(shape, axis)
     if normalized is None:
         return None
     return tuple(
@@ -705,11 +707,12 @@ def _graph_shape(node, operands, prefer_blosc):
     if kind in {"literal", "dtype"}:
         return ()
     if kind == "unary":
-        return () if args[0] is ast.Not else _graph_shape(args[1], operands, prefer_blosc)
-    if kind in {"binary", "compare"}:
+        return _graph_shape(args[1], operands, prefer_blosc)
+    if kind in {"binary", "compare", "boolean"}:
         if args[0] is ast.MatMult:
             return None
-        shapes = [_graph_shape(item, operands, prefer_blosc) for item in args[1:]]
+        items = args[1] if kind == "boolean" else args[1:]
+        shapes = [_graph_shape(item, operands, prefer_blosc) for item in items]
         return None if any(shape is None for shape in shapes) else np.broadcast_shapes(*shapes)
     if kind == "index":
         shape = _graph_shape(args[0], operands, prefer_blosc)
@@ -741,6 +744,7 @@ def _metadata_index(node, operands):
 _UNARY_DTYPE_RULES = frozenset(
     {
         "abs",
+        "reciprocal",
         "sqrt",
         "sin",
         "cos",
@@ -776,6 +780,144 @@ _BINARY_DTYPE_RULES = {
     ast.Gt: np.greater,
     ast.GtE: np.greater_equal,
 }
+
+
+def bind_map_precision(tree, operands, *, reduction=False):  # noqa: C901 -- typed AST traversal
+    """Mark rounding points that a fused, wider native expression must retain."""
+
+    def call(name, *args):
+        return ast.Call(func=ast.Name(id=name, ctx=ast.Load()), args=list(args), keywords=[])
+
+    def scalar_value(arg):
+        return operands[arg.id] if isinstance(arg, ast.Name) else ast.literal_eval(arg)
+
+    def bind_arguments(function, name, args, dtypes):
+        dtype = dtypes[0]
+        if name == "round" and dtype == np.dtype(bool):
+            function = np.rint
+        if name == "reciprocal" and dtype == np.dtype(bool):
+            args[0] = call("int8", args[0])
+        if name == "where":
+            # Resolve weak scalar branches at the same precision as binary operands.
+            branches = args[1:]
+            dtype = bind_arguments(np.add, "add", branches, dtypes[1:])
+            args[1:] = branches
+            return dtype
+        if isinstance(function, np.ufunc) and function.nin == len(args) and None not in dtypes:
+            try:
+                resolved = function.resolve_dtypes((*dtypes, None))
+            except (TypeError, ValueError):
+                return None
+            dtype = resolved[-1]
+            for i, dt in enumerate(resolved[:-1]):
+                if (
+                    type(dtypes[i]) is type
+                    and dtypes[i] in (int, float, complex)
+                    and (
+                        dt.kind == "c"
+                        or dt.type is np.float16
+                        or (
+                            dtypes[i] is float
+                            and dt.type is np.float32
+                            and abs(scalar_value(args[i])) > FLOAT32_MAX
+                        )
+                    )
+                ):
+                    raw = scalar_value(args[i])
+                    key = f"scalar{len(operands)}"
+                    while key in operands:
+                        key += "_"
+                    if dt.type is np.float16:
+                        operands[key] = np.float32(np.float16(raw))
+                    else:
+                        operands[key] = np.asarray(raw, dtype=dt)
+                    args[i] = ast.Name(key, ast.Load())
+                elif (dt.type is np.float16 and dtypes[i] != dt) or (
+                    dt.type is np.complex64 and dtypes[i] == np.dtype(bool)
+                ):
+                    args[i] = call("float32", args[i])
+        elif name == "complex":
+            dtype = np.dtype("c16")
+        elif name in ("real", "imag") and isinstance(dtype, np.dtype):
+            dtype = np.empty((), dtype=dtype).real.dtype
+        elif name not in ("round", "copy", "clip"):
+            dtype = (
+                np.dtype(function) if type(function) is type and issubclass(function, np.generic) else None
+            )
+        return dtype
+
+    def visit_receiver(node):
+        """Mark roundoff inside the reduced map, leaving axis and dtype arguments alone."""
+        if getattr(node.func, "attr", None) == "astype":
+            # Validate the original method signature before rewriting its input.
+            return node, None
+        if isinstance(node.func, ast.Attribute) and not (
+            isinstance(node.func.value, ast.Name) and node.func.value.id in {"np", "numpy", "blosc2"}
+        ):
+            node.func.value = visit(node.func.value)[0]
+        elif node.args:
+            node.args[0] = visit(node.args[0])[0]
+        return node, None
+
+    def visit(node):
+        if isinstance(node, (ast.Name, ast.Constant)):
+            value = operands[node.id] if isinstance(node, ast.Name) else node.value
+            return node, value.dtype if hasattr(value, "dtype") else type(value)
+        if isinstance(node, ast.UnaryOp):
+            node.operand, dtype = visit(node.operand)
+            if type(dtype) is type and dtype in (int, float, complex, bool):
+                literal = _UNARY[type(node.op)](scalar_value(node.operand))
+                return ast.Constant(literal), type(literal)
+            return node, dtype
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", None)
+            if name is None or name in _REDUCTIONS:
+                return visit_receiver(node)
+            args = node.args
+            function = getattr(np, name, None)
+        elif isinstance(node, ast.BinOp):
+            if (
+                isinstance(node.left, ast.Constant)
+                and type(node.left.value) in (float, int)
+                and isinstance(node.op, (ast.Add, ast.Sub))
+                and isinstance(node.right, ast.Constant)
+                and type(node.right.value) is complex
+            ):
+                return ast.Constant(ast.literal_eval(node)), complex
+            args = [node.left, node.right]
+            function = _BINARY_DTYPE_RULES[type(node.op)]
+            name = None
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+            args = [node.left, node.comparators[0]]
+            function = _BINARY_DTYPE_RULES[type(node.ops[0])]
+            name = None
+        else:
+            return node, None
+        values, dtypes = zip(*(visit(arg) for arg in args), strict=True)
+        args = list(values)
+        dtype = bind_arguments(function, name, args, dtypes)
+        if _NUMPY_VALUE_PROMOTION and name == "sign" and getattr(dtype, "kind", None) == "c":
+            # NumPy 1 uses the sign of the first nonzero component, with NaN propagation.
+            real, imag = call("real", args[0]), call("imag", args[0])
+            first = call("where", ast.Compare(real, [ast.Eq()], [ast.Constant(0)]), imag, real)
+            signed = call("sign", call("where", call("isnan", imag), imag, first))
+            key = f"zero{len(operands)}"
+            while key in operands:
+                key += "_"
+            operands[key] = np.zeros((), dtype=dtype)
+            return ast.BinOp(signed, ast.Add(), ast.Name(key, ast.Load())), dtype
+        if name == "round" and getattr(dtype, "kind", None) == "c":
+            return call("cround", *args), dtype
+        if isinstance(node, ast.Call):
+            node.args = args
+        elif isinstance(node, ast.BinOp):
+            node.left, node.right = args
+        else:
+            node.left, node.comparators[0] = args
+        round_half = dtype == np.dtype("f2") and (node is not tree or reduction)
+        return (call("round16", node) if round_half else node), dtype
+
+    return visit(tree)[0]
 
 
 def _numpy_value_graph(node, operands):
@@ -831,6 +973,8 @@ def _numpy_binary_dtype(node, operands, prefer_blosc):
         if type(value) is int and dtype.kind in "iu":
             limits = np.iinfo(dtype)
             if not limits.min <= value <= limits.max:
+                if node[0] == "compare":
+                    return None
                 raise OverflowError(f"Python integer {value} out of bounds for {dtype}")
         elif type(value) in (float, complex) and dtype.kind in "fc":
             # Existing warning/fallback behavior for scalar overflow is not yet
@@ -978,13 +1122,14 @@ def _graph_call_shape(node, operands, prefer_blosc):
     return None
 
 
-def _statistical_reduction_dtype(input_dtype, requested, numpy_receiver):
-    # Complex variance and integer accumulator overrides still use the
-    # existing inference path: NumPy and Blosc2 do not share their rules.
-    if input_dtype.kind not in "biuf":
-        return None
+def _statistical_reduction_dtype(name, input_dtype, requested, numpy_receiver):
     if requested is not None:
-        return np.dtype(requested) if np.dtype(requested).kind == "f" else None
+        dtype = np.dtype(requested)
+        if numpy_receiver and (name != "std" or dtype.kind in "fc"):
+            return dtype
+        return dtype if dtype.kind == "f" else None
+    if input_dtype.kind == "c":
+        return input_dtype if name == "mean" else np.dtype(f"f{input_dtype.itemsize // 2}")
     if numpy_receiver:
         return np.dtype("float64") if input_dtype.kind in "biu" else input_dtype
     from blosc2.lazyexpr import ReduceOp, infer_reduction_dtype
@@ -1013,18 +1158,16 @@ def _root_reduction_dtype(name, receiver, arguments, backend):
         and input_dtype.kind in "biu"
         and input_dtype.itemsize < 8
     ):
-        # Single-threaded WASM uses the existing NumPy reduction fallback,
-        # whose default integer accumulator width is platform-sized.
+        # Match the historical platform-sized integer accumulator on WASM.
         # Index reductions instead retain Blosc2's DEFAULT_INDEX contract.
         return np.dtype(np.uintp if input_dtype.kind == "u" else np.intp)
     if output is not None:
         dtype = np.dtype(output.dtype)
     elif not numpy_receiver and input_dtype == np.dtype("float16") and requested is None:
-        # Half precision currently follows fallback-specific promotion paths,
-        # not infer_reduction_dtype's generic promotion. Keep existing inference.
+        # Binary16 promotion depends on the operation.
         return None
     elif name in {"mean", "std", "var"}:
-        dtype = _statistical_reduction_dtype(input_dtype, requested, numpy_receiver)
+        dtype = _statistical_reduction_dtype(name, input_dtype, requested, numpy_receiver)
     else:
         if requested is not None:
             dtype = np.dtype(requested)
@@ -1302,6 +1445,227 @@ def expression_syntax(text):
     """Share read-only syntax and its traversal; transformations must copy before editing."""
     tree = ast.parse(text, mode="eval")
     return tree, tuple(ast.walk(tree))
+
+
+def _numpy1_array_types():
+    import blosc2
+
+    from .ctable_storage import _AllValidRows, _RemoteHDF5Field
+    from .menudet_lazy import MenudetLazyArray
+    from .remote_parquet import _ParquetColumn
+
+    return (
+        _AllValidRows,
+        _RemoteHDF5Field,
+        _ParquetColumn,
+        np.ndarray,
+        blosc2.NDArray,
+        blosc2.NDField,
+        blosc2.SimpleProxy,
+        blosc2.RemoteArray,
+        blosc2.Proxy,
+        blosc2.ProxyNDField,
+        MenudetLazyArray,
+    )
+
+
+def requires_numpy1_semantics(expression, operands):
+    """Keep NumPy 1.x scalar promotions and version-dependent ufunc results."""
+    if type(expression) is not str or not operands:
+        return True
+    # This gate also runs before validating indirect table columns.
+    allowed = (*_numpy1_array_types(), int, float, complex, bool)
+    if any(
+        (type(type(v)) is not type and type(type(v)) is not abc.ABCMeta)
+        or (type(v) not in allowed and type(v) not in _NP_SCALARS)
+        for v in operands.values()
+    ):
+        return True
+    try:
+        tree, nodes = expression_syntax(expression)
+    except (SyntaxError, RecursionError):
+        return True
+    scalars = [v for v in operands.values() if not getattr(v, "shape", ())]
+    signed = set()
+    for node in nodes:
+        if isinstance(node, ast.Call):
+            name = getattr(node.func, "id", getattr(node.func, "attr", None))
+            if name in {"sign", "floor", "ceil", "trunc"} or (name in _REDUCTIONS and node is not tree.body):
+                return True
+        if isinstance(node, ast.Constant) and node not in signed:
+            scalars.append(node.value)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.operand, ast.Constant):
+            if isinstance(node.op, ast.USub) and type(node.operand.value) in (float, int):
+                signed.add(node.operand)
+                scalars.append(-node.operand.value)
+            else:
+                return True
+        elif (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.right, ast.Constant)
+        ):
+            return True  # A constant expression need not fit even when its literals do.
+    if not scalars:
+        return False
+    arrays = {v.dtype for v in operands.values() if getattr(v, "shape", ())}
+    return not arrays or any(_changes_promotion(value, arrays) for value in scalars)
+
+
+def _changes_promotion(value, arrays):
+    if type(value) not in (int, float, bool) and not (
+        type(value) in _NP_SCALARS and value.dtype.kind in "biufc"
+    ):
+        return True
+    if type(value) is bool or (type(value) is int and 0 <= value <= 127):
+        return False
+    strong = value.dtype if type(value) in _NP_SCALARS else type(value)
+    for dtype in arrays:
+        if (
+            dtype.kind not in "biufc"
+            or np.result_type(dtype, value) != np.add.resolve_dtypes((dtype, strong, None))[0]
+        ):
+            return True
+        if (
+            type(value) is int
+            and dtype.kind in "iu"
+            and not np.iinfo(dtype).min <= value <= np.iinfo(dtype).max
+        ):
+            return True
+    return False
+
+
+def _numpy1_operation(node):
+    if isinstance(node, ast.BinOp):
+        return [node.left, node.right], _BINARY_DTYPE_RULES[type(node.op)]
+    elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+        return [node.left, node.comparators[0]], _BINARY_DTYPE_RULES[type(node.ops[0])]
+    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        op = getattr(np, node.func.id, None)
+        if (op is np.where and len(node.args) == 3) or (op in (np.real, np.imag) and len(node.args) == 1):
+            return node.args, op
+        if isinstance(op, np.ufunc) and op.nin == len(node.args) and op.nin in (1, 2) and op.nout == 1:
+            return node.args, op
+    raise TypeError
+
+
+def _numpy1_input(value):
+    import blosc2
+
+    if type(value) in _numpy1_array_types() and value.shape:
+        return value.dtype
+    if type(value) is blosc2.SimpleProxy:
+        value = value._src
+    if type(value) is np.ndarray and value.dtype.kind in "biufc":
+        return value[()]
+    if type(value) in (int, float, complex, bool) or type(value) in _NP_SCALARS:
+        return value
+    raise TypeError
+
+
+def _numpy1_scalar_views(operands):
+    import blosc2
+
+    values = {}
+    for key, value in operands.items():
+        if type(value) in _NP_SCALARS:
+            value = np.asarray(value)
+        if type(value) not in (np.ndarray, blosc2.NDArray) or value.shape or value.dtype.kind not in "biufc":
+            return None
+        values[key] = value
+    return values
+
+
+def _numpy1_promotion(array, scalar):
+    if (
+        not isinstance(array, np.dtype)
+        or array.kind not in "biufc"
+        or np.asarray(scalar).dtype.kind not in "biufc"
+    ):
+        raise TypeError
+    dtype = np.result_type(array, scalar)
+    if dtype.kind not in "biufc" or dtype.itemsize > (16 if dtype.kind == "c" else 8):
+        raise TypeError
+    return dtype
+
+
+def _numpy1_arguments(pair, inputs, arrays, operands):
+    # Two scalar branches of where have no array operand to narrow them.
+    promote = len(inputs) == 2 and any(isinstance(v, np.dtype) for v in inputs)
+    for i, scalar in enumerate(inputs):
+        if isinstance(scalar, np.dtype):
+            continue
+        dtype = _numpy1_promotion(inputs[1 - i], scalar) if promote else np.asarray(scalar).dtype
+        name = f"promoted{len(arrays)}"
+        while name in operands or name in arrays:
+            name += "_"
+        arrays[name] = (
+            np.asarray(scalar, dtype=dtype)
+            if len(inputs) == 1 or dtype.kind == "c" or dtype.type is np.float16
+            else dtype.type(scalar)
+        )
+        inputs[i] = dtype
+        pair[i] = ast.Name(name, ast.Load())
+
+
+def _numpy1_result(node, op, pair, inputs):
+    if op is np.where:
+        node.args[1:] = pair
+        return np.result_type(*inputs)
+    if op in (np.real, np.imag):
+        return np.empty((), dtype=inputs[0]).real.dtype
+    if isinstance(node, ast.BinOp):
+        node.left, node.right = pair
+    elif isinstance(node, ast.Compare):
+        node.left, node.comparators[0] = pair
+    dtype = op.resolve_dtypes((*inputs, None))[-1]
+    if op in (np.ceil, np.floor, np.trunc) and inputs[0].kind in "biu" and dtype.itemsize >= 4:
+        # NumPy 1 promotes integral rounding inputs to floating point.
+        pair[0] = ast.Call(
+            ast.Name("float64" if dtype.itemsize == 8 else "float32", ast.Load()), pair[:], []
+        )
+    return dtype
+
+
+def bind_numpy1_scalars(expression, operands):
+    """Resolve each array/scalar pair at binding time, including shared scalar names."""
+    if views := _numpy1_scalar_views(operands):
+        return expression, views
+    arrays = {}
+    tree = ast.parse(expression, mode="eval")
+
+    def visit(node):
+        if isinstance(node, ast.Name):
+            value = _numpy1_input(operands[node.id])
+            if isinstance(value, np.dtype):
+                arrays[node.id] = operands[node.id]
+            return value
+        if isinstance(node, ast.UnaryOp):
+            value = visit(node.operand)
+            if isinstance(value, np.dtype):
+                return np.dtype(bool) if isinstance(node.op, ast.Not) else value
+            return _UNARY[type(node.op)](value)
+        if isinstance(node, ast.Constant) or (
+            isinstance(node, ast.BinOp)
+            and isinstance(node.right, ast.Constant)
+            and type(node.right.value) is complex
+            and isinstance(node.left, (ast.Constant, ast.UnaryOp))
+        ):
+            return ast.literal_eval(node)
+        pair, op = _numpy1_operation(node)
+        if op is np.where:
+            visit(pair[0])
+            pair = pair[1:]
+        inputs = [visit(child) for child in pair]
+        _numpy1_arguments(pair, inputs, arrays, operands)
+        return _numpy1_result(node, op, pair, inputs)
+
+    try:
+        if isinstance(visit(tree.body), np.dtype) and arrays:
+            return ast.unparse(tree), arrays
+    except (KeyError, TypeError, ValueError, OverflowError):
+        pass
+    return None
 
 
 def arithmetic_names(text):  # noqa: C901 -- explicit arithmetic node admission
@@ -1834,8 +2198,7 @@ def _validate_menudet_kernel(value):
     if hasattr(value, "_recipe") and not value._handle.recipe_matches(value._recipe):
         raise ValueError("Menudet recipe provenance changed; construct a new kernel")
     expected = value._handle.info()
-    if getattr(blosc2_ext, "menudet_descriptor_available", lambda: False)():
-        expected.update(value._handle.descriptor_info())
+    expected.update(value._handle.descriptor_info())
     if not _same_native_metadata(value._info, expected):
         _reject("Menudet kernel metadata disagrees with native handle")
 

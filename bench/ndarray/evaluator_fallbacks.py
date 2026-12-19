@@ -18,33 +18,33 @@ from unittest.mock import patch
 import numpy as np
 
 import blosc2
+from blosc2.typed_graph import TypedGraphSchedule
 
 
 @contextlib.contextmanager
 def route_probe():
     """Observe numerical dispatch without changing admission or replay behavior."""
     lazy = importlib.import_module("blosc2.lazyexpr")
-    calls = {"chunk_evaluations": 0, "numpy_evaluations": 0, "uniform_prefilters": 0, "typed_prefilters": 0}
+    calls = {
+        "chunk_evaluations": 0,
+        "numpy_evaluations": 0,
+        "typed_storage_requests": 0,
+    }
     reports = []
     original_chunk = lazy.evaluate_chunk
-    original_uniform = blosc2.NDArray._set_pref_expr
-    original_typed = blosc2.NDArray._execute_menudet_prefilter
+    original_typed = TypedGraphSchedule.execute_arrays
     original_numpy = lazy._numpy_eval_datetime_aware
 
     def chunk(*args, **kwargs):
         calls["chunk_evaluations"] += 1
         return original_chunk(*args, **kwargs)
 
-    def uniform(*args, **kwargs):
-        calls["uniform_prefilters"] += 1
-        return original_uniform(*args, **kwargs)
-
     def numpy_eval(*args, **kwargs):
         calls["numpy_evaluations"] += 1
         return original_numpy(*args, **kwargs)
 
     def typed(*args, **kwargs):
-        calls["typed_prefilters"] += 1
+        calls["typed_storage_requests"] += 1
         result = original_typed(*args, **kwargs)
         if isinstance(result, tuple) and len(result) == 2 and isinstance(result[1], dict):
             reports.append(result[1])
@@ -53,8 +53,7 @@ def route_probe():
     with (
         patch.object(lazy, "evaluate_chunk", chunk),
         patch.object(lazy, "_numpy_eval_datetime_aware", numpy_eval),
-        patch.object(blosc2.NDArray, "_set_pref_expr", uniform),
-        patch.object(blosc2.NDArray, "_execute_menudet_prefilter", typed),
+        patch.object(TypedGraphSchedule, "execute_arrays", typed),
     ):
         yield calls, reports
 

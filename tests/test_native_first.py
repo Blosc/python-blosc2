@@ -10,8 +10,58 @@ from conftest import admitted_tasks, orthogonal_cases, typed_graph_route
 pytestmark = pytest.mark.skipif(blosc2.IS_WASM, reason="Native graph JIT is unavailable on WASM")
 
 
+@pytest.mark.parametrize("kind", ["U", "S"])
+def test_text_predicates_supply_native_tiles(native_graph_runtime, kind):
+    a = np.array(["c\0d", "c", "", "a", "cat", "cup", "c"], dtype=kind + "10")
+    key = "c" if kind == "U" else b"c"
+    text = blosc2.asarray(a, chunks=(3,), blocks=(2,))
+    values = np.arange(len(a), dtype="i4")
+    stored = blosc2.asarray(values, chunks=(4,), blocks=(2,))
+    predicate = blosc2.startswith(text, key) & (text > key)
+    expected = np.char.startswith(a, key) & (a > key)
+    np.testing.assert_array_equal(predicate[::-2], expected[::-2])
+    assert predicate._native_execution_report["route"] == "c-blosc2-typed-sources"
+    selected = (predicate & (stored >= 0)).where(stored)
+    np.testing.assert_array_equal(selected.compute()[:], values[expected])
+    assert selected._native_execution_report["route"] == "compressed-selection"
+    assert selected._native_execution_report["source_chunk_decodes"] == 8
+    assert predicate.where(stored).sum() == values[expected].sum()
+    np.testing.assert_array_equal((text == key).compute()[:], a == key)
+
+
+def test_map_rounding_and_signed_scalar(native_graph_runtime):
+    values = np.linspace(-4.5, 6.5, 3075).reshape(3, -1)
+    z = (values + 2.5j).astype("c8")
+    x = blosc2.asarray(z, chunks=(2, 333), blocks=(1, 120))
+    expr = blosc2.lazyexpr("round(x) * -a", {"x": x, "a": 1.2})
+    expected = np.round(z) * -1.2
+    result = expr[:, ::-2]
+    assert result.dtype == expected.dtype
+    np.testing.assert_array_equal(result, expected[:, ::-2])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    half = values.astype("f2")
+    y = blosc2.asarray(half, chunks=(1, 209), blocks=(1, 111))
+    expr = (y + 0.1) - y
+    np.testing.assert_array_equal(expr.compute()[:], (half + 0.1) - half)
+    np.testing.assert_array_equal(expr.sum(axis=1), ((half + 0.1) - half).sum(axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+def test_half_view_scan_and_reversed_reduction(native_graph_runtime):
+    values = np.array([[2048, 1, 1, -2048], [1, 2, 4, 8]], dtype=">f2")
+    source = blosc2.asarray(values, chunks=(2, 3), blocks=(1, 2))
+    expr = blosc2.lazyexpr("x", {"x": source})
+    out = np.empty((2, 4), dtype=np.float16)[:, ::-1]
+    assert expr.cumulative_sum(axis=1, out=out) is out
+    np.testing.assert_array_equal(out, values.cumsum(axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    key = (slice(None, None, -1), slice(3, None, -2))
+    np.testing.assert_array_equal(expr.sum(axis=1, item=key), values[key].sum(axis=1))
+    assert tuple(expr._native_execution_report["source_chunk_decodes"].values()) == (2,)
+
+
 @pytest.fixture
-def native_first_runtime(automatic_native_runtime):
+def native_first_runtime(native_graph_runtime):
     expr = blosc2.lazyexpr("x + 1", {"x": np.arange(4.0)})
     plan = prepare_native_first(expr, ())
     if plan is None or not plan[0].has_jit:
@@ -101,15 +151,10 @@ def test_native_first_excluded_options(options):
     assert prepare_native_first(expr, (), options=options) is None
 
 
-def test_native_first_explicit_opt_out(native_graph_runtime, monkeypatch):
+def test_native_first_false_accepts_automatic_execution(native_graph_runtime):
     expr = blosc2.lazyexpr("x + 1", {"x": np.arange(4.0)})
-    import blosc2.native_graph as native
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Explicit opt-out attempted native preparation")
-
-    monkeypatch.setattr(native, "prepare_native_first", forbidden)
     np.testing.assert_array_equal(expr.compute(_require_native=False)[:], np.arange(4.0) + 1)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
 
 
 def test_native_first_unavailable_runtime_falls_back(monkeypatch):
@@ -153,7 +198,7 @@ def test_native_first_unsupported_preparation_falls_back(status, monkeypatch):
     np.testing.assert_array_equal(expr[:], np.arange(4.0) + 1)
 
 
-def test_native_first_unexpected_preparation_error_propagates(monkeypatch, automatic_native_runtime):
+def test_native_first_unexpected_preparation_error_propagates(monkeypatch, native_graph_runtime):
     import blosc2.native_graph as native
 
     def failure(*args, **kwargs):
@@ -170,19 +215,27 @@ def test_native_first_preserves_backend_policy(monkeypatch):
     assert prepare_native_first(expr, (), jit_backend="tcc") is None
     assert prepare_native_first(expr, (), fp_accuracy=blosc2.FPAccuracy.HIGH) is None
     called = []
-    original = blosc2.LazyExpr._compute_expr
+    from blosc2 import native_graph
 
-    def legacy(self, item, kwargs):
-        called.append(kwargs["jit_backend"])
-        # The assertion is about dispatch, independent of compiler availability.
-        kwargs.pop("jit_backend")
-        kwargs.pop("jit", None)
-        return original(self, item, kwargs)
+    original = native_graph._compile_reduction_plan
 
-    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", legacy)
+    def configured(adapter, root, jit, backend, fp_accuracy, math_backend):
+        called.append(backend)
+        # Inspect the request independently of local compiler availability.
+        return original(adapter, root, False, None, fp_accuracy, math_backend)
+
+    monkeypatch.setattr(native_graph, "_compile_reduction_plan", configured)
     monkeypatch.setenv("BLOSC_ME_JIT", "tcc")
     np.testing.assert_array_equal(expr[:], np.arange(4.0) + 1)
     assert called == ["tcc"]
+
+
+@pytest.mark.parametrize("value", [np.float16(1.25), 2 + 1j])
+def test_native_scalar_binding(value):
+    a = np.arange(15, dtype="f4")
+    expr = blosc2.lazyexpr("a + x", {"a": blosc2.asarray(a), "x": value})
+    np.testing.assert_array_equal(expr[::-2], (a + value)[::-2])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
 
 
 def test_native_first_empty_slice_and_excess_indices():
@@ -192,11 +245,12 @@ def test_native_first_empty_slice_and_excess_indices():
         expr[:, :, :]
 
 
-def test_native_first_report_cleared_on_opt_out(native_first_runtime):
+def test_native_first_report_cleared_on_failed_request(native_first_runtime):
     expr = blosc2.lazyexpr("x + 1", {"x": np.arange(4.0)})
     expr.compute()
     assert hasattr(expr, "_native_execution_report")
-    expr.compute(_require_native=False)
+    with pytest.raises(ValueError):
+        expr.compute(_require_native=True, jit_backend="cc")
     assert not hasattr(expr, "_native_execution_report")
 
 
@@ -237,7 +291,7 @@ def test_native_first_jit_request(native_first_runtime):
     assert expr._native_execution_report["backend"] == "menudet-jit"
 
 
-def test_native_first_unavailable_jit_uses_interpreter(automatic_native_runtime, monkeypatch):
+def test_native_first_unavailable_jit_uses_interpreter(native_graph_runtime, monkeypatch):
     import blosc2.native_graph as native
 
     original = native.lower_native_graph
@@ -251,7 +305,7 @@ def test_native_first_unavailable_jit_uses_interpreter(automatic_native_runtime,
     assert expr._native_execution_report["backend"] == "menudet-interpreter"
 
 
-def test_native_first_jit_false_uses_interpreter(automatic_native_runtime, monkeypatch):
+def test_native_first_jit_false_uses_interpreter(native_graph_runtime, monkeypatch):
     import blosc2.native_graph as native
 
     original = native.lower_native_graph
@@ -275,7 +329,7 @@ def test_native_first_jit_false_uses_interpreter(automatic_native_runtime, monke
     "policy",
     [{"jit": False}, {"jit_backend": "tcc"}, {"fp_accuracy": blosc2.FPAccuracy.HIGH}],
 )
-def test_native_first_inherited_policy_retains_legacy(monkeypatch, compressed, scoped, policy):
+def test_native_first_inherited_policy(monkeypatch, compressed, scoped, policy):
     import blosc2.native_graph as native
 
     monkeypatch.delenv("BLOSC_ME_JIT", raising=False)
@@ -291,6 +345,15 @@ def test_native_first_inherited_policy_retains_legacy(monkeypatch, compressed, s
         return original(*args, **kwargs)
 
     monkeypatch.setattr(native, "lower_native_graph", record)
+    configurations = []
+    compile_plan = native.compile_plan
+
+    def capture(graph, jit, configuration, **kwargs):
+        configurations.append(blosc2.jit_config.execution_options())
+        return compile_plan(graph, jit, configuration, **kwargs)
+
+    capture.cache_info = compile_plan.cache_info
+    monkeypatch.setattr(native, "compile_plan", capture)
     previous = blosc2.jit_config.configured_execution_options()
     try:
         if scoped:
@@ -305,21 +368,19 @@ def test_native_first_inherited_policy_retains_legacy(monkeypatch, compressed, s
             if report is not None:
                 assert report["backend"] == "menudet-interpreter"
         elif policy == {"jit_backend": "tcc"}:
-            # An explicit backend is now eligible for the native prefilter, but
-            # graph preparation must still run without JIT: the option-aware
-            # Menudet compiler owns the requested backend.
             assert not any(calls)
-            if report is not None:
-                assert report["route"] == "menudet-prefilter"
+            assert report["route"] in {"menudet-prefilter", "c-blosc2-typed-storage-sink"}
+            if report["route"] == "c-blosc2-typed-storage-sink":
+                assert configurations[-1]["jit_backend"] == "tcc"
         else:
-            # Nondefault accuracy still keeps the legacy route.
-            assert report is None
+            assert report["route"] == "c-blosc2-typed-storage-sink"
+            assert configurations[-1]["fp_accuracy"] == policy["fp_accuracy"]
     finally:
         blosc2.set_jit_options(**previous)
 
 
 @pytest.mark.parametrize("compressed", [False, True])
-def test_compute_uses_current_compression_defaults(monkeypatch, automatic_native_runtime, compressed):
+def test_compute_uses_current_compression_defaults(monkeypatch, native_graph_runtime, compressed):
     values = np.linspace(0, 1, 4096)
     source = blosc2.asarray(values, chunks=(1024,), blocks=(256,)) if compressed else values
     expr = blosc2.lazyexpr("sin(x) + cos(x)", {"x": source})
@@ -387,7 +448,7 @@ def test_native_first_reduction_dtype_initial(dtype, native_first_runtime):
 
 
 @pytest.mark.parametrize("keepdims", [False, True])
-def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
+def test_native_first_parallel_sum_and_strict_execution(keepdims, native_first_runtime):
     previous = blosc2.set_nthreads(2)
     try:
         x = np.linspace(0, 1, 4 * 128 * 1024).reshape(4, -1)
@@ -399,9 +460,6 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
         serial = expr.sum(keepdims=keepdims, _require_native=True, jit=True)
         np.testing.assert_allclose(result, serial, rtol=1e-12)
         assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
-        legacy = expr.sum(keepdims=keepdims, _require_native=False)
-        np.testing.assert_allclose(result, legacy, rtol=1e-12)
-        assert not hasattr(expr, "_native_execution_report")
     finally:
         blosc2.set_nthreads(previous)
 
@@ -409,10 +467,7 @@ def test_native_first_parallel_sum_and_opt_out(keepdims, native_first_runtime):
 @pytest.mark.parametrize("right_dtype", ["int32", "uint32"])
 @pytest.mark.parametrize("op", ["sum", "min", "max"])
 def test_native_first_parallel_integer_reduction(native_first_runtime, right_dtype, op, monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Typed integer reduction used Python partitioning")
 
-    monkeypatch.setattr("blosc2.resident_execution.resident_pool", forbidden)
     previous = blosc2.set_nthreads(2)
     try:
         x = np.arange(2_000_003, dtype=np.int32) + np.int32(2**30)
@@ -456,7 +511,6 @@ def test_native_integer_moments_delegate_once(operation, native_first_runtime, m
 
     monkeypatch.setattr(native, "compute_native_graph", execute)
     monkeypatch.setattr(blosc2.LazyExpr, "mean", forbidden)
-    monkeypatch.setattr(native, "compute_prefilter_moments_if_eligible", forbidden)
     previous = blosc2.set_nthreads(4)
     try:
         for offset in (0, 3):
@@ -540,7 +594,6 @@ def test_native_mean_is_one_request(dtype, native_first_runtime, monkeypatch):
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
 @pytest.mark.parametrize("stored", [False, True])
 def test_native_statistics_axes_dtype(operation, stored, native_first_runtime, monkeypatch, tmp_path):
-    import blosc2.native_graph as native
 
     x = np.arange(45, dtype=np.int32).reshape(5, 9)
     source = (
@@ -554,13 +607,12 @@ def test_native_statistics_axes_dtype(operation, stored, native_first_runtime, m
         pytest.fail("Statistical reduction entered Python decomposition or partitioning")
 
     monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
-    monkeypatch.setattr(native, "_parallel_compressed_reduction", forbidden)
     result = getattr(expr, operation)(axis=(0,), dtype="float64", keepdims=True)
     expected = getattr(x + x, operation)(axis=(0,), dtype="float64", keepdims=True)
     np.testing.assert_allclose(result, expected, rtol=1e-12)
     assert result.dtype == expected.dtype
     assert result.shape == expected.shape
-    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 def test_native_mean_translates_fp_policy(native_first_runtime):
@@ -622,8 +674,6 @@ def test_native_reductions_and_scans_honor_call_math_policy(native_first_runtime
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
 @pytest.mark.parametrize("stored", [False, True])
 def test_native_masked_statistics(operation, stored, native_first_runtime, monkeypatch):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)():
-        pytest.skip("Native masked statistics require the paired C API")
     x = np.arange(24, dtype=np.int64).reshape(4, 6)
     mask = x % 3 == 0
     source = blosc2.asarray(x, chunks=(3, 4), blocks=(2, 2)) if stored else x
@@ -640,7 +690,7 @@ def test_native_masked_statistics(operation, stored, native_first_runtime, monke
     destination = np.empty_like(expected)
     assert getattr(expr, operation)(out=destination, **options) is destination
     np.testing.assert_allclose(destination, expected, rtol=1e-14)
-    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 def test_count_nonzero_submits_one_native_reduction(native_first_runtime, monkeypatch):
@@ -665,8 +715,6 @@ def test_count_nonzero_submits_one_native_reduction(native_first_runtime, monkey
 
 @pytest.mark.parametrize("stored", [False, True])
 def test_integer_mean_wraps_before_division(stored, native_first_runtime, monkeypatch):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_integer_mean_available", lambda: False)():
-        pytest.skip("Integer-accumulator mean requires C-Blosc2 mean API v2")
     values = np.array([[126, 1], [-4, -2]], dtype=np.int16)
     expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(values) if stored else values})
     out = np.empty((2, 1), dtype=np.float64)
@@ -677,13 +725,11 @@ def test_integer_mean_wraps_before_division(stored, native_first_runtime, monkey
     monkeypatch.setattr(blosc2.LazyExpr, "sum", forbidden)
     assert expr.mean(axis=1, dtype="i1", keepdims=True, out=out) is out
     np.testing.assert_equal(out, [[-63.5], [-2.0]])
-    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
 def test_native_masked_statistics_empty_groups(operation, native_first_runtime):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_statistics_available", lambda: False)():
-        pytest.skip("Native masked statistics require the paired C API")
     x = np.arange(6, dtype=np.int32).reshape(2, 3)
     expr = blosc2.lazyexpr("x + x", {"x": x})
     mask = np.array([[False, False, False], [True, False, False]])
@@ -729,7 +775,6 @@ def test_native_mean_alias_output(native_first_runtime):
 
 @pytest.mark.parametrize("operation", ["var", "std"])
 def test_native_floating_statistics(operation, native_first_runtime, monkeypatch):
-    import blosc2.native_graph as native
 
     x = 1e9 + np.arange(60, dtype=np.float64).reshape(4, 3, 5) / 8
     expr = blosc2.lazyexpr("x + x", {"x": x})
@@ -737,8 +782,7 @@ def test_native_floating_statistics(operation, native_first_runtime, monkeypatch
     def forbidden(*args, **kwargs):
         pytest.fail("Floating statistics entered Python moments orchestration")
 
-    monkeypatch.setattr(native, "compute_prefilter_moments_if_eligible", forbidden)
-    monkeypatch.setattr(blosc2.LazyExpr, "_full_var", forbidden)
+    monkeypatch.setattr(blosc2.LazyExpr, "mean", forbidden)
     result = getattr(expr, operation)(axis=(0, 2), dtype="float32", ddof=1, keepdims=True)
     expected = getattr(x + x, operation)(axis=(0, 2), ddof=1, keepdims=True).astype("float32")
     np.testing.assert_allclose(result, expected, rtol=1e-6)
@@ -775,17 +819,15 @@ def test_native_statistics_compressed_output(operation, native_first_runtime, tm
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
-def test_native_statistics_respect_opt_out(operation, native_first_runtime, monkeypatch):
-    import blosc2.native_graph as native
-
+def test_native_statistics_have_one_execution_path(operation, native_first_runtime, monkeypatch):
     def forbidden(*args, **kwargs):
-        pytest.fail("Statistical reduction ignored explicit native opt-out")
+        pytest.fail("A statistic replayed the Python chunk evaluator")
 
-    monkeypatch.setattr(native, "compute_native_graph", forbidden)
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
     x = np.arange(24, dtype=np.int32)
     expr = blosc2.lazyexpr("x + x", {"x": x})
     np.testing.assert_allclose(getattr(expr, operation)(_require_native=False), getattr(x + x, operation)())
-    assert not hasattr(expr, "_native_execution_report")
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
 
 
 @pytest.mark.parametrize("case", ["broadcast", "strided", "initial", "axis", "single_thread"])
@@ -885,7 +927,7 @@ def test_native_empty_reduction_domains(stored, native_first_runtime, monkeypatc
         expected = getattr(values, operation)(axis=axis)
         np.testing.assert_array_equal(actual, expected)
         assert actual.dtype == expected.dtype
-        assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+        assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 @pytest.mark.parametrize("stored", [False, True])
@@ -933,7 +975,6 @@ def test_native_grouped_argextrema(operation, native_first_runtime, monkeypatch)
         pytest.fail("Arg-extrema entered Python partial reduction or replay")
 
     monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
-    monkeypatch.setattr("blosc2.native_graph.compute_prefilter_argreduce_if_eligible", forbidden)
     assert getattr(expr, operation)(axis=1, keepdims=True, out=destination) is destination
     np.testing.assert_array_equal(destination, expected)
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
@@ -1033,8 +1074,6 @@ def test_native_reduction_platform_accumulator(operation, native_first_runtime, 
 def test_native_expression_mask_statistics(operation, stored, native_first_runtime, monkeypatch):
     from blosc2.typed_graph import TypedGraphSchedule
 
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_expression_mask_available", lambda: False)():
-        pytest.skip("Expression masks require the paired C API")
     values = np.arange(24, dtype=np.int32).reshape(4, 6)
     source = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 2)) if stored else values
     limits = np.arange(6, dtype=np.int32)
@@ -1065,7 +1104,7 @@ def test_native_expression_mask_statistics(operation, stored, native_first_runti
     assert getattr(expr, operation)(where=mask, out=output, **options) is output
     np.testing.assert_allclose(output, expected, rtol=1e-14)
     assert len(calls) == 1
-    assert expr._native_execution_report["route"] == typed_graph_route("", storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
     assert {name: id(value) for name, value in expr.operands.items()} == expr_bindings
     assert {name: id(value) for name, value in mask.operands.items()} == mask_bindings
     limits[:] = 2
@@ -1079,8 +1118,6 @@ def test_native_expression_mask_statistics(operation, stored, native_first_runti
 
 
 def test_masked_integer_mean_preserves_out_on_error(native_first_runtime):
-    if not blosc2.blosc2_ext._b2nd_exec_masked_integer_mean_available():
-        pytest.skip("Requires masked integer mean")
     x = blosc2.asarray(np.array([[126, 2, 1], [1, 3, 5]], dtype=np.int16))
     expr = blosc2.lazyexpr("x", {"x": x})
     mask = np.array([[True, True, False], [False, False, False]])
@@ -1095,10 +1132,6 @@ def test_masked_integer_mean_preserves_out_on_error(native_first_runtime):
 
 @pytest.mark.parametrize("op", ["var", "std"])
 def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
-    if not (
-        blosc2.blosc2_ext._b2nd_exec_signed_ddof_available() and blosc2.blosc2_ext._field_source_available()
-    ):
-        pytest.skip("Requires signed ddof and native field decoding")
     x = np.arange(60, dtype=np.float64).reshape(6, 10)
     expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(x, chunks=(3, 4), blocks=(2, 3))})
     selection = (slice(None, None, -2), slice(1, None, 3))
@@ -1107,10 +1140,6 @@ def test_negative_ddof_on_reversed_storage_slice(op, native_first_runtime):
     assert expr._native_execution_report["fp_flags"] == 0
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
-    reason="requires current C scheduler",
-)
 def test_wide_text_order_with_partial_record_ties():
     dtype = np.dtype([("name", "U135"), ("seq", "u1")])
     values = np.empty(257, dtype=dtype)
@@ -1142,8 +1171,6 @@ def test_statistics_callback_destination(op, callback, native_first_runtime):
 
 
 def test_opposite_endian_integer_record_order():
-    if not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)():
-        pytest.skip("Requires the native ordering API")
     dtype = np.dtype([("x", np.dtype("i8").newbyteorder("S")), ("y", np.dtype("u4").newbyteorder("S"))])
     values = np.array([(256, 1), (-1, 0), (-256, 3), (0, 0), (-1, 2**32 - 1), (-1, 256)], dtype=dtype)
     source = blosc2.asarray(values, chunks=(3,), blocks=(2,))
@@ -1151,6 +1178,72 @@ def test_opposite_endian_integer_record_order():
     np.testing.assert_array_equal(blosc2.argsort(source, order="x")[:], expected)
     if not blosc2.IS_WASM:
         np.testing.assert_array_equal(blosc2.blosc2_ext._native_order_indices(source, "x", True), expected)
+
+
+def test_parse_numeric_text_before_native_product():
+    data = np.array([["1.5", "2.1", "-3"], ["٤", "４", "+1"]])
+    source = blosc2.asarray(data, chunks=(2, 2), blocks=(1, 2))
+    np.testing.assert_array_equal(source.prod(axis=1, dtype="f2"), np.prod(data, axis=1, dtype="f2"))
+    np.testing.assert_array_equal(source.cumprod(axis=0, dtype="f8"), np.cumprod(data, axis=0, dtype="f8"))
+    with pytest.raises(ValueError):
+        blosc2.asarray(np.array([b"3", b"invalid"])).prod(dtype="f8")
+
+
+@pytest.mark.skipif(np.dtype(np.longdouble).itemsize <= 8, reason="longdouble aliases float64")
+@pytest.mark.parametrize("dtype", [np.longdouble, np.clongdouble])
+def test_extended_precision_map_reduce_and_select(dtype):
+    eps = np.finfo(np.longdouble).eps
+    data = np.array([[1 + eps, 1, 2], [1, 1 + eps, 1]], dtype=dtype)
+    if data.dtype.kind == "c":
+        data.imag = [[0, 0, 3], [0, 0, 2]]
+    x = blosc2.asarray(data, chunks=(2, 2), blocks=(1, 2))
+    expr = x - 1
+    np.testing.assert_array_equal(expr.sum(axis=0), [eps, eps, (data[0, 2] - 1) + (data[1, 2] - 1)])
+    np.testing.assert_array_equal(expr[::-1, ::2], (data - 1)[::-1, ::2])
+    np.testing.assert_array_equal(x.cumsum(axis=1), data.cumsum(axis=1))
+    np.testing.assert_array_equal(x[x != 1][:], data[data != 1])
+    np.testing.assert_array_equal(blosc2.astype(x, "c16")[:], data.astype("c16"))
+    assert expr._native_execution_report["tasks"] == 1
+
+
+@pytest.mark.skipif(np.dtype(np.longdouble).itemsize <= 8, reason="longdouble aliases float64")
+@pytest.mark.parametrize("dtype", [np.longdouble, np.clongdouble])
+def test_extended_precision_order(dtype):
+    finfo = np.finfo(np.longdouble)
+    high = np.longdouble(1) + finfo.eps
+    values = np.array([high, 1, high, 1, np.nan, -0.0, 0.0, -finfo.smallest_subnormal] * 50, dtype=dtype)
+    if values.dtype.kind == "c":
+        values.imag = values.real[::-1]
+    for data in (values, values.astype(values.dtype.newbyteorder("S"))):
+        stored = blosc2.asarray(data, chunks=(19,), blocks=(7,))
+        expected = np.argsort(data, kind="stable")
+        np.testing.assert_array_equal(blosc2.argsort(stored)[:], expected)
+        if not blosc2.IS_WASM:
+            spilled = blosc2.blosc2_ext._native_order_indices(stored, None, True, budget=3072)
+            np.testing.assert_array_equal(spilled, expected)
+
+
+def test_native_resident_record_order(monkeypatch):
+    values = np.zeros((2, 9), dtype=[("k", [("r", ">i4"), ("i", "i4")]), ("t", "i4", (2,))])
+    values["k"]["r"] = [3, 5, 5, -1, 0, 3, 5, 2, 2]
+    values["t"][1, :, 0] = [1, 256, 1, 2, 0, 0, 1, 1, 0]
+    view = values[::-1, ::-1]
+    stored = blosc2.asarray(view)
+    expected = np.argsort(view, order="k", kind="stable")
+    monkeypatch.setattr(np, "argsort", lambda *a, **k: pytest.fail("unbound record sort"))
+    for array in (view, stored):
+        np.testing.assert_array_equal(blosc2.argsort(array, order="k")[:], expected)
+
+
+@pytest.mark.parametrize("op", ["argsort", "sort"])
+def test_ordering_refuses_reopened_input(tmp_path, op):
+    values = np.array([(1,), (0,), (0,)], dtype=[("k", "i4")])
+    path = tmp_path / "source.b2nd"
+    array = blosc2.asarray(values, urlpath=path, mode="w")
+    array.create_index(field="k", kind=blosc2.IndexKind.FULL)
+    with pytest.raises(ValueError, match="same persisted array"):
+        getattr(blosc2, op)(array, order="k", urlpath=path, mode="w")
+    np.testing.assert_array_equal(blosc2.open(path)[:], values)
 
 
 @pytest.mark.parametrize("dtype", ["f2", "M8[D]", "m8[s]", "c16"])
@@ -1178,8 +1271,8 @@ def test_extended_record_order(dtype):
 
 
 @pytest.mark.parametrize(("xc", "yc"), [((2, 7), (3, 7)), ((2, 4), (3, 3))])
-def test_multidimensional_compressed_selection(xc, yc, monkeypatch):
-    if blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "_select_nd_available", lambda: False)():
+def test_multidimensional_compressed_selection(xc, yc):
+    if blosc2.IS_WASM:
         pytest.skip("Requires the multidimensional selection reader")
     values = np.arange(35).reshape(5, 7)
     x = blosc2.asarray(values, chunks=xc, blocks=(1, 3))
@@ -1189,8 +1282,87 @@ def test_multidimensional_compressed_selection(xc, yc, monkeypatch):
     np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
     np.testing.assert_array_equal(expr[:], expected)
     assert expr._native_execution_report["route"] == "compressed-selection"
-    monkeypatch.setattr(blosc2.blosc2_ext, "_select_available", lambda: False)
-    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], expected)
+    assert expr._native_execution_report["selected_items"] == expected.size
+
+
+@pytest.mark.parametrize(
+    "item", [(slice(None, None, -2), slice(8, 1, -2)), (4, slice(None, None, -1)), slice(5, 5)]
+)
+def test_sliced_field_selection_with_resident_threshold(item):
+    if blosc2.IS_WASM:
+        pytest.skip("Requires the multidimensional selection reader")
+    data = np.zeros((31, 11), dtype=[("x", ">i4"), ("y", "f8")])
+    data["x"] = np.arange(data.size).reshape(data.shape) % 17
+    data["y"] = np.arange(data.size).reshape(data.shape) + 0.5
+    source = blosc2.asarray(data, chunks=(7, 5), blocks=(3, 2))
+    threshold = np.arange(11)
+    query = (source.fields["x"] > threshold).where(source.fields["y"])
+    expected = data["y"][item][(data["x"] > threshold)[item]]
+    np.testing.assert_array_equal(query.compute(item=item, chunks=(13,), blocks=(4,))[:], expected)
+    assert query._native_execution_report["route"] == "compressed-selection"
+
+
+@pytest.mark.parametrize("kind", ["f2", "i4", "c8"])
+@pytest.mark.parametrize("rows", [0, 6])
+def test_scalar_threshold_selection(kind, rows, native_graph_runtime):
+    a = np.arange(rows * 10).reshape(rows, 10).astype(kind)
+    if kind == "c8":
+        a += 1j
+    data = blosc2.asarray(a)
+    mask = blosc2.lazyexpr("a > z", {"a": data, "z": 2.5})
+    expr = mask.where(data)
+    np.testing.assert_array_equal(expr.compute()[:], a[a > 2.5])
+    assert expr._native_execution_report["route"] == "compressed-selection"
+    np.testing.assert_array_equal(expr[::-2], a[::-2][a[::-2] > 2.5])
+    if rows:
+        both = mask.where(data, 2.5)
+        expected = np.where(a > 2.5, a, 2.5)
+        np.testing.assert_array_equal(both[::-2], expected[::-2])
+        assert both._native_execution_report["route"].startswith("c-blosc2-")
+
+
+def test_cached_predicate_rebinds_scalar_precision(native_graph_runtime):
+    # 1.0001 rounds to 1 in float16. Its extra scalar binding belongs to that call only.
+    for dtype in (np.float32, np.float16, np.float32):
+        x = np.arange(3, dtype=dtype)
+        a = blosc2.asarray(x)
+        query = blosc2.lazyexpr("x < 1.0001", {"x": a}).where(a)
+        result = query.compute(_use_index=False)
+        np.testing.assert_array_equal(result[:], x[x < 1.0001])
+        assert query._native_execution_report["route"] == "compressed-selection"
+
+
+def test_record_selection_with_reduced_field():
+    rows = np.zeros(105, dtype=[("x", "i2"), ("y", "f4")])
+    rows["x"] = np.arange(len(rows))
+    rows["y"] = rows["x"] % 5 - 2
+    array = blosc2.asarray(rows, chunks=(19,), blocks=(5,))
+    query = array["(y * x.sum()) > 0"]
+    np.testing.assert_array_equal(query[:], rows[rows["y"] > 0])
+    assert query._native_execution_report["route"] == "compressed-selection"
+
+
+@pytest.mark.parametrize(
+    "op", ["sum", "prod", "min", "max", "argmin", "argmax", "mean", "var", "std", "any", "all"]
+)
+def test_filtered_reduction_keeps_only_selected_positions(op):
+    if blosc2.IS_WASM:
+        pytest.skip("Requires the compressed field reader")
+    data = np.zeros(103, dtype=[("x", "i4"), ("y", "f8")])
+    data["x"] = np.arange(data.size) % 4
+    data["y"] = np.arange(data.size) % 9 / 8
+    source = blosc2.asarray(data, chunks=(19,), blocks=(5,))
+    fields = source.fields
+    expr = (fields["x"] > 1).where(fields["y"])
+    values = data["y"][data["x"] > 1]
+    np.testing.assert_allclose(getattr(expr, op)(), getattr(values, op)())
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    empty = (fields["x"] > 8).where(fields["y"])
+    if op in {"any", "all", "sum", "prod"}:
+        assert getattr(empty, op)() == getattr(values[:0], op)()
+    else:
+        with pytest.raises(ValueError):
+            getattr(empty, op)()
 
 
 def test_compressed_selection_and_subset_ordering(tmp_path):
@@ -1217,11 +1389,10 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
         bit_query.compute(_use_index=False)[:], keys[((keys & 3) == 1) ^ (keys > 7)]
     )
     assert bit_query._native_execution_report["route"] == "compressed-selection"
-    if getattr(blosc2.blosc2_ext, "_select_fields_available", lambda: False)():
-        other = blosc2.asarray(keys[::-1], chunks=(11,), blocks=(3,))
-        cross_grid = blosc2.lazyexpr("x < y", {"x": numeric, "y": other}).where(numeric)
-        np.testing.assert_array_equal(cross_grid.compute(_use_index=False)[:], keys[keys < keys[::-1]])
-        assert cross_grid._native_execution_report["route"] == "compressed-selection"
+    other = blosc2.asarray(keys[::-1], chunks=(11,), blocks=(3,))
+    cross_grid = blosc2.lazyexpr("x < y", {"x": numeric, "y": other}).where(numeric)
+    np.testing.assert_array_equal(cross_grid.compute(_use_index=False)[:], keys[keys < keys[::-1]])
+    assert cross_grid._native_execution_report["route"] == "compressed-selection"
     numeric[:] = 0
     assert query.compute().shape == (0,)
     actual = blosc2.blosc2_ext._native_order_indices(array, ["j", "i"], False, budget=1500)
@@ -1233,10 +1404,6 @@ def test_compressed_selection_and_subset_ordering(tmp_path):
     np.testing.assert_array_equal(actual, np.argsort(records, order="s", kind="stable"))
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_select_available", lambda: False)(),
-    reason="requires current C scheduler",
-)
 @pytest.mark.parametrize("mixed", [False, True])
 def test_compressed_slice_skips_chunks_on_both_grids(mixed, monkeypatch):
     monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
@@ -1254,7 +1421,7 @@ def test_compressed_slice_skips_chunks_on_both_grids(mixed, monkeypatch):
     np.testing.assert_equal(expr.mean(item=key), (x + y)[key].mean())
 
 
-def test_compound_compressed_selection(automatic_native_runtime):
+def test_compound_compressed_selection(native_graph_runtime):
     keys = np.arange(73) % 13
     records = np.rec.fromarrays([keys, np.arange(keys.size)], names=["key", "row"])
     array = blosc2.asarray(records, chunks=(19,), blocks=(7,))
@@ -1272,7 +1439,7 @@ def test_compound_compressed_selection(automatic_native_runtime):
     indexed = numeric[(numeric >= 3) & (numeric < 8)]
     assert indexed.explain()["will_use_index"]
     np.testing.assert_array_equal(indexed.compute()[:], expected.key)
-    assert getattr(indexed, "_native_execution_report", {}).get("route") != "compressed-selection"
+    assert indexed._native_execution_report["route"] == "indexed-selection"
 
 
 @pytest.mark.parametrize("op", ["argmin", "argmax"])
@@ -1287,9 +1454,265 @@ def test_selected_argextrema_ties(op):
             assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [1]
 
 
+@pytest.mark.parametrize("op", ["sum", "prod", "min", "max", "any", "all"])
+def test_selected_reduction_reversed_grids(op, monkeypatch):
+    values = np.arange(13 * 7, dtype=np.int16).reshape(13, 7) % 17
+    array = blosc2.asarray(values, chunks=(5, 4), blocks=(2, 2))
+    bias = np.arange(7, dtype=np.int16)[::-1]
+    key = (slice(12, 1, -2), slice(6, None, -2))
+    kwargs = {"axis": -1, "keepdims": True}
+    if op in {"sum", "prod"}:
+        kwargs["dtype"] = np.int32
+    expected = getattr((values + bias)[key], op)(**kwargs)
+    dest = np.empty((len(expected), 2), dtype=expected.dtype)[:, 1:]
+    expr = array + bias
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", lambda *a, **k: pytest.fail("legacy reduction"))
+    assert getattr(expr, op)(item=key, out=dest, **kwargs) is dest
+    np.testing.assert_array_equal(dest, expected)
+    assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [6]
+
+
+def test_string_reduction_binds_current_values_and_slices(monkeypatch):
+    import importlib
+
+    x = np.arange(60, dtype=np.float64).reshape(10, 6)
+    y = np.arange(1, 7, dtype=np.float64)
+    source = blosc2.asarray(x, chunks=(3, 5), blocks=(2, 2))
+    expr = blosc2.lazyexpr("(x + y).mean(axis=1)", {"x": x, "y": y})
+    nested = blosc2.lazyexpr("sqrt(x.sum(axis=0))", {"x": source})
+    scalar = blosc2.lazyexpr("mean(x + y)", {"x": source, "y": y})
+    sliced = blosc2.lazyexpr("sum(x[:, 1:] + y[1:], axis=0)", {"x": source, "y": y})
+    module = importlib.import_module("blosc2.lazyexpr")
+    monkeypatch.setattr(module, "evaluate_expression", lambda *a, **k: pytest.fail("eager evaluation"))
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", lambda *a: pytest.fail("full source read"))
+    for offset in (0, 7):
+        y += offset
+        np.testing.assert_array_equal(expr[:], (x + y).mean(axis=1))
+        np.testing.assert_array_equal(scalar[8:1:-2, :3], (x + y)[8:1:-2, :3].mean())
+    np.testing.assert_allclose(nested[:2], np.sqrt(x.sum(axis=0))[:2])
+    np.testing.assert_array_equal(sliced[:], (x[:, 1:] + y[1:]).sum(axis=0))
+    for graph in (expr, scalar, nested, sliced):
+        assert graph._native_execution_report["input_materialization_bytes"] == 0
+
+
+def test_nested_reduction_preserves_numpy_receiver():
+    x = np.arange(12.0).reshape(4, 3)
+    expr = blosc2.lazyexpr("(x + x).sum(axis=0, dtype='f2')", {"x": x})
+    assert expr[:].dtype == np.float16
+    np.testing.assert_array_equal(expr[:], (x + x).sum(axis=0, dtype=np.float16))
+    expr = blosc2.lazyexpr("(x + x).var(axis=1, ddof=4)", {"x": x})
+    with np.errstate(divide="ignore"), pytest.warns(RuntimeWarning, match="Degrees of freedom"):
+        assert np.isposinf(expr[:]).all()
+    x[0, 0] = 3.75
+    expr = blosc2.lazyexpr("(x + x).var(axis=1, dtype='i4')", {"x": x}, evaluation="safe")
+    np.testing.assert_array_equal(expr[:], (x + x).var(axis=1, dtype="i4"))
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+    expr = blosc2.lazyexpr("(x + x).astype('complex128').sum(axis=0)", {"x": x}, evaluation="safe")
+    np.testing.assert_array_equal(expr[:], (x + x).astype("c16").sum(axis=0))
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
+
+
+def test_nested_empty_reductions_follow_the_receiver():
+    x = np.empty((3, 0), dtype="f8")
+    for op, message in (("mean", "Mean of empty slice"), ("var", "Degrees of freedom")):
+        text = f"x.{op}(axis=1)"
+        expr = blosc2.lazyexpr(text, {"x": x})
+        with pytest.warns(RuntimeWarning, match=message), np.errstate(invalid="ignore"):
+            assert np.isnan(expr[:]).all()
+        assert expr._native_execution_report["empty_statistic"]
+        with pytest.raises(ValueError, match="mean of an empty array"):
+            blosc2.lazyexpr(text, {"x": blosc2.asarray(x)})[:]
+    y = np.arange(5.0)
+    mixed = blosc2.lazyexpr("y - mean(x)", {"x": x, "y": y})
+    out = np.full(y.shape, 3.0)
+    with pytest.warns(RuntimeWarning, match="Mean of empty"), np.errstate(invalid="raise"):
+        with pytest.raises(FloatingPointError, match="divide"):
+            mixed.compute(out=out)
+    np.testing.assert_array_equal(out, 3.0)
+    with pytest.warns(RuntimeWarning, match="Mean of empty"), np.errstate(invalid="ignore"):
+        assert np.isnan(mixed[:]).all()
+    assert mixed._native_execution_report["stages"] == 2
+
+
+def test_nested_masked_variance_counts_each_group():
+    x = np.array([[1.0, 3.0, 4.0, 0.0], [1.0, 1.0, 0.0, 0.0]])
+    expr = blosc2.lazyexpr("x.var(axis=1, where=x>0, ddof=1, dtype='i4')", {"x": x})
+    np.testing.assert_array_equal(expr[:], x.var(axis=1, where=x > 0, ddof=1, dtype="i4"))
+    assert not expr._native_execution_report["invalid_dof"]
+    expr = blosc2.lazyexpr("x.var(axis=1, where=x>0, ddof=3)", {"x": x})
+    with np.errstate(divide="ignore", invalid="ignore"), pytest.warns(RuntimeWarning, match="Degrees"):
+        np.testing.assert_array_equal(expr[:], [np.inf, np.nan])
+    assert expr._native_execution_report["invalid_dof"]
+
+
+def test_nested_dynamic_result_precision():
+    x = np.arange(1, 21, dtype="i4")
+    stored = blosc2.asarray(x)
+    ratio = blosc2.lazyexpr("x / max(x)", {"x": stored})
+    assert ratio.dtype == np.dtype("float32")
+    np.testing.assert_array_equal(ratio[:], (x / x.max()).astype(np.float32))
+    for dtype in ("i1", "f2"):
+        x = np.ones(420, dtype=dtype)
+        expr = blosc2.lazyexpr("x - argmax(x)", {"x": x})
+        for largest in (3, 411):
+            x[largest] = 2
+            expected = x - x.argmax()
+            result = expr[:]
+            assert result.dtype == expected.dtype
+            np.testing.assert_array_equal(result, expected)
+            assert expr._native_execution_report["route"].startswith("c-blosc2-")
+            x[largest] = 1
+
+
+def test_masked_reduction_pushes_selection_to_both_inputs(monkeypatch):
+    values = np.arange(60, dtype=np.int16).reshape(10, 6)
+    a = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 2))
+    mask = blosc2.asarray(values, chunks=(4, 3), blocks=(3, 2)) % 3 == 2
+    expr = blosc2.lazyexpr("a", {"a": a})
+    key = (slice(9, 0, -2), slice(5, 0, -2))
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", lambda *a, **k: pytest.fail("legacy reduction"))
+    for op in ("sum", "prod", "min", "max"):
+        kwargs = (
+            {"initial": getattr(np.iinfo(values.dtype), "max" if op == "min" else "min")}
+            if op in {"min", "max"}
+            else {}
+        )
+        for item in ((), key):
+            expected = getattr(values[item], op)(axis=1, where=values[item] % 3 == 2, **kwargs)
+            actual = getattr(expr, op)(item=item, axis=1, where=mask)
+            np.testing.assert_array_equal(actual, expected)
+            assert len(expr._native_execution_report["source_chunk_decodes"]) == 2
+
+
+@pytest.mark.parametrize("limit", [None, 96])
+def test_proxy_field_map_broadcast_and_selection(native_graph_runtime, limit):
+    a = np.arange(35, dtype=np.int32).reshape(5, 7)
+    records = np.empty(a.shape, dtype=[("x", a.dtype)])
+    records["x"] = a
+    proxy = blosc2.Proxy(blosc2.asarray(records, chunks=(2, 4), blocks=(1, 3)), _max_cache_bytes=limit)
+    expr = proxy.fields["x"] + a[:1]
+    key = (slice(None, None, -2), slice(1, None, 2))
+    result = expr.compute(key, chunks=(2, 2), blocks=(1, 2))
+    np.testing.assert_array_equal(result[:], (a + a[:1])[key])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-source-sink"
+    np.testing.assert_array_equal(expr.sum(item=key, axis=1), (a + a[:1])[key].sum(axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    if limit is not None:
+        assert proxy._cache_coordinator.cache_bytes <= limit
+
+
+def test_proxy_selection_rebinds_and_propagates_read_errors(monkeypatch):
+    from blosc2.storage_readers import StorageReader
+
+    data = np.arange(53, dtype=np.int32)
+    target = blosc2.asarray(data, chunks=(11,), blocks=(3,))
+    proxy = blosc2.Proxy(blosc2.asarray(data[::-1].copy(), chunks=(9,), blocks=(4,)), _max_cache_bytes=96)
+    expr = blosc2.lazyexpr("x > 12", {"x": proxy}).where(target)
+    np.testing.assert_array_equal(expr.compute()[:], data[data[::-1] > 12])
+    assert expr._native_execution_report["route"] == "compressed-selection"
+
+    def fail(*args):
+        raise OSError("failed source")
+
+    monkeypatch.setattr(StorageReader, "read", fail)
+    with pytest.raises(OSError, match="failed source"):
+        expr.compute()
+
+
+@pytest.mark.parametrize(("dtype", "key"), [("S8", b"b"), ("U8", "b")])
+def test_proxy_text_reader_for_map_and_selection(monkeypatch, dtype, key):
+    from blosc2.storage_readers import StorageReader
+
+    data = np.asarray(["", "a", "A", "b", "b3", "b1"] * 15, dtype=dtype)
+    target = blosc2.asarray(np.arange(data.size), chunks=(11,), blocks=(3,))
+    proxy = blosc2.Proxy(blosc2.asarray(data, chunks=(9,), blocks=(3,)), _max_cache_bytes=384)
+    expr = blosc2.lazyexpr(f"x > {key!r}", {"x": proxy})
+    np.testing.assert_array_equal(expr.compute(item=slice(60, 4, -3))[:], data[60:4:-3] > key)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-source-sink"
+    selected = expr.where(target)
+    np.testing.assert_array_equal(selected.compute()[:], target[:][data > key])
+    assert selected._native_execution_report["route"] == "compressed-selection"
+
+    def fail(*args):
+        raise OSError("failed text source")
+
+    monkeypatch.setattr(StorageReader, "read", fail)
+    for query in (expr, selected):
+        with pytest.raises(OSError, match="failed text source"):
+            query.compute()
+
+
+@pytest.mark.parametrize("evaluation", ["safe", "full"])
+def test_logical_array_map_keeps_scalar_control_flow(evaluation, native_graph_runtime):
+    from blosc2.expression_graph import expression_evaluation
+
+    data = np.arange(21, dtype="u1")
+    values = blosc2.asarray(data, chunks=(8,), blocks=(3,))
+    with expression_evaluation(evaluation):
+        for expression, expected in (
+            ("2 and a", data),
+            ("True or (a + 256)", np.ones_like(data, dtype=bool)),
+            ("(1 + 1) or a", np.full(data.shape, 2)),
+            ("(a > 3) and not (a >= 11)", (data > 3) & (data < 11)),
+        ):
+            expr = blosc2.lazyexpr(expression, {"a": values})
+            assert expr.shape == data.shape
+            np.testing.assert_array_equal(expr[:], expected)
+            assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+
+def test_complex_scalar_and_versioned_sign_use_typed_maps(native_graph_runtime):
+    a = np.array([0, 1, -2, 0.125], dtype=np.float32)
+    data = blosc2.asarray(a, chunks=(3,), blocks=(2,))
+    expr = blosc2.lazyexpr("x + y", {"x": data, "y": 1 + 2j})
+    result = expr[:]
+    np.testing.assert_array_equal(result, a + (1 + 2j))
+    assert result.dtype == (a + (1 + 2j)).dtype
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+    z = np.asarray([1 + 2j, -1 + 0j, -3j, 0], dtype=np.complex64)
+    expr = blosc2.sign(blosc2.asarray(z))
+    np.testing.assert_allclose(expr[:], np.sign(z), rtol=2e-6)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+
+def test_empty_selected_reduction_identities():
+    a = blosc2.asarray(np.arange(20).reshape(4, 5))
+    expr = blosc2.lazyexpr("a", {"a": a})
+    for op, identity in (("sum", 0), ("prod", 1), ("any", False), ("all", True)):
+        result = getattr(expr, op)(item=(slice(None), slice(3, 3)), axis=1)
+        np.testing.assert_array_equal(result, np.full(4, identity))
+        assert list(expr._native_execution_report["source_chunk_decodes"].values()) == [0]
+
+
+def test_complex_reductions_on_stored_and_resident_sources(monkeypatch):
+    values = np.arange(42, dtype=np.float32).reshape(6, 7) / 32
+    values = values + 1j * values[:, ::-1]
+    stored = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 2))
+    key = (slice(None, None, -2), slice(6, 0, -1))
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", lambda *a, **k: pytest.fail("legacy reduction"))
+    for data in (values, stored):
+        expr = blosc2.lazyexpr("conj(x)", {"x": data})
+        np.testing.assert_allclose(expr.sum(axis=1), values.conj().sum(axis=1))
+        for op in ("sum", "prod", "mean"):
+            result = getattr(expr, op)(item=key, dtype=np.complex128, axis=1)
+            np.testing.assert_allclose(result, getattr(values.conj()[key], op)(dtype=np.complex128, axis=1))
+            assert result.dtype == np.complex128
+            assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+def test_complex_map_and_real_moments_with_explicit_dtype_alias_name():
+    x = np.array([[1 + 1j, 3 + 3j], [3j, 1j]], dtype=np.complex64)
+    bias = np.array([3j, 2j], dtype=np.complex64)
+    expr = blosc2.lazyexpr("x + b1", {"x": blosc2.asarray(x), "b1": bias})
+    np.testing.assert_array_equal(expr[:], x + bias)
+    result = expr.var(axis=1)
+    assert result.dtype == np.float32
+    np.testing.assert_array_equal(result, (x + bias).var(axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
 def test_wide_mixed_slice_reuses_inner_chunk_stripe():
-    if not getattr(blosc2.blosc2_ext, "_field_cache_available", lambda: False)():
-        pytest.skip("Requires the multi-chunk selected reader")
     values = np.arange(128 * 257, dtype=np.int16).reshape(128, 257)
     source = blosc2.asarray(values, chunks=(31, 57), blocks=(7, 13))
     resident = values[:, ::-1].copy()[:, ::-1]
@@ -1305,8 +1728,6 @@ def test_wide_mixed_slice_reuses_inner_chunk_stripe():
 
 @pytest.mark.parametrize("blocks", [8192, 1023])
 def test_compressed_selection_reports_bounded_reads(blocks):
-    if not getattr(blosc2.blosc2_ext, "_select_report_available", lambda: False)():
-        pytest.skip("Requires selection resource reports")
     values = np.arange(32771, dtype=np.int32)
     source = blosc2.asarray(values, chunks=(8192,), blocks=(blocks,))
     other = blosc2.asarray(values % 3, chunks=(4097,), blocks=(1000,))
@@ -1333,7 +1754,7 @@ def test_selected_mean_stages_strided_and_aliased_outputs(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Selected mean entered Python reduction")
 
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "chunked_eval", forbidden)
     assert expr.mean(item=key, axis=1, keepdims=True, out=out) is out
     np.testing.assert_array_equal(out, expected)
     assert "source_chunk_decodes" in expr._native_execution_report
@@ -1373,11 +1794,9 @@ def test_selected_mean_diagnostics_precede_output():
 
 
 @pytest.mark.parametrize("mask_kind", ["resident", "compressed", "expression"])
-def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch, automatic_native_runtime):
+def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch, native_graph_runtime):
     import importlib
 
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
-        pytest.skip("Requires reader-backed masks")
     values = np.arange(77, dtype=np.float64).reshape(7, 11)
     source = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 3))
     mask_values = (values > 30) & (values < 70)
@@ -1397,15 +1816,28 @@ def test_masked_selected_mean_binds_mask_geometry(mask_kind, monkeypatch, automa
     def forbidden(*args, **kwargs):
         pytest.fail("Masked selected mean entered Python reduction")
 
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "chunked_eval", forbidden)
     assert expr.mean(item=key, axis=1, keepdims=True, where=mask, out=out) is out
     np.testing.assert_array_equal(out, expected)
     assert "source_chunk_decodes" in expr._native_execution_report
 
 
-def test_masked_selected_integer_mean_saturates_only_selected_lanes(automatic_native_runtime):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
-        pytest.skip("Requires reader-backed masks")
+def test_masked_extrema_gather_once_per_tile(native_graph_runtime):
+    values = np.arange(129 * 67, dtype=np.float64).reshape(129, 67)
+    mask = values % 2 == 1
+    values[~mask] = np.nan
+    array = blosc2.asarray(values, chunks=(31, 29), blocks=(7, 9))
+    expr = blosc2.lazyexpr("x", {"x": array})
+    key = (slice(None, None, -1), slice(1, None))
+    actual = expr.min(item=key, where=mask, initial=np.inf)
+    assert actual == values[key][mask[key]].min()
+    report = expr._native_execution_report
+    assert report["read_calls"] == report["tiles"]
+    assert report["read_items"] == mask[key].sum()
+    np.testing.assert_array_equal(mask, ~np.isnan(values))
+
+
+def test_masked_selected_integer_mean_saturates_only_selected_lanes(native_graph_runtime):
     values = np.array([[300.0, np.nan, 1.0, 1e30, -1e30], [np.inf, -np.inf, 127.0, 1.0, np.nan]])
     mask = np.array([[True, False, True, False, False], [False, False, True, True, False]])
     source = blosc2.asarray(values, chunks=(1, 3), blocks=(1, 2))
@@ -1422,9 +1854,7 @@ def test_masked_selected_integer_mean_saturates_only_selected_lanes(automatic_na
         np.testing.assert_array_equal(expr.mean(item=key, axis=1, dtype="int8", where=mask), [1.0, -64.0])
 
 
-def test_masked_selected_empty_group_diagnostics_precede_output(automatic_native_runtime):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
-        pytest.skip("Requires reader-backed masks")
+def test_masked_selected_empty_group_diagnostics_precede_output(native_graph_runtime):
     values = np.arange(8, dtype=np.float64).reshape(2, 4)
     source = blosc2.asarray(values, chunks=(1, 3), blocks=(1, 2))
     mask = blosc2.asarray(np.array([[False] * 4, [True] * 4]), chunks=(2, 2))
@@ -1440,13 +1870,9 @@ def test_masked_selected_empty_group_diagnostics_precede_output(automatic_native
 
 
 @pytest.mark.parametrize(("operation", "dtype"), [("var", "float32"), ("std", "float64")])
-def test_selected_moments_stage_masked_alias_outputs(
-    operation, dtype, monkeypatch, automatic_native_runtime
-):
+def test_selected_moments_stage_masked_alias_outputs(operation, dtype, monkeypatch, native_graph_runtime):
     import importlib
 
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
-        pytest.skip("Requires reader-backed masks")
     values = np.arange(120, dtype=dtype).reshape(10, 12)
     source = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 3))
     expr = source + values
@@ -1461,7 +1887,7 @@ def test_selected_moments_stage_masked_alias_outputs(
     def forbidden(*args, **kwargs):
         pytest.fail("Selected moments entered Python reduction")
 
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "reduce_slices", forbidden)
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "chunked_eval", forbidden)
     assert getattr(expr, operation)(item=key, axis=1, keepdims=True, ddof=1, where=mask, out=out) is out
     np.testing.assert_allclose(out, expected, rtol=2e-6)
     assert "source_chunk_decodes" in expr._native_execution_report
@@ -1480,7 +1906,7 @@ def test_selected_moments_diagnostics_precede_output(operation):
 
 
 @pytest.mark.parametrize("stored", [False, True])
-def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
+def test_range_masked_float_integer_mean(stored, native_graph_runtime):
     x = np.array([3.75, 120.5, 101.5, -12.75, np.nan, np.inf, -np.inf, 1e30])
     source = blosc2.asarray(x, chunks=(3,), blocks=(2,)) if stored else x
     expr = blosc2.lazyexpr("x", {"x": source})
@@ -1488,11 +1914,11 @@ def test_range_masked_float_integer_mean(stored, automatic_native_runtime):
     expected = x[:4].astype("int8").sum(dtype="int8") / 4
     with np.errstate(invalid="raise"):
         np.testing.assert_equal(expr.mean(dtype="int8", where=mask), expected)
-    assert expr._native_execution_report["route"] == typed_graph_route(None, storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 @pytest.mark.parametrize("stored", [False, True])
-def test_saturating_float_integer_mean(stored, automatic_native_runtime):
+def test_saturating_float_integer_mean(stored, native_graph_runtime):
     values = np.array([[300.0, np.nan, np.inf], [127.0, 1.0, -np.inf]])
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1)) if stored else values
     expr = blosc2.lazyexpr("x", {"x": source})
@@ -1506,11 +1932,11 @@ def test_saturating_float_integer_mean(stored, automatic_native_runtime):
         assert expr.mean(axis=1, dtype="int8", where=mask, out=out) is out
     np.testing.assert_array_equal(out, [63.5, -64])
     assert calls == [("invalid value", 8)]
-    assert expr._native_execution_report["route"] == typed_graph_route(None, storage=stored)
+    assert expr._native_execution_report["route"] == typed_graph_route(storage=stored)
 
 
 @pytest.mark.parametrize("chunk", [2, 12])
-def test_integer_mean_calls_invalid_handler_once(chunk, automatic_native_runtime):
+def test_integer_mean_calls_invalid_handler_once(chunk, native_graph_runtime):
     values = np.full(12, np.inf)
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values, chunks=(chunk,), blocks=(1,))})
     calls = []
@@ -1519,7 +1945,7 @@ def test_integer_mean_calls_invalid_handler_once(chunk, automatic_native_runtime
     assert calls == [("invalid value", 8)]
 
 
-def test_saturating_mean_public_spellings(automatic_native_runtime):
+def test_saturating_mean_public_spellings(native_graph_runtime):
     source = blosc2.asarray(np.array([300, np.nan], dtype=np.float32), chunks=(1,), blocks=(1,))
     for mean in (
         source.mean,
@@ -1537,9 +1963,7 @@ def test_saturating_mean_public_spellings(automatic_native_runtime):
     assert expr._native_execution_report["map_calls"] > 0
 
 
-def test_saturating_mean_over_reversed_compressed_slice(automatic_native_runtime):
-    if not blosc2.blosc2_ext._field_source_available():
-        pytest.skip("Requires the bounded selected-source reader")
+def test_saturating_mean_over_reversed_compressed_slice(native_graph_runtime):
     values = np.array([[300.0, np.inf, np.nan, np.inf], [127.0, np.nan, 1.0, np.nan]])
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
     expr = blosc2.lazyexpr("x", {"x": source})
@@ -1556,7 +1980,7 @@ def test_saturating_mean_over_reversed_compressed_slice(automatic_native_runtime
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_complex_scan_order_across_chunks(dtype, automatic_native_runtime):
+def test_complex_scan_order_across_chunks(dtype, native_graph_runtime):
     rng = np.random.default_rng(42)
     values = (rng.normal(0.98, 0.07, (7, 53)) + 1j * rng.normal(0, 0.12, (7, 53))).astype(dtype)
     values[0, :2] = [complex(0, -0.0), -1]
@@ -1570,7 +1994,7 @@ def test_complex_scan_order_across_chunks(dtype, automatic_native_runtime):
             assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
 
 
-def test_complex_scalar_binding_for_mean_and_scan(automatic_native_runtime):
+def test_complex_scalar_binding_for_mean_and_scan(native_graph_runtime):
     x = np.array([1 + 1j, -3 + 2j], np.complex64)
     source = blosc2.asarray(x, chunks=(1,), blocks=(1,))
     factor = np.complex64(1 - 2j)
@@ -1581,7 +2005,7 @@ def test_complex_scalar_binding_for_mean_and_scan(automatic_native_runtime):
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
-def test_complex_division_reports_map_diagnostics_before_publishing(automatic_native_runtime):
+def test_complex_division_reports_map_diagnostics_before_publishing(native_graph_runtime):
     import warnings
 
     x = np.array([complex(1e308, 1e308), 1 + 1j, 0j, 3j])
@@ -1601,7 +2025,62 @@ def test_complex_division_reports_map_diagnostics_before_publishing(automatic_na
     np.testing.assert_array_equal(out, np.full_like(out, 3j))
 
 
-def test_complex_exp_maps_mean_and_scan(automatic_native_runtime, monkeypatch):
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_complex_maps_with_scalars_and_checked_destinations(native_graph_runtime, dtype):
+    values = (np.arange(35).reshape(7, 5) + 1j).astype(dtype)
+    x = blosc2.asarray(values, chunks=(3, 5), blocks=(2, 2))
+    expr = blosc2.lazyexpr("x * 1.25 + 2j", {"x": x})
+    expected = values * 1.25 + 2j
+    result = expr.compute(chunks=(4, 3), blocks=(2, 2))
+    assert result.dtype == values.dtype
+    np.testing.assert_array_equal(result[:], expected)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    np.testing.assert_array_equal(expr.sum(axis=1), expected.sum(axis=1))
+    projected = blosc2.lazyexpr("real(x)", {"x": x})
+    scan = projected.cumulative_sum(axis=0, item=slice(None, None, -2))
+    np.testing.assert_array_equal(scan, values.real[::-2].cumsum(axis=0))
+    assert projected._native_execution_report["route"].startswith("c-blosc2-typed")
+
+    x[-1, -1] = 1000 + 0j
+    overflow = blosc2.lazyexpr("exp(x) - x", {"x": x})
+    with np.errstate(over="warn"), pytest.warns(RuntimeWarning, match="overflow encountered in exp"):
+        overflow.compute(chunks=(4, 3), blocks=(2, 2))
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="overflow encountered in exp"):
+        overflow.compute(out=result)
+    np.testing.assert_array_equal(result[:], expected)
+
+
+def test_named_scalar_precision_in_native_maps(native_graph_runtime):
+    real = blosc2.asarray(np.arange(4, dtype=np.float32))
+    assert (real + float("nan"))[:].dtype == np.float32
+    assert (real + np.float64(np.nan))[:].dtype == (
+        np.arange(4, dtype=np.float32) + np.float64(np.nan)
+    ).dtype
+    values = np.array([1 + 2j, -1 + 3j], dtype=np.complex64)
+    x = blosc2.asarray(values, chunks=(1,), blocks=(1,))
+    for fill in (float("inf"), np.float64(1.25)):
+        expr = blosc2.lazyexpr("where(real(x) > 0, x, fill)", {"x": x, "fill": fill})
+        expected = np.where(values.real > 0, values, fill)
+        np.testing.assert_array_equal(expr[:], expected, strict=True)
+        assert expr._native_execution_report["route"].startswith("c-blosc2-")
+    expr = blosc2.lazyexpr("x == a", {"x": x, "a": float("nan")})
+    assert expr.sum() == 0
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+    branches = blosc2.lazyexpr("where(real(x) > 0, a, -a)", {"x": x, "a": np.float64(1.25)})
+    np.testing.assert_array_equal(branches[:], [1.25, -1.25], strict=True)
+
+    expr = blosc2.lazyexpr("x == a", {"x": x, "a": 1e100})
+    out = np.full(values.shape, 7, dtype=np.int64)
+    if np.lib.NumpyVersion(np.__version__) >= "2.0.0":
+        with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+            expr.cumulative_sum(axis=0, out=out)
+        np.testing.assert_array_equal(out, 7)
+    with np.errstate(over="ignore"):
+        np.testing.assert_array_equal(expr.cumulative_sum(axis=0), [0, 0])
+
+
+def test_complex_exp_maps_mean_and_scan(native_graph_runtime, monkeypatch):
     from blosc2 import native_graph
 
     values = np.array([[0.5j, 1 + 1j, 0.5 - 1j], [0.25, 0.25j, 0.75 + 0.25j]])
@@ -1624,7 +2103,7 @@ def test_complex_exp_maps_mean_and_scan(automatic_native_runtime, monkeypatch):
     assert expr._native_execution_report["complex_map_ops"] == 0x86
 
 
-def test_complex_exp_reports_overflow_before_invalid_accumulation(automatic_native_runtime):
+def test_complex_exp_reports_overflow_before_invalid_accumulation(native_graph_runtime):
     values = np.array([1000 + 0j, 1000 + np.pi * 1j])
     expr = blosc2.lazyexpr("exp(x)", {"x": blosc2.asarray(values, chunks=(1,), blocks=(1,))})
     out = np.full_like(values, 3j)
@@ -1645,7 +2124,7 @@ def test_complex_exp_reports_overflow_before_invalid_accumulation(automatic_nati
     np.testing.assert_array_equal(mean_out, 3j)
 
 
-def test_complex_mean_masked_groups(automatic_native_runtime):
+def test_complex_mean_masked_groups(native_graph_runtime):
     values = np.array([[1 + 2j, np.nan], [3 - 1j, 6j]], np.complex64)
     source = blosc2.asarray(values, chunks=(1, 2), blocks=(1, 1))
     mask = np.array([[True, False], [True, True]])
@@ -1662,7 +2141,7 @@ def test_complex_mean_masked_groups(automatic_native_runtime):
     np.testing.assert_array_equal(out[:, 0], [1 + 2j, 1.5 + 2.5j])
 
 
-def test_degenerate_group_moments_preserve_diagnostics(automatic_native_runtime):
+def test_degenerate_group_moments_preserve_diagnostics(native_graph_runtime):
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_degenerate_ddof_available", lambda: False)():
         pytest.skip("Requires signed moment denominators")
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray([[1.0, 1.0], [1.0, 2.0]])})
@@ -1683,7 +2162,7 @@ def test_degenerate_group_moments_preserve_diagnostics(automatic_native_runtime)
     assert np.signbit(result[0])
 
 
-def test_complex_mean_checked_precision(automatic_native_runtime, monkeypatch):
+def test_complex_mean_checked_precision(native_graph_runtime, monkeypatch):
     from blosc2 import native_graph
 
     monkeypatch.setattr(native_graph, "_CHECKED_OUTPUT_STAGING_BYTES", 1)
@@ -1703,7 +2182,7 @@ def test_complex_mean_checked_precision(automatic_native_runtime, monkeypatch):
     assert e._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
-def test_checked_scan_spilled_output(automatic_native_runtime, monkeypatch):
+def test_checked_scan_spilled_output(native_graph_runtime, monkeypatch):
     from blosc2 import native_graph
 
     if not getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)():
@@ -1721,7 +2200,7 @@ def test_checked_scan_spilled_output(automatic_native_runtime, monkeypatch):
         np.testing.assert_array_equal(dest[:], [3j, 2 + 3j, np.inf + 3j])
 
 
-def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
+def test_complex_product_overflow_uses_numpy_order(native_graph_runtime):
     values = np.array([complex(1e38, 2e38), 10 + 3j], dtype=np.complex64)
     with np.errstate(over="ignore", invalid="ignore"):
         expected = np.cumprod(values)
@@ -1732,7 +2211,7 @@ def test_complex_product_overflow_uses_numpy_order(automatic_native_runtime):
             np.testing.assert_array_equal(result.imag, expected.imag)
 
 
-def test_mapped_complex_overflow_before_mask_and_output(automatic_native_runtime):
+def test_mapped_complex_overflow_before_mask_and_output(native_graph_runtime):
     if not blosc2.blosc2_ext._b2nd_exec_mapped_complex_available():
         pytest.skip("Requires native mapped complex arithmetic")
     values = np.array([1e30j, 2j, 3j], dtype=np.complex64)
@@ -1747,9 +2226,7 @@ def test_mapped_complex_overflow_before_mask_and_output(automatic_native_runtime
 
 
 @pytest.mark.parametrize("operation", ["mean", "var", "std"])
-def test_empty_masked_axis_runs_natively(operation, automatic_native_runtime):
-    if not getattr(blosc2.blosc2_ext, "_empty_masked_statistics_available", lambda: False)():
-        pytest.skip("Requires native statistics on empty reduced axes")
+def test_empty_masked_axis_runs_natively(operation, native_graph_runtime):
     x = blosc2.asarray(np.empty((0, 3)))
     expr = blosc2.lazyexpr("x", {"x": x})
     mask = np.empty(x.shape, dtype=bool)
@@ -1761,3 +2238,76 @@ def test_empty_masked_axis_runs_natively(operation, automatic_native_runtime):
         assert getattr(expr, operation)(axis=0, where=mask, keepdims=True, out=out) is out
     np.testing.assert_array_equal(np.isnan(out), True)
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+
+
+def test_nullable_and_nested_where_use_one_native_request(native_graph_runtime, monkeypatch):
+    values = np.array([3, np.iinfo("int64").min, 5, 1, 7], dtype=np.int64)
+    x = blosc2.asarray(values, chunks=(3,), blocks=(2,))
+    expr = (x == np.iinfo("int64").min).where(np.nan, (x > 3).where(2.5, x + 1.0))
+    expected = np.array([4.0, np.nan, 2.5, 2.0, 2.5])
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A selection replayed the Python chunk evaluator")
+
+    monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
+    np.testing.assert_array_equal(expr[::-1], expected[::-1])
+    np.testing.assert_array_equal(expr.compute()[:], expected)
+    assert np.isnan(expr.sum())
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    np.testing.assert_array_equal(expr.cumsum(), expected.cumsum())
+    x[1] = 4
+    np.testing.assert_array_equal(expr[:], [4, 2.5, 2.5, 2, 2.5])
+
+
+@pytest.mark.parametrize("dtype", ["U4", "S4"])
+def test_text_truth_reduction(dtype, native_graph_runtime):
+    a = blosc2.asarray(np.array([["", "x"], ["a", "b"], ["", ""]], dtype=dtype))
+    expr = blosc2.lazyexpr("a", {"a": a})
+    np.testing.assert_array_equal(expr.any(axis=1), [True, True, False])
+    np.testing.assert_array_equal(expr.all(axis=1), [False, True, False])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+@pytest.mark.parametrize("stored", [False, True])
+def test_swapped_complex_reduction_casts_after_execution(stored, native_graph_runtime):
+    values = np.array([[1 + 2j, 2j], [3j, 7j]], dtype=np.dtype("c16").newbyteorder("S"))
+    a = blosc2.asarray(values) if stored else values
+    expr = blosc2.lazyexpr("a", {"a": a}, eval_kwargs={"casting": "unsafe"})
+    out = blosc2.empty(2, dtype="c8") if stored else np.empty(2, dtype="c8")
+    assert expr.sum(axis=1, out=out) is out
+    np.testing.assert_array_equal(out[:], values.sum(axis=1))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+
+
+def test_masked_moments_degenerate_output(native_graph_runtime):
+    values = np.array([[2, 2], [1, 2]], dtype=np.float32)
+    expr = blosc2.lazyexpr("a", {"a": blosc2.asarray(values)})
+    out = np.full(2, 42.0)
+    with np.errstate(invalid="raise"), pytest.raises(FloatingPointError, match="sqrt"):
+        expr.std(axis=1, ddof=3, where=values > 0, out=out)
+    np.testing.assert_array_equal(out, 42)
+    assert expr.var(axis=1, ddof=3, where=values > 0, out=out) is out
+    np.testing.assert_equal(out, [-0.0, -0.5])
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+
+@pytest.mark.parametrize("operation", ["std", "var"])
+def test_nonfinite_correction_is_an_explicit_native_stage(operation, native_graph_runtime):
+    a = blosc2.asarray(np.arange(20, dtype="f4").reshape(4, 5), chunks=(3, 4), blocks=(2, 2))
+    expr = blosc2.lazyexpr("a", {"a": a})
+    for ddof, expected in ((np.nan, np.nan), (np.inf, -0.0), (-np.inf, 0.0)):
+        result = getattr(expr, operation)(axis=1, ddof=ddof, item=np.s_[::-1, 1::2])
+        np.testing.assert_equal(result, np.full(4, expected, dtype="f4"))
+        assert result.dtype == np.dtype("f4")
+        report = expr._native_execution_report
+        assert report["route"] == "c-blosc2-typed-staged"
+        assert report["source_chunk_decodes"]
+
+
+def test_filtered_count_does_not_replace_expression_bindings():
+    a = blosc2.asarray(np.arange(12, dtype="i4"))
+    expr = (a > 5).where(a)
+    original = expr._where_args
+    assert expr.get_num_elements(None, (), jit=False) == 6
+    assert expr._where_args is original
+    assert expr.sum() == 51

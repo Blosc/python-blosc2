@@ -7,12 +7,11 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import typed_graph_route
 
 
 @pytest.fixture(autouse=True)
-def prefilter_runtime(automatic_native_runtime):
-    if blosc2.IS_WASM or not blosc2.blosc2_ext.menudet_prefilter_available():
+def prefilter_runtime(native_graph_runtime):
+    if blosc2.IS_WASM:
         pytest.skip("Native compressed prefilters require a host runtime")
     if not NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True).has_jit:
         pytest.skip("Automatic output dispatch requires a native JIT")
@@ -91,11 +90,7 @@ def test_matching_blosc2_out_and_evaluate(monkeypatch, bound):
 @pytest.mark.parametrize("explicit_out", [False, True])
 @pytest.mark.parametrize("bound", [False, True])
 def test_numpy_output_native_parallel_map(monkeypatch, parallel_threads, explicit_out, bound):
-    from blosc2 import native_graph, resident_execution
 
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_MAP_ITEMS", 1)
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
-    monkeypatch.setattr(resident_execution, "MINIMUM_WORKER_ITEMS", 16384)
     inputs, expected = operands(size=200003)
     output = np.empty_like(expected)
     expr = blosc2.lazyexpr("x + (y - 1)", inputs, **({"out": output} if explicit_out and bound else {}))
@@ -107,7 +102,7 @@ def test_numpy_output_native_parallel_map(monkeypatch, parallel_threads, explici
         result = expr[:]
         assert isinstance(result, np.ndarray)
     np.testing.assert_array_equal(result, expected)
-    assert expr._native_execution_report["route"] == typed_graph_route("menudet-prefilter", storage=True)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
 @pytest.mark.parametrize("clevel", [0, 1])
@@ -212,17 +207,39 @@ def test_native_prefilter_storage_options_and_rebinding(tmp_path):
 
 
 @pytest.mark.parametrize("partial", [False, True])
-def test_other_grids_and_partial_selection_keep_fallback(partial):
+def test_other_grids_and_partial_selection_use_native_sink(partial, monkeypatch):
     inputs, expected = operands()
     expr = blosc2.lazyexpr("x + (y - 1)", inputs)
+    forbid_fallback(monkeypatch)
     item = slice(3, 250, 2) if partial else ()
     result = expr.compute(item, chunks=(64,), blocks=(16,), cparams={"clevel": 0})
     np.testing.assert_array_equal(result[:], expected[item] if partial else expected)
     assert result.chunks == (64,)
     if partial:
-        assert not hasattr(expr, "_native_execution_report")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-source-sink"
     else:
         assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+
+
+def test_conditional_fields_to_blizz(monkeypatch, tmp_path):
+    values = np.arange(221, dtype="i4").reshape(17, 13)
+    records = np.empty(values.shape, dtype=[("x", ">i4"), ("y", "<i4")])
+    records["x"], records["y"] = values, -values
+    source = blosc2.asarray(records, chunks=(7, 5), blocks=(3, 3))
+    x, y = source.fields["x"], source.fields["y"]
+    expr = (x > 20).where(x * 2, y + 3)
+    path = tmp_path / "conditional.b2nd"
+    forbid_fallback(monkeypatch)
+    key = (slice(None, None, -2), slice(11, 0, -3))
+    result = expr.compute(
+        key, chunks=(5, 3), blocks=(2, 2), urlpath=path, cparams={"codec": blosc2.Codec.BLIZZ}
+    )
+    expected = np.where(values > 20, values * 2, -values + 3)[key]
+    np.testing.assert_array_equal(result[:], expected)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-source-sink"
+    np.testing.assert_array_equal(expr.sum(item=key), expected.sum())
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    np.testing.assert_array_equal((result + result)[:], expected + expected)
 
 
 def test_native_prefilter_error_is_not_replayed(monkeypatch):
@@ -252,18 +269,44 @@ def test_matching_grid_with_out_and_comparison_output(monkeypatch):
     assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
 
 
-def test_input_output_alias_retains_fallback():
+def test_stored_map_rejects_replacing_an_input(tmp_path):
+    values = np.arange(221, dtype="i4")
+    path = tmp_path / "input.b2nd"
+    source = blosc2.asarray(values, urlpath=path)
+    with pytest.raises(ValueError, match="same persisted array"):
+        (source + 1).compute(item=slice(None, None, -1), urlpath=path, mode="w")
+    np.testing.assert_array_equal(blosc2.open(path)[:], values)
+
+
+def test_input_output_alias_stages_before_commit():
     inputs, expected = operands()
     expr = blosc2.lazyexpr("x + (y - 1)", inputs)
     result = expr.compute(out=inputs["x"])
     assert result is inputs["x"]
     np.testing.assert_array_equal(result[:], expected)
-    assert not hasattr(expr, "_native_execution_report")
+    assert expr._native_execution_report["output_copy_bytes"] == expected.nbytes
 
 
-def test_nonfinite_named_literals_retain_fallback():
+def test_nonfinite_named_literals_bind_as_typed_captures(monkeypatch):
     inputs, _ = operands()
     expr = (inputs["x"] + 1) == np.nan
+    forbid_fallback(monkeypatch)
     result = expr.compute(cparams={"clevel": 0})
     np.testing.assert_array_equal(result[:], False)
-    assert not hasattr(expr, "_native_execution_report")
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+
+def test_cast_before_publishing_map_output(monkeypatch):
+    a = np.array([3.5, 1.0, 1.0e30])
+    x = blosc2.asarray(a, chunks=(2,), blocks=(1,))
+    expr = x + 1
+    resident = np.full(6, 77, dtype="f2")[::-2]
+    stored = blosc2.asarray(resident.copy())
+    forbid_fallback(monkeypatch)
+    for out in (resident, stored):
+        with np.errstate(over="raise"), pytest.raises(FloatingPointError):
+            expr.compute(out=out)
+        np.testing.assert_array_equal(out[:], 77)
+        with np.errstate(over="ignore"):
+            assert expr.compute(out=out) is out
+            np.testing.assert_array_equal(out[:], (a + 1).astype("f2"))

@@ -1,12 +1,10 @@
-"""Compare direct prefilter reductions against the streaming reader route.
+"""Compare native compressed and resident reductions on the same expression.
 
 Run with conda Python, e.g.:
     python bench/ndarray/prefilter_reductions.py --size 32e6 --repeats 5
 
-The reader route is produced by temporarily disabling prefilter input
-eligibility, which is what the adapter consults before claiming a reduction.
-Both routes must agree bit for bit except for mean/variance/std, whose different
-summation/centered-moment algorithms use dtype-appropriate tolerances.
+Decode the resident baseline before timing. Require bit agreement except
+for mean, variance and standard deviation, which use dtype-specific tolerances.
 """
 
 import argparse
@@ -20,16 +18,13 @@ from pathlib import Path
 import numpy as np
 
 import blosc2
-import blosc2.native_graph as native_graph
 
 
 def benchmark(array, ops, repeats, expression):
-    ext = blosc2.blosc2_ext
-    eligible = ext.menudet_prefilter_inputs_eligible
-    moments = getattr(ext, "menudet_moments_available", lambda: False)
+    resident = array[:]
     for op in ops:
         statistical = op in {"var", "std"}
-        samples = {mode: [] for mode in ("prefilter", "reader")}
+        samples = {mode: [] for mode in ("compressed", "resident")}
         reports = {}
         expected = None
         for iteration in range(repeats + 1):
@@ -37,22 +32,10 @@ def benchmark(array, ops, repeats, expression):
             modes = list(samples)
             shift = iteration % len(modes)
             for mode in modes[shift:] + modes[:shift]:
-                try:
-                    if statistical:
-                        # Compare one-pass moments with the established two-pass
-                        # implementation, keeping its accelerated sums enabled.
-                        ext.menudet_moments_available = (lambda: False) if mode == "reader" else moments
-                    else:
-                        ext.menudet_prefilter_inputs_eligible = (
-                            (lambda *args, **kwargs: False) if mode == "reader" else eligible
-                        )
-                    expr = blosc2.lazyexpr(expression, {"a": array})
-                    start = time.perf_counter()
-                    result = getattr(expr, op)()
-                    elapsed = time.perf_counter() - start
-                finally:
-                    ext.menudet_prefilter_inputs_eligible = eligible
-                    ext.menudet_moments_available = moments
+                expr = blosc2.lazyexpr(expression, {"a": resident if mode == "resident" else array})
+                start = time.perf_counter()
+                result = getattr(expr, op)()
+                elapsed = time.perf_counter() - start
                 if expected is None:
                     expected = result.copy()
                 elif statistical or op == "mean":
@@ -69,14 +52,10 @@ def benchmark(array, ops, repeats, expression):
                 if iteration:
                     samples[mode].append(elapsed)
                 reports[mode] = getattr(expr, "_native_execution_report", {"route": "chunked-fallback"})
-                if (
-                    mode == "reader"
-                    and reports[mode]["route"].startswith("parallel-prefilter")
-                    and not statistical
-                ):
-                    raise SystemExit(f"{op}: baseline unexpectedly used a prefilter")
+                if not reports[mode]["route"].startswith("c-blosc2-"):
+                    raise RuntimeError(f"Unexpected execution route for {op}: {reports[mode]['route']}")
         timings = {mode: statistics.median(v) for mode, v in samples.items()}
-        baseline = timings["reader"]
+        baseline = timings["resident"]
         record = {
             "op": op,
             "expression": expression,
@@ -87,16 +66,15 @@ def benchmark(array, ops, repeats, expression):
             "threads": blosc2.nthreads,
             "ratio": array.cratio,
             "seconds": timings,
-            "speedup": baseline / timings["prefilter"],
+            "speedup": baseline / timings["compressed"],
             "routes": {name: report["route"] for name, report in reports.items()},
-            "prefilter_selected": reports["prefilter"]["route"].startswith("parallel-prefilter"),
             "worker_threads": {name: report.get("threads") for name, report in reports.items()},
         }
         print(
             f"{op:6} {array.dtype.name:7} threads={blosc2.nthreads:2} expr={expression:9} "
             f"{array.shape[0]:>12,} items  ratio={array.cratio:5.1f}  "
-            f"reader={baseline * 1000:9.3f} ms  prefilter={timings['prefilter'] * 1000:9.3f} ms  "
-            f"speedup={baseline / timings['prefilter']:5.2f}x"
+            f"resident={baseline * 1000:9.3f} ms  compressed={timings['compressed'] * 1000:9.3f} ms  "
+            f"speedup={baseline / timings['compressed']:5.2f}x"
         )
         for mode, report in reports.items():
             print(
@@ -131,12 +109,6 @@ def main():
     args = parser.parse_args()
     if args.repeats < 1 or args.size < 262144 or min(args.threads) < 1:
         parser.error("--repeats/--threads must be positive; --size must be at least 262144")
-    if not blosc2.blosc2_ext.menudet_shared_reduction_rules_available():
-        parser.error(
-            "Requires miniexpr shared-extrema primitives (use the qualified native source override)"
-        )
-    # Admit smaller arrays than the production crossover for quick local runs.
-    native_graph.MINIMUM_COMPRESSED_GRAPH_ITEMS = 1
     records = []
     previous = blosc2.nthreads
     try:

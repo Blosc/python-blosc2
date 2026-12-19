@@ -7,26 +7,14 @@ import json
 import numpy as np
 
 from . import blosc2_ext, jit_config
-from .blosc2_ext import NativeGraphHandle
 from .menudet_kernel import menudet_execution_environment
 
 
-def _adapter_available():
-    return bool(getattr(blosc2_ext, "menudet_legacy_adapter_available", lambda: False)())
-
-
-def _use_typed_executor(_executor):
-    if _executor == "c-blosc2":
-        return True
-    if _executor == "adapter":
-        if not _adapter_available():
-            raise NotImplementedError("Legacy graph comparison adapter is not available")
-        return False
-    if _executor == "auto":
-        return bool(getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)()) and bool(
-            getattr(blosc2_ext, "native_graph_executor_available", lambda: True)()
-        )
-    raise ValueError("Unknown graph executor")
+def _check_executor(executor):
+    if executor == "adapter":
+        raise NotImplementedError("Legacy graph comparison adapter is not available")
+    if executor not in ("auto", "c-blosc2"):
+        raise ValueError("Unknown graph executor")
 
 
 class NativeGraph:
@@ -53,31 +41,11 @@ class NativeGraph:
             graph = graph.encode("utf-8")
         if not isinstance(graph, bytes):
             raise TypeError("Native graph must be declarative JSON")
-        mode = (
-            1
-            if jit or require_jit
-            else getattr(blosc2_ext, "menudet_auto_jit_mode", lambda: 0)()
-            if jit is None
-            else 2
-        )
-        self._capture_execution_policy()
-        use_typed = _use_typed_executor(_executor)
-        if use_typed:
-            from .typed_graph import TypedGraphHandle
+        from .typed_graph import TypedGraphHandle
 
-            try:
-                self._handle = TypedGraphHandle.from_json(
-                    graph,
-                    jit=jit,
-                    require_jit=require_jit,
-                    allow_where=(_executor == "c-blosc2" or not _adapter_available()),
-                )
-            except NotImplementedError:
-                if _executor == "c-blosc2" or not _adapter_available():
-                    raise
-                self._handle = NativeGraphHandle(graph, mode, require_jit)
-        else:
-            self._handle = NativeGraphHandle(graph, mode, require_jit)
+        _check_executor(_executor)
+        self._capture_execution_policy()
+        self._handle = TypedGraphHandle.from_json(graph, jit=jit, require_jit=require_jit)
         self._info = self._handle.info()
 
     @classmethod
@@ -86,47 +54,17 @@ class NativeGraph:
 
     @classmethod
     def from_expression(cls, expression, input_dtypes, *, jit=None, require_jit=False, _executor="auto"):
-        """Restricted grammar, not a Python expression evaluator.
+        """Prepare a typed C-Blosc2 plan using the restricted native grammar."""
+        from .typed_graph import TypedGraphHandle
 
-        ``_executor`` defaults to ``"auto"``, selecting C-Blosc2 typed execution
-        whenever built and admitted and falling back to the adapter only when
-        metadata admission returns ``NotImplementedError``.
-        """
         jit = jit_config.execution_options()["jit"] if jit is None else jit
         if not isinstance(expression, str):
             raise TypeError("Native expression must be text")
         result = cls.__new__(cls)
         result._explicit_executor = _executor
-        mode = (
-            1
-            if jit or require_jit
-            else getattr(blosc2_ext, "menudet_auto_jit_mode", lambda: 0)()
-            if jit is None
-            else 2
-        )
+        _check_executor(_executor)
         result._capture_execution_policy()
-        use_typed = _use_typed_executor(_executor)
-        if use_typed:
-            from .typed_graph import TypedGraphHandle
-
-            try:
-                result._handle = TypedGraphHandle(
-                    expression,
-                    input_dtypes,
-                    jit=jit,
-                    require_jit=require_jit,
-                    allow_where=(_executor == "c-blosc2" or not _adapter_available()),
-                )
-            except NotImplementedError:
-                if _executor == "c-blosc2" or not _adapter_available():
-                    raise
-                result._handle = NativeGraphHandle.from_expression(
-                    expression.encode("utf-8"), input_dtypes, mode, require_jit
-                )
-        else:
-            result._handle = NativeGraphHandle.from_expression(
-                expression.encode("utf-8"), input_dtypes, mode, require_jit
-            )
+        result._handle = TypedGraphHandle(expression, input_dtypes, jit=jit, require_jit=require_jit)
         result._info = result._handle.info()
         return result
 
@@ -169,7 +107,7 @@ class NativeGraph:
         return {
             **self._info,
             "inputs": self.input_dtypes,
-            "executor": getattr(self._handle, "_executor", "adapter"),
+            "executor": self._handle._executor,
         }
 
     def reduction_info(self):
@@ -183,11 +121,7 @@ class NativeGraph:
         Query ``schedule.info()`` before allocating or reading numerical buffers;
         execute with a name-to-NumPy-array mapping via ``schedule.execute(inputs)``.
         """
-        if pairwise_sum:
-            if getattr(self._handle, "_executor", None) != "c-blosc2":
-                raise NotImplementedError("pairwise_sum requires the c-blosc2 typed executor")
-            return self._handle.specialize(inputs, tile_items, intermediate_budget, pairwise_sum=True)
-        return self._handle.specialize(inputs, tile_items, intermediate_budget)
+        return self._handle.specialize(inputs, tile_items, intermediate_budget, pairwise_sum=pairwise_sum)
 
     def evaluate(
         self,
@@ -230,94 +164,74 @@ class NativeGraph:
         workers=1,
         **budgets,
     ):
-        """Stream a single-region graph from NumPy/Blosc2/callback sources with bounded scratch.
+        """Stream a graph from NumPy/Blosc2/callback sources with bounded scratch.
 
         Native traversal owns broadcasting, axes and reduction order.
         Compressed operands and metadata-only source adapters are read only for
         requested tiles, never materialized. Optional streaming ``sink`` callbacks
         receive bounded elementwise tiles (or completed reduction results).
-        Staged graphs and compressed/reader participation masks remain unsupported.
+        Staged graphs require a resident output and one worker.
+        Reader participation masks require the explicit C executor.
         Unsupported bindings raise before numerical reads, without adapter replay.
         """
-        if getattr(self._handle, "_executor", None) == "c-blosc2":
-            mask_name = self._handle.participation_mask()
-            if (
-                mask_name is not None
-                and not isinstance(inputs.get(mask_name), np.ndarray)
-                and getattr(self, "_explicit_executor", "auto") != "c-blosc2"
-            ):
-                from .menudet_kernel import MenudetError
+        mask_name = self._handle.participation_mask()
+        if (
+            mask_name is not None
+            and not isinstance(inputs.get(mask_name), np.ndarray)
+            and getattr(self, "_explicit_executor", "auto") != "c-blosc2"
+        ):
+            from .menudet_kernel import MenudetError
 
-                raise MenudetError(
-                    "Reader-backed masked execution is not admitted",
-                    status="unsupported_requirement",
-                )
-            if (
-                getattr(self, "_explicit_executor", "auto") != "c-blosc2"
-                and self.info()["stages"] != 1
-                and any(isinstance(value, blosc2_ext.NDArray) for value in inputs.values())
-            ):
-                raise ValueError("Storage readers require a single-region graph")
-            all_native = all(
-                isinstance(value, (blosc2_ext.NDArray, np.ndarray)) for value in inputs.values()
+            raise MenudetError(
+                "Reader-backed masked execution is not admitted",
+                status="unsupported_requirement",
             )
-            if (
-                all_native
-                and not (self._handle.reduction_info() or {}).get("where")
-                and sink is None
-                and not budgets
-                and (
-                    out is None
-                    or isinstance(out, blosc2_ext.NDArray)
-                    or (isinstance(out, np.ndarray) and out.flags.c_contiguous)
-                )
-            ):
-                schedule = self.specialize(
-                    {name: (value.dtype, value.shape) for name, value in inputs.items()}, tile_items
-                )
-                result, report = schedule.execute_arrays(inputs, raise_mask, out=out, workers=workers)
-                report["reader_bytes"] = (
-                    sum(
-                        v.size * v.dtype.itemsize
-                        for v in inputs.values()
-                        if isinstance(v, blosc2_ext.NDArray)
-                    )
-                    if report.get("decodes", 0) > 0
-                    else 0
-                )
-                report.setdefault("maximum_reader_items", int(report.get("max_group_items", 0)))
-                report.setdefault("input_materialization_bytes", 0)
-                return (result, report) if return_report else result
-            from .storage_readers import ReaderState
-
-            meta = {}
-            for name, value in inputs.items():
-                if isinstance(value, (blosc2_ext.NDArray, np.ndarray)):
-                    meta[name] = (value.dtype, value.shape)
-                elif isinstance(value, ReaderState) and callable(getattr(value.reader, "read", None)):
-                    meta[name] = (value.dtype, value.reader.shape)
-                elif (
-                    hasattr(value, "dtype")
-                    and hasattr(value, "shape")
-                    and callable(getattr(value, "read", None))
-                ):
-                    meta[name] = (np.dtype(value.dtype), tuple(value.shape))
-                else:
-                    raise NotImplementedError(
-                        "Typed storage execution requires Blosc2, NumPy, or source adapter bindings"
-                    )
-            if type(workers) is not int or workers != 1:
-                raise ValueError("Generic source/sink callbacks require workers=1")
-            schedule = self.specialize(meta, tile_items)
-            result, report = schedule.execute_sources(
-                inputs, raise_mask, out=out, sink=sink, workers=workers, **budgets
+        all_native = all(isinstance(value, (blosc2_ext.NDArray, np.ndarray)) for value in inputs.values())
+        if (
+            all_native
+            and not (self._handle.reduction_info() or {}).get("where")
+            and sink is None
+            and not budgets
+            and (
+                out is None
+                or isinstance(out, blosc2_ext.NDArray)
+                or (isinstance(out, np.ndarray) and out.flags.c_contiguous)
             )
+        ):
+            schedule = self.specialize(
+                {name: (value.dtype, value.shape) for name, value in inputs.items()}, tile_items
+            )
+            result, report = schedule.execute_arrays(inputs, raise_mask, out=out, workers=workers)
+            report["reader_bytes"] = (
+                sum(v.size * v.dtype.itemsize for v in inputs.values() if isinstance(v, blosc2_ext.NDArray))
+                if report.get("decodes", 0) > 0
+                else 0
+            )
+            report.setdefault("maximum_reader_items", int(report.get("max_group_items", 0)))
+            report.setdefault("input_materialization_bytes", 0)
             return (result, report) if return_report else result
-        if sink is not None or budgets:
-            raise NotImplementedError("Streaming sink callbacks require the c-blosc2 typed executor")
-        from .native_graph import evaluate_graph_sources
+        from .storage_readers import ReaderState
 
-        result, report = evaluate_graph_sources(
-            self, inputs, tile_items=tile_items, raise_mask=raise_mask, out=out
+        meta = {}
+        for name, value in inputs.items():
+            if isinstance(value, (blosc2_ext.NDArray, np.ndarray)):
+                meta[name] = (value.dtype, value.shape)
+            elif isinstance(value, ReaderState) and callable(getattr(value.reader, "read", None)):
+                meta[name] = (value.dtype, value.reader.shape)
+            elif (
+                hasattr(value, "dtype")
+                and hasattr(value, "shape")
+                and callable(getattr(value, "read", None))
+            ):
+                meta[name] = (np.dtype(value.dtype), tuple(value.shape))
+            else:
+                raise NotImplementedError(
+                    "Typed storage execution requires Blosc2, NumPy, or source adapter bindings"
+                )
+        if type(workers) is not int or workers != 1:
+            raise ValueError("Generic source/sink callbacks require workers=1")
+        schedule = self.specialize(meta, tile_items)
+        result, report = schedule.execute_sources(
+            inputs, raise_mask, out=out, sink=sink, workers=workers, **budgets
         )
         return (result, report) if return_report else result

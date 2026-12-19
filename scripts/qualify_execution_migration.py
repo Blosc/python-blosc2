@@ -15,7 +15,6 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--package", type=Path, required=True)
-    parser.add_argument("--artifact", choices=("on", "off"), required=True)
     parser.add_argument("--test", action="append", default=[])
     parser.add_argument("--junit", type=Path)
     parser.add_argument("--capabilities", type=Path, help="Record backend/FP capabilities as JSON")
@@ -52,7 +51,6 @@ root = Path({str(package)!r})
 assert Path(blosc2.__file__).is_relative_to(root), blosc2.__file__
 assert Path(blosc2.blosc2_ext.__file__).is_relative_to(root), blosc2.blosc2_ext.__file__
 assert blosc2.blosc2_ext._b2nd_exec_available()
-assert blosc2.blosc2_ext.menudet_legacy_adapter_available() is {args.artifact == "on"!r}
 print("Python package:", blosc2.__file__, flush=True)
 print("Native module:", blosc2.blosc2_ext.__file__, flush=True)
 import json, platform
@@ -64,7 +62,6 @@ capabilities = {{
     "platform": sys.platform,
     "machine": platform.machine(),
     "python": platform.python_version(),
-    "artifact_adapter": blosc2.blosc2_ext.menudet_legacy_adapter_available(),
     "wasm": blosc2.IS_WASM,
     "has_jit": bool(probe.info().get("has_jit")),
     "fp_observed": bool(probe_report.get("fp_supported")),

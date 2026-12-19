@@ -5,15 +5,9 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import admitted_tasks
+from conftest import admitted_tasks, requires_parallel_threads
 
-pytestmark = pytest.mark.skipif(blosc2.IS_WASM, reason="Native graph JIT is unavailable on WASM")
-
-
-@pytest.fixture(autouse=True)
-def output_runtime(native_graph_runtime):
-    if not getattr(blosc2.blosc2_ext, "native_graph_output_available", lambda: False)():
-        pytest.skip("Requires native destination descriptors")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 @pytest.mark.parametrize("jit", [False, True])
@@ -82,44 +76,11 @@ def test_native_host_executor_partitions_strided_output(jit):
     np.testing.assert_array_equal(storage[::2], -999)
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
-def test_native_executor_joins_on_submission_failure(monkeypatch):
-    import blosc2.resident_execution as resident
-
-    monkeypatch.setattr(blosc2.blosc2_ext, "native_graph_executor_available", lambda: False, raising=False)
-    pool = resident.resident_pool()
-    futures = []
-
-    class FailingPool:
-        def submit(self, *args):
-            if futures:
-                raise ArithmeticError("submission failed")
-            future = pool.submit(*args)
-            futures.append(future)
-            return future
-
-    monkeypatch.setattr(resident, "resident_pool", FailingPool)
-    x = np.arange(600_003.0)
-    plan = NativeGraph.from_expression("x + 1", {"x": x.dtype})
-    schedule = plan.specialize({"x": (x.dtype, x.shape)})
-    with pytest.raises(ArithmeticError, match="submission failed"):
-        schedule.execute({"x": x}, workers=4)
-    assert futures
-    assert all(future.done() for future in futures)
-
-
+@requires_parallel_threads
 @pytest.mark.parametrize("jit", [False, True])
-def test_native_executor_reuses_schedule_concurrently(monkeypatch, jit):
+def test_native_executor_reuses_schedule_concurrently(jit):
     from concurrent.futures import ThreadPoolExecutor
 
-    available = getattr(blosc2.blosc2_ext, "native_graph_executor_available", lambda: False)
-    if not available():
-        pytest.skip("Requires a native host executor")
-
-    def forbidden():
-        pytest.fail("Native tasks entered the Python executor")
-
-    monkeypatch.setattr("blosc2.resident_execution.resident_pool", forbidden)
     x = np.arange(600_003.0)
     plan = NativeGraph.from_expression("x + 1", {"x": x.dtype}, jit=jit)
     schedule = plan.specialize({"x": (x.dtype, x.shape)})

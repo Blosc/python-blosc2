@@ -68,38 +68,27 @@ cdef extern from "<stdint.h>":
     ctypedef unsigned int   uint32_t
     ctypedef unsigned long long uint64_t
 
-ctypedef fused T:
-    float
-    double
-    int32_t
-    int64_t
-
-
 cdef extern from "<stdio.h>":
     int printf(const char *format, ...) nogil
 
-cdef extern from "matmul_kernels.h":
-    ctypedef enum b2_matmul_backend:
+cdef extern from "b2nd_matmul.h":
+    ctypedef enum b2nd_matmul_backend:
         B2_MATMUL_BACKEND_AUTO
         B2_MATMUL_BACKEND_NAIVE
         B2_MATMUL_BACKEND_ACCELERATE
         B2_MATMUL_BACKEND_CBLAS
 
-    int b2_has_accelerate() nogil
-    int b2_has_cblas() nogil
-    void b2_clear_cblas_candidates()
-    int b2_add_cblas_candidate(const char *path)
-    int b2_init_cblas()
-    void b2_set_matmul_backend(int backend) nogil
-    int b2_get_matmul_backend() nogil
-    int b2_get_selected_matmul_backend() nogil
-    const char *b2_get_matmul_backend_name() nogil
-    const char *b2_get_selected_matmul_backend_name() nogil
-    const char *b2_get_loaded_cblas_path() nogil
-    int b2_gemm_accelerate_f32(const float *a, const float *b, float *c, int m, int k, int n) nogil
-    int b2_gemm_accelerate_f64(const double *a, const double *b, double *c, int m, int k, int n) nogil
-    int b2_gemm_cblas_f32(const float *a, const float *b, float *c, int m, int k, int n) nogil
-    int b2_gemm_cblas_f64(const double *a, const double *b, double *c, int m, int k, int n) nogil
+    int b2nd_has_accelerate() nogil
+    int b2nd_has_cblas() nogil
+    void b2nd_clear_cblas_candidates()
+    int b2nd_add_cblas_candidate(const char *path)
+    int b2nd_init_cblas()
+    void b2nd_set_matmul_backend(int backend) nogil
+    int b2nd_get_matmul_backend() nogil
+    int b2nd_get_selected_matmul_backend() nogil
+    const char *b2nd_get_matmul_backend_name() nogil
+    const char *b2nd_get_selected_matmul_backend_name() nogil
+    const char *b2nd_get_loaded_cblas_path() nogil
 
 
 def _discover_matmul_cblas_candidates():
@@ -160,11 +149,11 @@ def _discover_matmul_cblas_candidates():
 def _configure_matmul_cblas_backend():
     cdef bytes path_bytes
 
-    b2_clear_cblas_candidates()
+    b2nd_clear_cblas_candidates()
     for path in _discover_matmul_cblas_candidates():
         path_bytes = os.fsencode(path)
-        b2_add_cblas_candidate(path_bytes)
-    b2_init_cblas()
+        b2nd_add_cblas_candidate(path_bytes)
+    b2nd_init_cblas()
 
 
 _configure_matmul_cblas_backend()
@@ -739,22 +728,6 @@ cdef extern from "miniexpr.h":
         void *context
         size_t itemsize
 
-    ctypedef struct me_expr:
-        int type
-        double value
-        const double *bound
-        const void *function
-        void *output
-        int nitems
-        me_dtype dtype
-        me_dtype input_dtype
-        void *bytecode
-        int ncode
-        void *parameters[1]
-
-    int me_compile(const char *expression, const me_variable *variables,
-                   int var_count, me_dtype dtype, int *error, me_expr **out)
-
     ctypedef struct me_jit_options:
         const char *compiler
         const char *cflags
@@ -762,61 +735,6 @@ cdef extern from "miniexpr.h":
         int trace
         int compiler_output
         const char *math_backend
-
-    int me_compile_nd_jit_options(const char *expression, const me_variable *variables,
-        int var_count, me_dtype dtype, int ndims, const int64_t *shape,
-        const int32_t *chunkshape, const int32_t *blockshape, int jit_mode,
-        const me_jit_options *options, int *error, me_expr **out)
-
-    int me_compile_nd_jit(const char *expression, const me_variable *variables,
-                          int var_count, me_dtype dtype, int ndims,
-                          const int64_t *shape, const int32_t *chunkshape,
-                          const int32_t *blockshape, int jit_mode,
-                          int *error, me_expr **out)
-
-    ctypedef enum me_compile_status:
-        ME_COMPILE_SUCCESS
-        ME_COMPILE_ERR_OOM
-        ME_COMPILE_ERR_PARSE
-        ME_COMPILE_ERR_INVALID_ARG
-        ME_COMPILE_ERR_REDUCTION_INVALID
-        ME_COMPILE_ERR_VAR_MIXED
-        ME_COMPILE_ERR_VAR_UNSPECIFIED
-        ME_COMPILE_ERR_INVALID_ARG_TYPE
-        ME_COMPILE_ERR_MIXED_TYPE_NESTED
-
-    ctypedef enum me_simd_ulp_mode:
-        ME_SIMD_ULP_DEFAULT
-        ME_SIMD_ULP_1
-        ME_SIMD_ULP_3_5
-
-    ctypedef enum me_jit_mode:
-        ME_JIT_DEFAULT
-        ME_JIT_ON
-        ME_JIT_OFF
-
-    ctypedef struct me_eval_params:
-        c_bool disable_simd
-        me_simd_ulp_mode simd_ulp_mode
-        me_jit_mode jit_mode
-
-    int me_eval(const me_expr *expr, const void **vars_block,
-                int n_vars, void *output_block, int chunk_nitems,
-                const me_eval_params *params) nogil
-
-    int me_eval_nd(const me_expr *expr, const void **vars_block,
-                   int n_vars, void *output_block, int block_nitems,
-                   int64_t nchunk, int64_t nblock, const me_eval_params *params) nogil
-
-    int me_nd_valid_nitems(const me_expr *expr, int64_t nchunk, int64_t nblock, int64_t *valid_nitems) nogil
-
-    me_dtype me_get_dtype(const me_expr *expr) nogil
-    size_t me_get_itemsize(const me_expr *expr) nogil
-
-    void me_print(const me_expr *n) nogil
-    void me_free(me_expr *n) nogil
-
-    bint me_expr_has_jit_kernel(const me_expr *expr) nogil
 
     ctypedef int (*me_wasm_jit_instantiate_helper)(
         const unsigned char *wasm_bytes,
@@ -830,14 +748,6 @@ cdef extern from "miniexpr.h":
 
 cdef extern from "miniexpr_numpy.h":
     me_dtype me_dtype_from_numpy(int numpy_type_num)
-
-cdef extern from "pythread.h":
-    ctypedef void* PyThread_type_lock
-    PyThread_type_lock PyThread_allocate_lock() nogil
-    int PyThread_acquire_lock(PyThread_type_lock lock, int waitflag) nogil
-    void PyThread_release_lock(PyThread_type_lock lock) nogil
-    void PyThread_free_lock(PyThread_type_lock lock) nogil
-
 
 ctypedef struct user_filters_udata:
     char* py_func
@@ -860,55 +770,6 @@ ctypedef struct udf_udata:
     b2nd_array_t *array
     int64_t chunks_in_array[B2ND_MAX_DIM]
     int64_t blocks_in_chunk[B2ND_MAX_DIM]
-
-ctypedef enum:
-    ME_CACHE_EMPTY
-    ME_CACHE_LOADING
-    ME_CACHE_READY
-    ME_CACHE_ERROR
-
-ctypedef struct me_input_cache_s:
-    uint8_t* data
-    int64_t nchunk
-    int state
-    PyThread_type_lock state_lock
-    PyThread_type_lock ready_lock
-
-ctypedef struct me_worker_s:
-    void** input_buffers
-    void** owned_buffers
-    int32_t* owned_capacities
-    blosc2_context** decoders
-    const char* error  # first error of aux_miniexpr() in this worker, see _raise_miniexpr_error()
-
-ctypedef struct me_udata:
-    b2nd_array_t** inputs
-    uint8_t** np_data          # per-input raw base pointer; NULL entry = b2nd input
-    int32_t* np_typesizes      # per-input itemsize; valid where np_data[i] != NULL
-    me_input_cache_s* input_chunk_caches
-    int ninputs
-    me_eval_params* eval_params
-    b2nd_array_t* array
-    void* aux_reduc_ptr
-    int64_t chunks_in_array[B2ND_MAX_DIM]
-    int64_t blocks_in_chunk[B2ND_MAX_DIM]
-    me_expr* miniexpr_handle
-    void* formula_grid_handle
-    # Optional candidate-block bitmap (1-D arrays only).  When non-NULL, blocks
-    # whose byte is 0 are skipped: the prefilter writes a zero (false) output
-    # and returns without decompressing inputs or running miniexpr.  Indexed by
-    # the global block number ``nchunk * blocks_in_chunk[0] + nblock``.  NULL
-    # means "evaluate every block" (the default, fully inert).
-    const uint8_t* candidate_blocks
-    int64_t candidate_blocks_len
-    me_worker_s workers[256]
-
-ctypedef struct mm_udata:
-    b2nd_array_t** inputs
-    b2nd_array_t* array
-    int64_t chunks_strides[3][B2ND_MAX_DIM]
-    int64_t blocks_strides[3][B2ND_MAX_DIM]
-    int64_t el_strides[3][B2ND_MAX_DIM]
 
 MAX_TYPESIZE = BLOSC2_MAXTYPESIZE
 MAX_BUFFERSIZE = BLOSC2_MAX_BUFFERSIZE
@@ -1168,39 +1029,10 @@ cdef extern from "dsl_artifact_bridge.h":
         int line
         int column
         char message[256]
-    int b2_artifact_available()
-    int b2_core_prepare_available()
     int b2_formula_describe(const char *, const me_input_spec *, size_t, me_dtype *, size_t *)
-    int b2_formula_grid_prepare(const char *, const me_variable *, int, me_dtype, size_t,
-                               int, const int64_t *, const int32_t *, const int32_t *, void **)
-    void b2_formula_grid_free(void *) noexcept nogil
-    int b2_formula_grid_valid(const void *, int64_t, int64_t, int64_t *) noexcept nogil
-    int b2_formula_grid_eval(const void *, const void **, size_t, int64_t, int64_t, void *) noexcept nogil
-    int b2_artifact_prepare_source(const char *, const char *, const me_signature *,
-                                  int, const me_jit_options *, void **, b2_artifact_error *) nogil
-    int b2_artifact_load(const char *, size_t, int, void **, b2_artifact_error *) nogil
-    int b2_artifact_load_options(const char *, size_t, int, const me_jit_options *, void **, b2_artifact_error *) nogil
-    int b2_artifact_load_inferred(const char *, size_t, int, const me_jit_options *, void **, b2_artifact_error *) nogil
-    int b2_artifact_load_inferred_available()
-    int b2_artifact_options_available()
-    int b2_artifact_eval(const void *, const b2_artifact_input *, int, void *, size_t,
-                        b2_artifact_error *) nogil
-    void b2_artifact_free(void *) noexcept nogil
-    const char *b2_artifact_source(const void *)
-    const char *b2_artifact_entry(const void *)
-    int b2_artifact_ninputs(const void *)
-    const char *b2_artifact_name(const void *, int)
-    me_dtype b2_artifact_dtype(const void *, int)
-    me_dtype b2_artifact_output(const void *) noexcept nogil
-    me_dtype b2_artifact_inferred(const void *)
     ctypedef struct b2_artifact_fp_status:
         unsigned flags
         unsigned supported
-    int b2_artifact_eval_status(const void *, const b2_artifact_buffer *, int, void *,
-                               const b2_artifact_descriptor *, unsigned, b2_artifact_fp_status *, b2_artifact_error *) nogil
-    int b2_artifact_jit(const void *)
-    int b2_artifact_auto_jit_mode()
-    const char *b2_artifact_execution_kind(const void *)
     ctypedef struct b2_artifact_buffer:
         const char *name
         me_dtype dtype
@@ -1218,17 +1050,6 @@ cdef extern from "dsl_artifact_bridge.h":
         const int64_t *logical_shape
         const int64_t *block_origin
         const int64_t *block_extent
-    int b2_artifact_descriptor_available()
-    int b2_artifact_cardinality(const void *)
-    size_t b2_artifact_width(const void *, int)
-    int b2_artifact_rank(const void *)
-    int b2_artifact_partitionable(const void *)
-    const char *b2_artifact_version(const void *)
-    const char *b2_artifact_math(const void *)
-    const char *b2_artifact_math_ulp(const void *)
-    const char *b2_artifact_fp(const void *)
-    int b2_artifact_eval_ex(const void *, const b2_artifact_buffer *, int, void *,
-                          const b2_artifact_descriptor *, b2_artifact_error *) nogil
     void b2_core_kernel_free(void *) noexcept nogil
     int b2_core_kernel_prepare(const char *, const char *, const char *, const me_signature *,
                                int, unsigned, const me_jit_options *, int, void **, b2_artifact_error *) nogil
@@ -1255,1318 +1076,64 @@ cdef extern from "dsl_artifact_bridge.h":
     int b2_core_kernel_eval(const void *, const b2_artifact_input *, int, void *, size_t,
                             b2_artifact_error *) nogil
 
-cdef extern from "dsl_array_bridge.h":
-    ctypedef struct b2_array_view:
-        const char *name
-        me_dtype dtype
-        const void *base
-        size_t capacity
-        size_t offset
-        int rank
-        int64_t shape[16]
-        int64_t strides[16]
-        unsigned byte_order
-    ctypedef struct b2_array_options:
-        unsigned version
-        int reduction
-        int naxes
-        int axes[16]
-        bint keepdims
-        me_dtype accumulator
-        const void *initial
-        size_t tile_items
-        const b2_array_view *where
-    ctypedef struct b2_array_report:
-        size_t temporary_bytes
-        size_t gathered_bytes
-        size_t zero_copy_tiles
-        size_t evaluated_tiles
-        unsigned fp_flags
-        unsigned fp_supported
-    int b2_array_shape(const void *, int, const int64_t *, const b2_array_options *, int *, int64_t *, me_dtype *, b2_artifact_error *) nogil
-    int b2_array_eval(const void *, const b2_array_view *, int, int, const int64_t *, const b2_array_options *, void *, size_t, b2_array_report *, b2_artifact_error *) nogil
-    ctypedef int (*b2_array_reader)(void *, const size_t *, size_t, void *, size_t) noexcept nogil
-    ctypedef struct b2_array_source:
-        b2_array_view view
-        b2_array_reader read
-        void *owner
-    int b2_array_sources_available()
-    int b2_array_eval_sources(const void *, const b2_array_source *, int, int, const int64_t *, const b2_array_options *, void *, size_t, b2_array_report *, b2_artifact_error *) nogil
-
-
-cdef extern from "block_reductions.h":
-    enum:
-        B2_REDUCE_NONE
-        B2_REDUCE_SUM
-        B2_REDUCE_PROD
-        B2_REDUCE_MIN
-        B2_REDUCE_MAX
-        B2_REDUCE_ANY
-        B2_REDUCE_ALL
-        B2_REDUCE_NATIVE_MIN
-        B2_REDUCE_NATIVE_MAX
-        B2_REDUCE_MOMENTS
-        B2_RT_BOOL
-        B2_RT_I8
-        B2_RT_I16
-        B2_RT_I32
-        B2_RT_I64
-        B2_RT_U8
-        B2_RT_U16
-        B2_RT_U32
-        B2_RT_U64
-        B2_RT_F32
-        B2_RT_F64
-    int b2_block_reduce(int op, int src, int acc, const void *data, int64_t n, void *slot) noexcept nogil
-    int b2_block_reduce_supported(int op, int src, int acc) noexcept nogil
-    int b2_shared_reduction_rules_available() noexcept nogil
-    int b2_moments_available() noexcept nogil
-    int b2_moments_combine(const double *, int64_t, double, int, double *) noexcept nogil
-    int b2_moments_merge_chunk(double *, const double *, int64_t) noexcept nogil
-    int b2_argextrema(int, const void *, int64_t, int64_t, int, void *, int64_t *) noexcept nogil
-    int b2_argextrema_combine(int, const void *, const int64_t *, int64_t, int, int64_t *) noexcept nogil
-
-
-cdef int _menudet_reduce_type_code(dtype_obj) noexcept:
-    dtype = np.dtype(dtype_obj)
-    if not dtype.isnative:
-        return -1
-    if dtype == np.bool_:
-        return B2_RT_BOOL
-    if dtype == np.int8:
-        return B2_RT_I8
-    if dtype == np.int16:
-        return B2_RT_I16
-    if dtype == np.int32:
-        return B2_RT_I32
-    if dtype == np.int64:
-        return B2_RT_I64
-    if dtype == np.uint8:
-        return B2_RT_U8
-    if dtype == np.uint16:
-        return B2_RT_U16
-    if dtype == np.uint32:
-        return B2_RT_U32
-    if dtype == np.uint64:
-        return B2_RT_U64
-    if dtype == np.float32:
-        return B2_RT_F32
-    if dtype == np.float64:
-        return B2_RT_F64
-    return -1
-
-
-cdef int _menudet_reduce_op_code(op) noexcept:
-    if op == "moments":
-        return B2_REDUCE_MOMENTS
-    if op == "native_min":
-        return B2_REDUCE_NATIVE_MIN
-    if op == "native_max":
-        return B2_REDUCE_NATIVE_MAX
-    if op == "sum":
-        return B2_REDUCE_SUM
-    if op == "prod":
-        return B2_REDUCE_PROD
-    if op == "min":
-        return B2_REDUCE_MIN
-    if op == "max":
-        return B2_REDUCE_MAX
-    if op == "any":
-        return B2_REDUCE_ANY
-    if op == "all":
-        return B2_REDUCE_ALL
-    return B2_REDUCE_NONE
-
-
-cdef struct menudet_prefilter_worker:
-    void *edge_output
-    b2_artifact_buffer *bindings
-    blosc2_context **decoders
-    int status
-    int64_t error_block
-    b2_artifact_error error
-    unsigned fp_flags
-    unsigned fp_supported
-    size_t evaluated_blocks
-    size_t output_zero_fill_bytes
-
-
-cdef extern from "pairwise_sum_bridge.h":
-    ctypedef struct b2_fp_env:
-        pass
-    int b2_fp_hold(b2_fp_env *) noexcept nogil
-    int b2_fp_restore(const b2_fp_env *) noexcept nogil
-    int b2_pairwise_available() noexcept nogil
-    unsigned b2_pairwise_flags() noexcept nogil
-    void b2_pairwise_clear_flags() noexcept nogil
-
-
-def menudet_pairwise_sum_available():
-    return bool(b2_pairwise_available())
-
-
-cdef struct menudet_prefilter_state:
-    const void *artifact
-    bint is_core
-    int ndim
-    int grid_ndim
-    bint diagonal_enabled
-    int64_t diagonal
-    int64_t shape[16]
-    int64_t chunkshape[16]
-    int64_t blockshape[16]
-    int64_t chunkgrid[16]
-    int64_t blockgrid[16]
-    uint8_t *numpy_output
-    uint8_t *reduction_output
-    int reduction_op
-    int reduction_src_type
-    int reduction_acc_type
-    int reduction_acc_itemsize
-    bint identity_map
-    int64_t *arg_indices
-    const uint8_t *candidate_blocks
-    int64_t candidate_blocks_len
-    const uint8_t *numpy_inputs[128]
-    b2nd_array_t *inputs[128]
-    b2_artifact_buffer signature[128]
-    uint8_t *chunks[128]
-    int chunk_bytes[128]
-    c_bool chunk_owned[128]
-    int ninputs
-    int nworkers
-    menudet_prefilter_worker *workers
-    int64_t size
-    int64_t chunk_items
-    int64_t block_items
-    bint resident
-    int64_t resident_origin
-    int64_t resident_chunk_items
-    int status
-    int64_t error_block
-    b2_artifact_error error
-    unsigned fp_flags
-    unsigned fp_supported
-    size_t evaluated_blocks
-    size_t output_zero_fill_bytes
-
-
-cdef void menudet_prefilter_merge(menudet_prefilter_state *state) noexcept:
-    """Merge worker-local status only after synchronous compression has joined."""
-    cdef menudet_prefilter_worker *worker
-    cdef int tid
-    state.fp_flags = 0
-    state.fp_supported = 1
-    state.evaluated_blocks = 0
-    state.output_zero_fill_bytes = 0
-    for tid in range(state.nworkers):
-        worker = &state.workers[tid]
-        if worker.status and (not state.status or worker.error_block < state.error_block):
-            state.status = worker.status
-            state.error = worker.error
-            state.error_block = worker.error_block
-        state.fp_flags |= worker.fp_flags
-        state.fp_supported &= worker.fp_supported
-        state.evaluated_blocks += worker.evaluated_blocks
-        state.output_zero_fill_bytes += worker.output_zero_fill_bytes
-
-
-cdef extern from "fenv.h":
-    ctypedef struct fenv_t:
-        pass
-    int feholdexcept(fenv_t *) noexcept nogil
-    int fesetenv(const fenv_t *) noexcept nogil
-
-
-@cython.cdivision(True)  # see aux_miniexpr()
-cdef int menudet_menudet_prefilter(blosc2_prefilter_params *params) noexcept nogil:
-    cdef menudet_prefilter_state *state = <menudet_prefilter_state *>params.user_data
-    cdef menudet_prefilter_worker *worker = &state.workers[params.tid]
-    cdef b2_artifact_descriptor descriptor
-    cdef b2_artifact_error error
-    cdef b2_artifact_fp_status fp
-    cdef blosc2_dparams dparams
-    cdef int i, rc = 0, read_status
-    cdef int32_t block_bytes
-    cdef int64_t origin = ((state.resident_origin if state.resident else params.nchunk * state.chunk_items)
-                           + params.nblock * state.block_items)
-    cdef int64_t count = min(state.block_items, state.size - origin)
-    cdef int64_t block_id = origin // state.block_items
-    cdef int64_t logical_shape = state.size
-    cdef int64_t block_origin = origin
-    cdef int64_t block_extent = count
-    cdef size_t written_bytes = max(count, 0) * params.output_typesize
-    cdef void *destination = params.output
-    cdef b2_fp_env environment
-    cdef int d
-    cdef int64_t chunk_index, block_index, lane, offset, physical, stride, relative
-    cdef int64_t origins[16]
-    cdef int64_t extents[16]
-    cdef bint edge = False
-    if state.resident:
-        # Disposable chunks carry no numerical payload, so physical scheduling
-        # blocks may visit logical spans in striped order. Spread first-touch
-        # writes across the allocation instead of faulting adjacent VM pages
-        # concurrently on every worker (particularly expensive on macOS).
-        physical = params.nblock
-        block_index = (state.resident_chunk_items + state.block_items - 1) // state.block_items
-        stride = physical % state.nworkers
-        relative = physical // state.nworkers
-        offset = (stride * (block_index // state.nworkers)
-                  + min(stride, block_index % state.nworkers) + relative)
-        origin = state.resident_origin + offset * state.block_items
-        count = min(state.block_items, state.resident_chunk_items - offset * state.block_items,
-                    state.size - origin)
-        block_id = origin // state.block_items
-        block_origin = origin
-        block_extent = count
-        written_bytes = max(count, 0) * params.output_typesize
-    if state.grid_ndim > 1:
-        chunk_index = params.nchunk
-        block_index = params.nblock
-        count = 1
-        block_id = params.nchunk * (state.chunk_items // state.block_items) + params.nblock
-        for d in range(state.grid_ndim - 1, -1, -1):
-            origins[d] = (chunk_index % state.chunkgrid[d]) * state.chunkshape[d]
-            chunk_index //= state.chunkgrid[d]
-            relative = (block_index % state.blockgrid[d]) * state.blockshape[d]
-            origins[d] += relative
-            block_index //= state.blockgrid[d]
-            extents[d] = max(0, min(state.blockshape[d], state.shape[d] - origins[d],
-                                    state.chunkshape[d] - relative))
-            count *= extents[d]
-            edge |= extents[d] != state.blockshape[d]
-        if edge:
-            memset(params.output, 0, params.output_size)
-            worker.output_zero_fill_bytes += params.output_size
-        if not count:
-            return 0
-        # An eye constructor owns this scheduling hint: blocks outside its
-        # diagonal contain only zeros and need no artifact evaluation.
-        if state.diagonal_enabled and (state.diagonal < origins[1] - origins[0] - extents[0] + 1
-                or state.diagonal > origins[1] + extents[1] - 1 - origins[0]):
-            if not edge:
-                memset(params.output, 0, params.output_size)
-                worker.output_zero_fill_bytes += params.output_size
-            return 0
-        destination = params.output
-        if edge:
-            if worker.edge_output == NULL:
-                worker.edge_output = malloc(state.block_items * params.output_typesize)
-            if worker.edge_output == NULL:
-                worker.status = -6
-                worker.error_block = block_id
-                strcpy(worker.error.message, "Cannot allocate Menudet prefilter edge output")
-                return -1
-            destination = worker.edge_output
-        memset(&descriptor, 0, sizeof(descriptor))
-        memset(&error, 0, sizeof(error))
-        memset(&fp, 0, sizeof(fp))
-        descriptor.struct_size = sizeof(descriptor)
-        descriptor.version = 1
-        descriptor.nitems = count
-        descriptor.output_capacity = count * params.output_typesize
-        descriptor.ndim = state.ndim
-        if state.ndim:
-            descriptor.logical_shape = state.shape
-            descriptor.block_origin = origins
-            descriptor.block_extent = extents
-        if b2_fp_hold(&environment):
-            worker.status = -5
-            strcpy(worker.error.message, "Cannot isolate Menudet prefilter floating environment")
-            return -1
-        if state.is_core:
-            rc = b2_core_kernel_eval_status(state.artifact, NULL, 0, destination, &descriptor, 0, &fp, &error)
-        else:
-            rc = b2_artifact_eval_status(state.artifact, NULL, 0, destination, &descriptor, 0, &fp, &error)
-        if b2_fp_restore(&environment):
-            rc = -5
-            strcpy(error.message, "Cannot restore Menudet prefilter floating environment")
-        if rc:
-            worker.status = rc
-            worker.error = error
-            worker.error_block = block_id
-            memset(params.output, 0, params.output_size)
-            return -1
-        if edge:
-            for lane in range(count):
-                offset = lane
-                physical = 0
-                stride = 1
-                for d in range(state.grid_ndim - 1, -1, -1):
-                    relative = offset % extents[d]
-                    offset //= extents[d]
-                    physical += relative * stride
-                    stride *= state.blockshape[d]
-                memcpy(params.output + physical * params.output_typesize,
-                       <uint8_t *>destination + lane * params.output_typesize, params.output_typesize)
-        worker.fp_flags |= fp.flags
-        worker.fp_supported &= fp.supported
-        worker.evaluated_blocks += 1
-        return 0
-    memset(&error, 0, sizeof(error))
-    memset(&fp, 0, sizeof(fp))
-    if (state.numpy_output != NULL or state.reduction_output != NULL) and count <= 0:
-        return 1
-    # Elementwise evaluation overwrites all live lanes. Only padded lanes in
-    # the final physical chunk must be cleared before storing/compressing them.
-    if state.numpy_output != NULL:
-        destination = state.numpy_output + origin * params.output_typesize
-    elif state.reduction_output != NULL:
-        destination = params.output
-    elif written_bytes < <size_t>params.output_size:
-        memset(params.output + written_bytes, 0, params.output_size - written_bytes)
-        worker.output_zero_fill_bytes += params.output_size - written_bytes
-    if count <= 0:
-        return 0
-    if (state.candidate_blocks != NULL and block_id < state.candidate_blocks_len
-            and state.candidate_blocks[block_id] == 0):
-        if state.numpy_output != NULL:
-            memset(destination, 0, written_bytes)
-            worker.output_zero_fill_bytes += written_bytes
-            return 1
-        # The padding tail was already cleared above; only live lanes remain.
-        memset(params.output, 0, written_bytes)
-        worker.output_zero_fill_bytes += written_bytes
-        return 0
-    if b2_fp_hold(&environment):
-        if params.output_size:
-            memset(params.output, 0, params.output_size)
-        if worker.status == 0 or block_id < worker.error_block:
-            worker.status = -5
-            worker.error_block = block_id
-            strcpy(worker.error.message, "Cannot isolate Menudet prefilter floating environment")
-        return -1
-    for i in range(state.ninputs):
-        if state.numpy_inputs[i] != NULL:
-            worker.bindings[i].data = state.numpy_inputs[i] + origin * worker.bindings[i].itemsize
-            worker.bindings[i].capacity = count * worker.bindings[i].itemsize
-            continue
-        block_bytes = state.block_items * worker.bindings[i].itemsize
-        # Allocate lazily: small chunks may use only a subset of the configured
-        # compression workers. Each active worker reuses these across chunks.
-        if worker.bindings[i].data == NULL:
-            worker.bindings[i].data = malloc(block_bytes)
-            if worker.bindings[i].data == NULL:
-                rc = -6
-                strcpy(error.message, "Cannot allocate Menudet prefilter input block")
-                break
-        if worker.decoders[i] == NULL:
-            dparams = state.inputs[i].sc.storage.dparams[0]
-            dparams.nthreads = 1
-            dparams.schunk = state.inputs[i].sc
-            dparams.typesize = state.inputs[i].sc.typesize
-            worker.decoders[i] = blosc2_create_dctx(dparams)
-            if worker.decoders[i] == NULL:
-                rc = -6
-                strcpy(error.message, "Cannot allocate Menudet prefilter decoder")
-                break
-        worker.bindings[i].capacity = count * worker.bindings[i].itemsize
-        read_status = blosc2_getitem_bytes_ctx(worker.decoders[i], state.chunks[i], state.chunk_bytes[i],
-            params.nblock * block_bytes, block_bytes, <void *>worker.bindings[i].data, block_bytes)
-        if read_status != block_bytes:
-            rc = -5
-            error.native_status = read_status
-            strcpy(error.message, "Menudet prefilter input decompression failed")
-            break
-    if not rc:
-        memset(&descriptor, 0, sizeof(descriptor))
-        descriptor.struct_size = sizeof(descriptor)
-        descriptor.version = 1
-        descriptor.nitems = count
-        descriptor.output_capacity = count * params.output_typesize
-        if state.ndim:
-            descriptor.ndim = 1
-            descriptor.logical_shape = &logical_shape
-            descriptor.block_origin = &block_origin
-            descriptor.block_extent = &block_extent
-        # Decoder/postfilter work must not contribute to numerical FP flags.
-        if state.reduction_output != NULL:
-            b2_pairwise_clear_flags()
-        if state.identity_map:
-            destination = <void *>worker.bindings[0].data
-            fp.supported = 1
-        else:
-            if state.is_core:
-                rc = b2_core_kernel_eval_status(state.artifact, worker.bindings, state.ninputs,
-                                                destination, &descriptor, 0, &fp, &error)
-            else:
-                rc = b2_artifact_eval_status(state.artifact, worker.bindings, state.ninputs,
-                                            destination, &descriptor, 0, &fp, &error)
-        if not rc and state.reduction_output != NULL:
-            if state.arg_indices != NULL:
-                rc = b2_argextrema(state.reduction_src_type, destination, count, origin,
-                                  state.reduction_op == B2_REDUCE_NATIVE_MIN,
-                                  state.reduction_output + block_id * state.reduction_acc_itemsize,
-                                  state.arg_indices + block_id)
-                if rc:
-                    strcpy(error.message, "Menudet prefilter index reduction failed")
-            elif b2_block_reduce(state.reduction_op, state.reduction_src_type, state.reduction_acc_type,
-                                destination, count,
-                                state.reduction_output + (
-                                    params.nblock if state.reduction_op == B2_REDUCE_MOMENTS else block_id
-                                ) * state.reduction_acc_itemsize):
-                rc = -4
-                strcpy(error.message, "Menudet prefilter block reduction failed")
-    if state.reduction_output != NULL:
-        fp.flags |= b2_pairwise_flags()
-    if b2_fp_restore(&environment):
-        rc = -5
-        strcpy(error.message, "Cannot restore Menudet prefilter floating environment")
-    if rc and (worker.status == 0 or block_id < worker.error_block):
-        worker.status = rc
-        worker.error = error
-        worker.error_block = block_id
-    if rc:
-        # Disposable prefilters do not propagate failures through C-Blosc2;
-        # return deterministic bytes until the caller raises worker status.
-        if params.output_size:
-            memset(params.output, 0, params.output_size)
-    if not rc:
-        worker.fp_flags |= fp.flags
-        worker.fp_supported &= fp.supported
-        worker.evaluated_blocks += 1
-    # External destinations need no filter/compressor work. With disposable
-    # output this return value skips filters; Blosc2 emits a tiny zero-run chunk.
-    return -1 if rc else (1 if (state.numpy_output != NULL or state.reduction_output != NULL) else 0)
-
-
-def menudet_prefilter_available():
-    return bool(b2_artifact_descriptor_available())
-
-
-def menudet_prefilter_row_slabs_available():
-    return bool(b2_artifact_descriptor_available())
-
-
-def menudet_prefilter_flat_chunks_available():
-    """Flat C-order block/chunk geometry has been qualified for typed prefilters."""
-    return bool(b2_artifact_descriptor_available())
-
-
-def menudet_prefilter_reductions_available():
-    """Per-block scalar reductions and candidate-block pruning in Menudet prefilters."""
-    return bool(b2_artifact_descriptor_available())
-
-
-def menudet_shared_reduction_rules_available():
-    """Extrema rules come from miniexpr's shared direct-input reducer."""
-    return bool(b2_shared_reduction_rules_available())
-
-
-def menudet_moments_available():
-    return bool(b2_moments_available())
-
-
-def menudet_combine_moments(np.ndarray partials, double ddof=0, bint stddev=False, dtype="float64"):
-    """Finalize native count/origin/offset/M2 slots without leaking floating flags."""
-    cdef double result
-    cdef int rc
-    cdef unsigned flags = 0
-    cdef fenv_t environment
-    cdef int output_type = _menudet_reduce_type_code(dtype)
-    cdef np.ndarray output
-    if (not b2_moments_available() or partials.ndim != 1 or not partials.size
-            or partials.size % 4 or partials.dtype != np.dtype("float64")
-            or output_type not in (B2_RT_F32, B2_RT_F64)
-            or not partials.flags.c_contiguous or not partials.flags.aligned):
-        raise ValueError("Invalid native moments partials")
-    output = np.empty((), dtype=dtype)
-    with nogil:
-        rc = feholdexcept(&environment)
-        if rc == 0:
-            rc = b2_moments_combine(<const double *>partials.data, partials.size // 4,
-                                    ddof, stddev, &result)
-            if rc == 0:
-                # Capture narrowing overflow in the report, not a Python
-                # astype warning outside the isolated floating environment.
-                if output_type == B2_RT_F32:
-                    (<float *>output.data)[0] = <float>result
-                else:
-                    (<double *>output.data)[0] = result
-            flags = b2_pairwise_flags()
-            if fesetenv(&environment):
-                rc = -1
-    if rc:
-        raise RuntimeError("Cannot merge native moments partials")
-    return output, flags
-
-
-def menudet_combine_argextrema(np.ndarray values, np.ndarray indices, bint minimum):
-    """Merge value/index partials through the native first-occurrence rule."""
-    cdef int src = _menudet_reduce_type_code(values.dtype)
-    cdef int64_t index = -1
-    cdef int rc
-    cdef unsigned flags = 0
-    cdef fenv_t environment
-    if (not b2_shared_reduction_rules_available() or src < 0 or values.ndim != 1
-            or not values.size or indices.ndim != 1 or indices.shape[0] != values.size
-            or indices.dtype != np.dtype("int64")
-            or not values.flags.c_contiguous or not indices.flags.c_contiguous
-            or not values.flags.aligned or not indices.flags.aligned):
-        raise ValueError("Invalid native index reduction partials")
-    with nogil:
-        rc = feholdexcept(&environment)
-        if rc == 0:
-            rc = b2_argextrema_combine(src, values.data, <const int64_t *>indices.data,
-                                      values.size, minimum, &index)
-            flags = b2_pairwise_flags()
-            if fesetenv(&environment):
-                rc = -1
-    if rc:
-        raise RuntimeError("Cannot merge native index reduction partials")
-    return np.asarray(index, dtype=np.int64), flags
-
 
 def menudet_resident_available():
-    return bool(b2_artifact_descriptor_available())
-
-
-def menudet_resident_prefilter_available():
-    return bool(b2_artifact_descriptor_available()) and not blosc2.IS_WASM
+    return bool(b2nd_exec_available())
 
 
 def native_array_sources_available():
-    return bool(b2_array_sources_available() or b2_exec_available())
-
-
-cdef int storage_reader_callback(void *opaque, const size_t *indices, size_t count,
-                                void *destination, size_t capacity) noexcept with gil:
-    cdef object state = <object>opaque
-    cdef np.npy_intp dimensions[1]
-    cdef np.ndarray requested, values
-    try:
-        dimensions[0] = count
-        requested = np.PyArray_SimpleNewFromData(1, dimensions, np.NPY_UINTP, <void *>indices)
-        # Exceptions/tracebacks may outlive the native invocation scratch.
-        requested = requested.copy()
-        requested.flags.writeable = False
-        values = np.ascontiguousarray(state.reader.read(requested), dtype=state.dtype)
-        if values.size != count or <size_t>values.nbytes != capacity:
-            raise ValueError("Storage reader returned an invalid value count")
-        memcpy(destination, np.PyArray_DATA(values), capacity)
-        state.max_items = max(state.max_items, count)
-        state.read_bytes += capacity
-        return 0
-    except BaseException as error:
-        state.error = error
-        return 1
-
-
-cdef struct graph_span_reader_state:
-    b2nd_array_t *array
-    blosc2_context *dctx
-    int64_t origin
-    int64_t extent
-    int64_t chunk_id
-    uint8_t *chunk
-    int chunk_bytes
-    c_bool needs_free
-    size_t maximum_items
-    size_t read_bytes
-
-
-cdef int graph_span_reader_callback(void *opaque, const size_t *indices, size_t count,
-                                     void *destination, size_t capacity) noexcept nogil:
-    """Invocation-owned decoder/chunk cache; no Python or full-array buffers."""
-    cdef graph_span_reader_state *state = <graph_span_reader_state *>opaque
-    cdef size_t i, done = 0, take
-    cdef int64_t first, chunk_id, offset
-    cdef int rc
-    cdef int32_t decoded, encoded, block_bytes, wanted
-    cdef int typesize = state.array.sc.typesize
-    if not count:
-        return 0
-    if typesize <= 0 or count > 2147483647 or count > capacity // typesize or capacity != count * typesize:
-        return 1
-    if indices[0] >= <size_t>state.extent or count > <size_t>state.extent - indices[0]:
-        return 1
-    for i in range(1, count):
-        if indices[i] != indices[0] + i:
-            return 1
-    first = state.origin + indices[0]
-    while done < count:
-        chunk_id = (first + done) // state.array.chunknitems
-        offset = (first + done) % state.array.chunknitems
-        take = min(count - done, <size_t>(state.array.chunknitems - offset))
-        if state.chunk == NULL or state.chunk_id != chunk_id:
-            if state.needs_free:
-                free(state.chunk)
-            state.chunk = NULL
-            state.needs_free = False
-            state.chunk_bytes = blosc2_schunk_get_lazychunk(state.array.sc, chunk_id,
-                                                         &state.chunk, &state.needs_free)
-            state.chunk_id = chunk_id
-            if state.chunk_bytes < 0 or state.chunk == NULL:
-                return 1
-        rc = blosc2_cbuffer_sizes(state.chunk, &decoded, &encoded, &block_bytes)
-        if rc < 0 or decoded < 0 or block_bytes <= 0 or block_bytes % typesize or offset + take > <size_t>(decoded // typesize):
-            return 1
-        # Keep each request inside one physical block. Besides avoiding the
-        # decoder's multi-block copy, this prevents an unaligned block-sized
-        # request from taking C-Blosc2's single-block destination shortcut on
-        # its second block and overwriting already-decoded leading values.
-        take = min(take, <size_t>(block_bytes // typesize - offset % (block_bytes // typesize)))
-        wanted = take * typesize
-        rc = blosc2_getitem_bytes_ctx(state.dctx, state.chunk, state.chunk_bytes,
-                                      offset * typesize, wanted,
-                                      <uint8_t *>destination + done * typesize, wanted)
-        if rc != wanted:
-            return 1
-        done += take
-    state.maximum_items = max(state.maximum_items, count)
-    state.read_bytes += capacity
-    return 0
-
-cdef object array_view_binding(np.ndarray array, b2_array_view *view):
-    cdef np.ndarray root
-    cdef object owner = array
-    cdef object base
-    cdef int i
-    # Follow ndarray/DummyArray owners; bounds are the allocation, never an
-    # as_strided view's possibly fictitious logical byte extent.
-    while getattr(owner, "base", None) is not None:
-        owner = owner.base
-    if not isinstance(owner, np.ndarray):
-        try:
-            owner = np.frombuffer(owner, dtype=np.uint8)
-        except (TypeError, ValueError, BufferError):
-            array = np.array(array, copy=True, order="K")
-            owner = array
-    elif not owner.flags.owndata:
-        array = np.array(array, copy=True, order="K")
-        owner = array
-    root = owner
-    if array.ndim > 16:
-        raise ValueError("Native logical arrays support at most 16 axes")
-    view.dtype = _me_dtype_from_numpy_dtype(array.dtype.newbyteorder('='))
-    view.base = np.PyArray_DATA(root)
-    view.capacity = root.nbytes
-    if <uintptr_t>np.PyArray_DATA(array) < <uintptr_t>view.base:
-        raise ValueError("Array offset precedes owning allocation")
-    view.offset = <uintptr_t>np.PyArray_DATA(array) - <uintptr_t>view.base
-    view.rank = array.ndim
-    for i in range(view.rank):
-        view.shape[i] = array.shape[i]
-        view.strides[i] = array.strides[i]
-    view.byte_order = 1 if array.dtype.byteorder == '<' else 2 if array.dtype.byteorder == '>' else 0
-    return array
-
-
-cdef extern from "dsl_graph_bridge.h":
-    ctypedef void (*b2_graph_task_fn)(void *, size_t) noexcept nogil
-    ctypedef int (*b2_graph_fork_join_fn)(void *, size_t, b2_graph_task_fn, void *) noexcept nogil
-    int b2_graph_native_executor_available()
-    int b2_graph_native_fork_join(void *, size_t, b2_graph_task_fn, void *) noexcept nogil
-    unsigned b2_graph_execution_capabilities(const void *) nogil
-    int b2_graph_execute_parallel_into(const void *, const b2_array_view *, int,
-        const b2_array_view *, unsigned, size_t, b2_graph_fork_join_fn, void *,
-        b2_graph_report *, b2_graph_error *) nogil
-    int b2_graph_output_available() nogil
-    int b2_graph_execute_into(const void *, const b2_array_view *, const b2_array_source *, int,
-                             const b2_array_view *, unsigned, b2_graph_report *, b2_graph_error *) nogil
-    ctypedef struct b2_graph_metadata:
-        const char *name
-        me_dtype dtype
-        int rank
-        int64_t shape[16]
-    ctypedef struct b2_graph_error:
-        int node
-        int stage
-        b2_artifact_error native
-    ctypedef struct b2_graph_report:
-        b2_array_report array
-        size_t stages
-        size_t jit_stages
-        size_t interpreter_stages
-        size_t tasks
-    int b2_graph_prepare(const char *, size_t, int, int, const char *, void **, b2_graph_error *) nogil
-    int b2_graph_prepare_text(const char *, size_t, const b2_graph_metadata *, int, int, int, const char *, void **, b2_graph_error *) nogil
-    int b2_graph_specialize(const void *, const b2_graph_metadata *, int, size_t, size_t, void **, b2_graph_error *) nogil
-    int b2_graph_execute(const void *, const b2_array_view *, int, void *, size_t, unsigned, b2_graph_report *, b2_graph_error *) nogil
-    int b2_graph_sources_available()
-    int b2_graph_execute_sources(const void *, const b2_array_source *, int, void *, size_t, unsigned, b2_graph_report *, b2_graph_error *) nogil
-    void b2_graph_free(void *)
-    void b2_graph_schedule_free(void *)
-    int b2_graph_ninputs(const void *)
-    const char *b2_graph_name(const void *, int)
-    me_dtype b2_graph_dtype(const void *, int)
-    me_dtype b2_graph_inferred(const void *)
-    int b2_graph_jit(const void *)
-    const char *b2_graph_reduction_op(const void *)
-    int b2_graph_reduction_axis_count(const void *)
-    int b2_graph_reduction_axis(const void *, int)
-    int b2_graph_reduction_keepdims(const void *)
-    int b2_graph_reduction_has_initial(const void *)
-    int b2_graph_reduction_has_where(const void *)
-    const char *b2_graph_json(const void *)
-    const char *b2_graph_map_json(const void *)
-    const void *b2_graph_map_artifact(const void *)
-    size_t b2_graph_stages(const void *)
-    size_t b2_graph_intermediate(const void *)
-    size_t b2_graph_plan_bytes(const void *)
-    size_t b2_graph_schedule_bytes(const void *)
-    size_t b2_graph_scratch(const void *)
-    int b2_graph_stage_info(const void *, int, int64_t *, me_dtype *, size_t *, int *)
-    int b2_graph_shape(const void *, int64_t *, me_dtype *)
-    int b2_graph_map_shape(const void *, int64_t *)
-
-
-cdef void raise_graph_error(int rc, b2_graph_error *error, b2_array_report *report=NULL) except *:
-    if rc == -100:
-        raise NotImplementedError("Build with miniexpr native graph preparation support")
-    if rc == -7:
-        raise MemoryError((<bytes>error.native.message).decode("utf-8", "replace"))
-    from blosc2.menudet_kernel import MenudetError
-    statuses = {-1: "invalid_graph", -2: "unsupported_requirement", -3: "invalid_signature",
-                -4: "shape_error", -5: "binding_error", -6: "evaluation_error", -8: "unavailable_capability"}
-    exception = MenudetError(
-        f"{(<bytes>error.native.message).decode('utf-8', 'replace')} (node={error.node}, stage={error.stage})",
-        status=statuses.get(rc, "native_error"), native_status=error.native.native_status,
-        line=error.native.line, column=error.native.column)
-    exception.node = error.node
-    exception.stage = error.stage
-    if report != NULL:
-        exception.fp_status = {"flags": report.fp_flags, "supported": bool(report.fp_supported)}
-    raise exception
-
-
-cdef class _GraphHostInvocation:
-    cdef bint closed
-    cdef size_t active
-    cdef object waiter
-
-
-def _execute_graph_host_task(uintptr_t callback, uintptr_t invocation, size_t index,
-                             _GraphHostInvocation state):
-    cdef b2_graph_task_fn task = <b2_graph_task_fn>callback
-    if state.closed:
-        return
-    state.active += 1
-    try:
-        with nogil:
-            task(<void *>invocation,index)
-    finally:
-        state.active -= 1
-        if not state.active and state.closed:
-            state.waiter.set()
-
-
-cdef int graph_host_fork_join(void *host, size_t count, b2_graph_task_fn task, void *invocation) noexcept with gil:
-    cdef _GraphHostInvocation state = None
-    futures = []
-    try:
-        from threading import Event
-        state = _GraphHostInvocation()
-        state.waiter = Event()  # Allocate join state before any job can be enqueued.
-        from .resident_execution import resident_pool
-        for index in range(count - 1):
-            futures.append(resident_pool().submit(_execute_graph_host_task,
-                <uintptr_t>task,<uintptr_t>invocation,index,state))
-        # The synchronous caller is a worker too. This removes one pool
-        # submission and avoids idling it while short native tasks run.
-        with nogil:
-            task(invocation,count - 1)
-    except BaseException as error:
-        if state is not None:
-            state.closed = True
-        (<object>host).append(error)
-    finally:
-        # result() is an inexpensive join when caller work let the future finish.
-        # Join every started task even after submission/worker failures or an
-        # interrupted wait: native invocation pointers must not outlive this call.
-        for future in futures:
-            while True:
-                try:
-                    future.result()
-                    break
-                except BaseException as error:
-                    state.closed = True
-                    (<object>host).append(error)
-                    if future.done():
-                        break
-        # submit() can enqueue work and THEN fail while starting a thread. Such
-        # a task has no returned Future. Close its gate before freeing native
-        # state; join any native calls already entered, and let late jobs skip.
-        if state is not None:
-            state.closed = True
-            while state.active:
-                try:
-                    state.waiter.wait()
-                except BaseException as error:
-                    (<object>host).append(error)
-    return 1 if <object>host else 0
+    return bool(b2nd_exec_available())
 
 
 def native_graph_output_available():
-    return bool(b2_graph_output_available() or b2_exec_available())
+    return bool(b2nd_exec_available())
 
 
 def native_graph_executor_available():
-    return bool(b2_graph_native_executor_available() or b2_exec_available())
+    return bool(b2nd_exec_available())
 
 
 def native_graph_sources_available():
-    return bool(b2_graph_sources_available() or b2_exec_available())
-
-
-def menudet_legacy_adapter_available():
-    return bool(b2_graph_sources_available())
+    return bool(b2nd_exec_available())
 
 
 include "b2nd_exec.pxi"
 
 
-cdef class NativeGraphHandle:
-    cdef void *_handle
-    cdef object _typed
+def _graph_jit(int mode):
+    if mode not in (0, 1, 2, 3):
+        raise ValueError("Invalid graph JIT mode")
+    return None if mode in (0, 3) else mode == 1
 
-    def __cinit__(self, graph=None, int jit_mode=2, bint require_jit=False):
-        cdef b2_graph_error error
-        cdef bytes encoded
-        cdef const char *json
-        cdef size_t size
-        cdef int rc
-        cdef bytes math_bytes = (blosc2.jit_config.execution_options()["math_backend"] or "").encode("ascii")
-        cdef const char *math_backend = <const char *>math_bytes if math_bytes else NULL
-        self._handle = NULL
-        self._typed = None
-        if graph is None:
-            return
-        if jit_mode not in (0, 1, 2, 3):
-            raise ValueError("Invalid graph JIT mode")
-        if b2_exec_available() and not b2_graph_sources_available():
-            from blosc2.typed_graph import TypedGraphHandle
-            self._typed = TypedGraphHandle.from_json(
-                graph, jit=None if jit_mode in (0, 3) else jit_mode == 1, require_jit=require_jit)
-            return
-        encoded = graph
-        json = encoded
-        size = len(encoded)
-        with nogil:
-            rc = b2_graph_prepare(json, size, jit_mode, require_jit, math_backend, &self._handle, &error)
-        if rc:
-            raise_graph_error(rc, &error)
 
-    def __dealloc__(self):
-        b2_graph_free(self._handle)
+class NativeGraphHandle:
+    """Compatibility constructors for callers passing the numeric JIT mode."""
 
-    def info(self):
-        cdef int i
-        if self._typed is not None:
-            return self._typed.info()
-        if self._handle == NULL:
-            raise ValueError("Uninitialized graph handle")
-        return {"inputs": {(<bytes>b2_graph_name(self._handle, i)).decode('utf-8'):
-                           _numpy_dtype_from_me_dtype(b2_graph_dtype(self._handle, i))
-                           for i in range(b2_graph_ninputs(self._handle))},
-                "inferred_dtype": _numpy_dtype_from_me_dtype(b2_graph_inferred(self._handle)),
-                "has_jit": bool(b2_graph_jit(self._handle)), "stages": b2_graph_stages(self._handle),
-                "plan_metadata_bytes": b2_graph_plan_bytes(self._handle),
-                "partitionable": bool(b2_graph_execution_capabilities(self._handle) & 1)}
-
-    def reduction_info(self):
-        """Borrowed root-reduction metadata; None for non-reduction graphs."""
-        cdef const char *op
-        cdef int count, i
-        if self._typed is not None:
-            return self._typed.reduction_info()
-        if self._handle == NULL:
-            raise ValueError("Uninitialized graph handle")
-        op = b2_graph_reduction_op(self._handle)
-        if op == NULL:
-            return None
-        count = b2_graph_reduction_axis_count(self._handle)
-        axes = None if count < 0 else tuple(
-            b2_graph_reduction_axis(self._handle, i) for i in range(count)
-        )
-        return {
-            "op": (<bytes>op).decode("ascii"),
-            "axes": axes,
-            "keepdims": bool(b2_graph_reduction_keepdims(self._handle)),
-            "initial": bool(b2_graph_reduction_has_initial(self._handle)),
-            "where": bool(b2_graph_reduction_has_where(self._handle)),
-        }
-
-    def to_json(self):
-        if self._typed is not None:
-            return self._typed.to_json()
-        if self._handle == NULL:
-            raise ValueError("Uninitialized graph handle")
-        return (<bytes>b2_graph_json(self._handle)).decode('utf-8')
-
-    def map_json(self):
-        if self._typed is not None:
-            return self._typed.map_json()
-        cdef const char *json = b2_graph_map_json(self._handle)
-        if json == NULL:
-            raise ValueError("Root reductions/final conversions cannot be exported as elementwise artifacts")
-        return (<bytes>json).decode('utf-8')
-
-    def resident_artifact(self):
-        """Borrow the prepared map artifact, retaining this native plan owner."""
-        if self._typed is not None:
-            if self._typed.reduction_info() is not None:
-                return None
-            return self._typed._prefilter_artifact()
-        if self._handle == NULL or b2_graph_map_json(self._handle) == NULL:
-            return None
-        cdef const void *artifact = b2_graph_map_artifact(self._handle)
-        if artifact == NULL:
-            return None
-        cdef MenudetArtifactHandle result = MenudetArtifactHandle()
-        result._borrowed = True
-        result._handle = <void *>artifact
-        result._owner = self
-        result._artifact_document = <bytes>b2_graph_map_json(self._handle)
-        return result
-
-    def reduction_artifact(self):
-        """Borrow a single-region reduction's elementwise map for block scheduling."""
-        if self._typed is not None:
-            return self._typed._prefilter_artifact()
-        if self._handle == NULL or b2_graph_stages(self._handle) != 1:
-            return None
-        cdef const void *artifact = b2_graph_map_artifact(self._handle)
-        if artifact == NULL:
-            return None
-        cdef MenudetArtifactHandle result = MenudetArtifactHandle()
-        result._borrowed = True
-        result._handle = <void *>artifact
-        result._owner = self
-        # The native-validated graph is immutable. Record a proof of an exact
-        # input-only map once, rather than guessing from an expression string.
-        import json
-        document = json.loads(self.to_json())
-        nodes = {node["id"]: node for node in document["nodes"]}
-        root = nodes[document["root"]]
-        if root["op"] == "input":
-            result._identity_input = root["name"]
-        if root["op"] in ("sum", "min", "max", "any", "all"):
-            source = nodes[root["args"][0]]
-            if source["op"] == "input":
-                result._identity_input = source["name"]
-        return result
+    def __new__(cls, graph, int jit_mode=2, bint require_jit=False):
+        from blosc2.typed_graph import TypedGraphHandle
+        return TypedGraphHandle.from_json(graph, jit=_graph_jit(jit_mode), require_jit=require_jit)
 
     @staticmethod
     def from_expression(bytes expression, input_dtypes, int jit_mode=2, bint require_jit=False):
-        cdef b2_graph_metadata metadata[128]
-        cdef b2_graph_error error
-        cdef int n = len(input_dtypes), i, rc
-        cdef bytes name
-        cdef list names = [key.encode('utf-8') for key in input_dtypes]
-        cdef const char *text = expression
-        cdef size_t length = len(expression)
-        cdef NativeGraphHandle result = NativeGraphHandle()
-        cdef bytes math_bytes = (blosc2.jit_config.execution_options()["math_backend"] or "").encode("ascii")
-        cdef const char *math_backend = <const char *>math_bytes if math_bytes else NULL
-        if jit_mode not in (0, 1, 2, 3):
-            raise ValueError("Invalid graph JIT mode")
-        if b2_exec_available() and not b2_graph_sources_available():
-            from blosc2.typed_graph import TypedGraphHandle
-            result._typed = TypedGraphHandle(
-                expression.decode("utf-8"), input_dtypes,
-                jit=None if jit_mode in (0, 3) else jit_mode == 1, require_jit=require_jit)
-            return result
-        if n > 128:
-            raise ValueError("Native graph binding limit exceeded")
-        memset(metadata, 0, sizeof(metadata))
-        for i, dtype in enumerate(input_dtypes.values()):
-            name = names[i]
-            if b'\x00' in name:
-                raise ValueError("Input names cannot contain NUL")
-            metadata[i].name = name
-            metadata[i].dtype = _me_dtype_from_numpy_dtype(np.dtype(dtype).newbyteorder('='))
-        with nogil:
-            rc = b2_graph_prepare_text(text, length, metadata, n, jit_mode, require_jit, math_backend, &result._handle, &error)
-        if rc:
-            raise_graph_error(rc, &error)
-        return result
-
-    def specialize(self, inputs, size_t tile_items=1024, size_t intermediate_budget=0):
-        """inputs maps names to (dtype, shape); no buffers or array reads."""
-        cdef b2_graph_metadata metadata[128]
-        cdef b2_graph_error error
-        cdef int n = len(inputs), i, j, rc
-        cdef list names = [key.encode('utf-8') for key in inputs]
-        cdef bytes name
-        cdef NativeGraphSchedule result = NativeGraphSchedule()
-        if self._typed is not None:
-            return self._typed.specialize(inputs, tile_items, intermediate_budget)
-        if self._handle == NULL:
-            raise ValueError("Uninitialized graph handle")
-        memset(metadata, 0, sizeof(metadata))
-        if n > 128:
-            raise ValueError("Native graph binding limit exceeded")
-        for i, (dtype, shape) in enumerate(inputs.values()):
-            name = names[i]
-            if b'\x00' in name:
-                raise ValueError("Input names cannot contain NUL")
-            metadata[i].name = name
-            metadata[i].dtype = _me_dtype_from_numpy_dtype(np.dtype(dtype).newbyteorder('='))
-            metadata[i].rank = len(shape)
-            if len(shape) > 16:
-                raise ValueError("Native graph rank limit exceeded")
-            for j in range(len(shape)):
-                metadata[i].shape[j] = shape[j]
-        with nogil:
-            rc = b2_graph_specialize(self._handle, metadata, n, tile_items, intermediate_budget, &result._handle, &error)
-        if rc:
-            raise_graph_error(rc, &error)
-        return result
-
-
-cdef inline int _graph_execute_sources(const void *handle, const b2_array_source *sources, int n,
-                                       const b2_array_view *destination, void *output, size_t capacity,
-                                       unsigned raise_mask, b2_graph_report *report,
-                                       b2_graph_error *error) noexcept nogil:
-    if b2_graph_output_available():
-        return b2_graph_execute_into(handle, NULL, sources, n, destination, raise_mask, report, error)
-    return b2_graph_execute_sources(handle, sources, n, output, capacity, raise_mask, report, error)
-
-
-cdef class NativeGraphSchedule:
-    cdef void *_handle
-
-    def __cinit__(self):
-        self._handle = NULL
-
-    def __dealloc__(self):
-        b2_graph_schedule_free(self._handle)
-
-    def info(self):
-        cdef int64_t shape[16], domain[16]
-        cdef me_dtype dtype
-        cdef int rank = b2_graph_shape(self._handle, shape, &dtype)
-        cdef int domain_rank = b2_graph_map_shape(self._handle, domain)
-        if rank < 0:
-            raise ValueError("Uninitialized graph schedule")
-        return {"shape": tuple(shape[i] for i in range(rank)),
-                "map_shape": tuple(domain[i] for i in range(domain_rank)),
-                "dtype": _numpy_dtype_from_me_dtype(dtype),
-                "intermediate_bytes": b2_graph_intermediate(self._handle),
-                "schedule_metadata_bytes": b2_graph_schedule_bytes(self._handle),
-                "iterator_scratch_bound": b2_graph_scratch(self._handle)}
-
-    def stage_info(self, int stage):
-        cdef int64_t shape[16]
-        cdef me_dtype dtype
-        cdef size_t capacity
-        cdef int last
-        cdef int rank = b2_graph_stage_info(self._handle, stage, shape, &dtype, &capacity, &last)
-        if rank < 0:
-            raise ValueError("Invalid stage or unavailable stage descriptions")
-        return {"shape": tuple(shape[i] for i in range(rank)), "dtype": _numpy_dtype_from_me_dtype(dtype),
-                "bytes": capacity, "last_consumer": last}
-
-    def execute(self, inputs, unsigned raise_mask=0, *, out=None, size_t workers=1):
-        cdef b2_array_view views[128]
-        cdef b2_array_view destination
-        cdef b2_graph_report report
-        cdef b2_graph_error error
-        cdef int n = len(inputs), i, rc
-        cdef list names = [key.encode('utf-8') for key in inputs]
-        cdef list owned = []
-        cdef list executor_errors = []
-        cdef bytes name
-        cdef np.ndarray array, bound, output
-        cdef size_t normalized = 0, capacity
-        cdef b2_graph_fork_join_fn executor = graph_host_fork_join
-        if workers > 1 and native_graph_executor_available():
-            executor = b2_graph_native_fork_join
-        if n > 128:
-            raise ValueError("Native graph binding limit exceeded")
-        memset(views, 0, sizeof(views))
-        memset(&report,0,sizeof(report))
-        info = self.info()
-        output = np.empty(info['shape'], dtype=info['dtype']) if out is None else out
-        if (<object>output).shape != info['shape'] or output.dtype != info['dtype']:
-            raise ValueError("Graph output shape/dtype disagree with schedule")
-        if not output.flags.writeable or not output.flags.aligned or not output.dtype.isnative:
-            raise ValueError("Graph output must be writable, aligned and native-endian")
-        if out is not None or workers > 1:
-            if not b2_graph_output_available():
-                raise NotImplementedError("Build with native destination descriptor support")
-            memset(&destination,0,sizeof(destination))
-            if array_view_binding(output,&destination) is not output:
-                raise ValueError("Cannot establish output allocation bounds")
-        capacity = output.nbytes
-        for i, value in enumerate(inputs.values()):
-            if not isinstance(value, np.ndarray):
-                raise TypeError("Graph execution requires explicit NumPy buffers")
-            array = value
-            bound = array_view_binding(array, &views[i])
-            if bound is not array:
-                normalized += bound.nbytes
-            owned.append(bound)
-            name = names[i]
-            if b'\x00' in name:
-                raise ValueError("Input names cannot contain NUL")
-            views[i].name = name
-        with nogil:
-            if workers > 1:
-                rc = b2_graph_execute_parallel_into(self._handle,views,n,&destination,raise_mask,workers,
-                    executor,<void *>executor_errors,&report,&error)
-            elif out is None:
-                rc = b2_graph_execute(self._handle, views, n, np.PyArray_DATA(output), capacity,
-                                      raise_mask, &report, &error)
-            else:
-                rc = b2_graph_execute_into(self._handle,views,NULL,n,&destination,raise_mask,&report,&error)
-        if executor_errors:
-            raise executor_errors[0]
-        if rc:
-            raise_graph_error(rc, &error, &report.array)
-        return output, {"temporary_bytes": report.array.temporary_bytes, "gathered_bytes": report.array.gathered_bytes,
-                        "normalization_bytes": normalized, "zero_copy_tiles": report.array.zero_copy_tiles,
-                        "evaluated_tiles": report.array.evaluated_tiles, "fp_flags": report.array.fp_flags,
-                        "fp_supported": bool(report.array.fp_supported), "stages": report.stages,
-                        "jit_stages": report.jit_stages, "interpreter_stages": report.interpreter_stages,
-                        "intermediate_bytes": b2_graph_intermediate(self._handle),
-                        "tasks": report.tasks or 1}
-
-    def execute_sources(self, inputs, readers, unsigned raise_mask=0, *, bint native_spans=False, out=None):
-        """Bind invocation-local metadata readers; native traversal owns all requests."""
-        cdef b2_array_source sources[128]
-        cdef graph_span_reader_state spans[128]
-        cdef int n = len(inputs), i
-        cdef list names = [key.encode('utf-8') for key in inputs]
-        cdef list owned = [], states = []
-        cdef np.ndarray output
-        if not b2_graph_sources_available():
-            raise NotImplementedError("Native runtime does not support graph storage readers")
-        if n > 128 or set(readers) - set(inputs):
-            raise ValueError("Invalid graph storage-reader bindings")
-        memset(sources, 0, sizeof(sources))
-        memset(spans, 0, sizeof(spans))
-        info = self.info()
-        if out is None:
-            output = np.empty(info['shape'], dtype=info['dtype'])
-        else:
-            if not isinstance(out, np.ndarray):
-                raise TypeError("Graph output requires a NumPy array")
-            output = out
-            if out.shape != info['shape'] or out.dtype != info['dtype']:
-                raise ValueError("Graph output shape/dtype disagree with schedule")
-            if (not output.flags.aligned or not output.flags.writeable or not output.dtype.isnative
-                    or (not output.flags.c_contiguous and not b2_graph_output_available())):
-                raise ValueError("Graph output must be writable, aligned and supported by the runtime")
-            if any(isinstance(value, np.ndarray) and np.shares_memory(output, value) for value in inputs.values()):
-                raise ValueError("Graph output must not overlap resident inputs")
-        try:
-            return self._execute_sources_bound(inputs, readers, raise_mask, native_spans,
-                                               sources, spans, names, owned, states, output)
-        finally:
-            for i in range(n):
-                if spans[i].dctx != NULL:
-                    blosc2_free_ctx(spans[i].dctx)
-                if spans[i].needs_free:
-                    free(spans[i].chunk)
-
-    cdef object _execute_sources_bound(self, object inputs, object readers, unsigned raise_mask,
-                                      bint native_spans, b2_array_source *sources,
-                                      graph_span_reader_state *spans, list names, list owned,
-                                      list states, np.ndarray output):
-        cdef b2_graph_report report
-        cdef b2_graph_error error
-        cdef int n = len(inputs), i, j, rc
-        cdef b2_array_view destination
-        cdef bytes name
-        cdef object state, value
-        cdef np.ndarray array, bound
-        cdef size_t normalized = 0, capacity = output.nbytes
-        cdef blosc2_dparams dparams
-        cdef NDArray compressed
-        memset(&destination,0,sizeof(destination))
-        if b2_graph_output_available() and array_view_binding(output,&destination) is not output:
-            raise ValueError("Cannot establish output allocation bounds")
-        for i, (key, value) in enumerate(inputs.items()):
-            name = names[i]
-            if b'\x00' in name:
-                raise ValueError("Input names cannot contain NUL")
-            if key in readers:
-                state = readers[key]
-                states.append(state)
-                sources[i].view.dtype = _me_dtype_from_numpy_dtype(state.dtype)
-                sources[i].view.rank = len(state.reader.shape)
-                if sources[i].view.rank > 16:
-                    raise ValueError("Storage reader rank limit exceeded")
-                for j in range(sources[i].view.rank):
-                    sources[i].view.shape[j] = state.reader.shape[j]
-                sources[i].read = storage_reader_callback
-                sources[i].owner = <void *>state
-                if native_spans:
-                    if not isinstance(value, NDArray) or sources[i].view.rank != 1:
-                        raise ValueError("Native span readers require 1-D compressed arrays")
-                    compressed = value
-                    if compressed.ndim != 1:
-                        raise ValueError("Native span readers require 1-D compressed arrays")
-                    spans[i].array = compressed.array
-                    spans[i].origin = state.reader.start
-                    spans[i].extent = state.reader.shape[0]
-                    if spans[i].origin < 0 or spans[i].extent < 0 or spans[i].origin + spans[i].extent > compressed.array.shape[0]:
-                        raise ValueError("Native span reader extent exceeds input shape")
-                    dparams = compressed.array.sc.storage.dparams[0]
-                    dparams.nthreads = 1
-                    dparams.schunk = compressed.array.sc
-                    dparams.typesize = compressed.array.sc.typesize
-                    spans[i].dctx = blosc2_create_dctx(dparams)
-                    if spans[i].dctx == NULL:
-                        raise MemoryError("Cannot allocate native graph decoder")
-                    sources[i].read = graph_span_reader_callback
-                    sources[i].owner = &spans[i]
-            else:
-                if not isinstance(value, np.ndarray):
-                    raise TypeError("Resident graph inputs require NumPy buffers")
-                array = value
-                bound = array_view_binding(array, &sources[i].view)
-                if bound is not array:
-                    normalized += bound.nbytes
-                owned.append(bound)
-            sources[i].view.name = name
-        cdef void *output_data = np.PyArray_DATA(output)
-        # Native span readers decompress with C-Blosc2 from the graph's callbacks, which must hold the GIL
-        # for chunks of a codec or filter registered from Python (any chunk could use one)
-        if _nogil_enter(not (native_spans and _python_ids_registered)):
-            with nogil:
-                rc = _graph_execute_sources(self._handle, sources, n, &destination, output_data, capacity,
-                                            raise_mask, &report, &error)
-            _nogil_exit()
-        else:
-            rc = _graph_execute_sources(self._handle, sources, n, &destination, output_data, capacity,
-                                        raise_mask, &report, &error)
-        for state in states:
-            if state.error is not None:
-                raise state.error
-        if rc:
-            raise_graph_error(rc, &error, &report.array)
-        return output, {"temporary_bytes": report.array.temporary_bytes,
-                        "gathered_bytes": report.array.gathered_bytes, "normalization_bytes": normalized,
-                        "zero_copy_tiles": report.array.zero_copy_tiles, "evaluated_tiles": report.array.evaluated_tiles,
-                        "fp_flags": report.array.fp_flags, "fp_supported": bool(report.array.fp_supported),
-                        "stages": report.stages, "jit_stages": report.jit_stages,
-                        "interpreter_stages": report.interpreter_stages,
-                        "intermediate_bytes": b2_graph_intermediate(self._handle),
-                        "maximum_reader_items": max(max((state.max_items for state in states), default=0),
-                                                     max((spans[i].maximum_items for i in range(n)), default=0)),
-                         "reader_bytes": sum(state.read_bytes for state in states) + sum(spans[i].read_bytes for i in range(n)),
-                         "native_decoder_contexts": sum(spans[i].dctx != NULL for i in range(n)),
-                         "input_materialization_bytes": 0}
+        from blosc2.typed_graph import TypedGraphHandle
+        return TypedGraphHandle(expression.decode("utf-8"), input_dtypes,
+                                jit=_graph_jit(jit_mode), require_jit=require_jit)
 
 
 def menudet_core_available():
-    return bool(b2_core_prepare_available())
+    return bool(b2nd_exec_available())
 
 
 def menudet_artifact_available():
-    return bool(b2_artifact_available())
+    return bool(b2nd_exec_available())
 
 
 def menudet_auto_jit_mode():
-    return b2_artifact_auto_jit_mode()
+    return 3
 
 
 def menudet_descriptor_available():
-    return bool(b2_artifact_descriptor_available())
+    return bool(b2nd_exec_available())
 
 
 cdef void raise_artifact_error(int rc, b2_artifact_error *error) except *:
@@ -2585,104 +1152,17 @@ cdef void raise_artifact_error(int rc, b2_artifact_error *error) except *:
 
 
 cdef class MenudetArtifactHandle:
-    """Owned immutable native handle; no Python artifact decoding or source execution."""
+    """Prepared kernel with an optional owner for borrowed plans."""
     cdef void *_handle
     cdef object _owner
-    cdef bint _borrowed
-    cdef bint _is_core
-    cdef int _jit_mode
-    cdef bint _infer_output
-    cdef bytes _artifact_document
     cdef bytes _recipe_document
-    cdef object _attested_graph
-    cdef object _resident_meta
-    cdef public object _identity_input
-
-    cdef inline const char *_native_source(self):
-        return b2_core_kernel_source(self._handle) if self._is_core else b2_artifact_source(self._handle)
-
-    cdef inline const char *_native_entry(self):
-        return b2_core_kernel_entry(self._handle) if self._is_core else b2_artifact_entry(self._handle)
-
-    cdef inline int _native_ninputs(self):
-        return b2_core_kernel_ninputs(self._handle) if self._is_core else b2_artifact_ninputs(self._handle)
-
-    cdef inline const char *_native_name(self, int i):
-        return b2_core_kernel_name(self._handle, i) if self._is_core else b2_artifact_name(self._handle, i)
-
-    cdef inline me_dtype _native_dtype(self, int i):
-        return b2_core_kernel_dtype(self._handle, i) if self._is_core else b2_artifact_dtype(self._handle, i)
-
-    cdef inline me_dtype _native_output(self) noexcept nogil:
-        return b2_core_kernel_output(self._handle) if self._is_core else b2_artifact_output(self._handle)
-
-    cdef inline me_dtype _native_inferred(self):
-        return b2_core_kernel_inferred(self._handle) if self._is_core else b2_artifact_inferred(self._handle)
-
-    cdef inline size_t _native_width(self, int i):
-        return b2_core_kernel_width(self._handle, i) if self._is_core else b2_artifact_width(self._handle, i)
-
-    cdef inline int _native_cardinality(self):
-        return b2_core_kernel_cardinality(self._handle) if self._is_core else b2_artifact_cardinality(self._handle)
-
-    cdef inline int _native_rank(self):
-        return b2_core_kernel_rank(self._handle) if self._is_core else b2_artifact_rank(self._handle)
-
-    cdef inline int _native_jit(self):
-        return b2_core_kernel_jit(self._handle) if self._is_core else b2_artifact_jit(self._handle)
-
-    cdef inline int _native_partitionable(self):
-        return b2_core_kernel_partitionable(self._handle) if self._is_core else b2_artifact_partitionable(self._handle)
-
-    cdef inline const char *_native_version(self):
-        return b2_core_kernel_version(self._handle) if self._is_core else b2_artifact_version(self._handle)
-
-    cdef inline const char *_native_execution_kind(self):
-        return (b2_core_kernel_execution_kind(self._handle) if self._is_core
-                else b2_artifact_execution_kind(self._handle))
-
-    cdef inline const char *_native_math(self):
-        return b2_core_kernel_math(self._handle) if self._is_core else b2_artifact_math(self._handle)
-
-    cdef inline const char *_native_math_ulp(self):
-        return b2_core_kernel_math_ulp(self._handle) if self._is_core else b2_artifact_math_ulp(self._handle)
-
-    cdef inline const char *_native_fp(self):
-        return b2_core_kernel_fp(self._handle) if self._is_core else b2_artifact_fp(self._handle)
-
-    cdef void *_load_legacy_handle(self, b2_artifact_error *error) except *:
-        cdef void *legacy = NULL
-        cdef int rc
-        cdef const char *json = self._artifact_document
-        cdef size_t size = len(self._artifact_document)
-        cdef me_jit_options native_options
-        options = blosc2.jit_config.execution_options()
-        cdef bytes math_bytes = (options["math_backend"] or "").encode("utf-8")
-        cdef bytes compiler = (options["compiler"] or "").encode()
-        cdef bytes flags = (options["cflags"] or "").encode()
-        cdef bytes cache = (options["cache_dir"] or "").encode()
-        native_options.compiler = <const char *>compiler if compiler else NULL
-        native_options.cflags = <const char *>flags if flags else NULL
-        native_options.cache_dir = <const char *>cache if cache else NULL
-        native_options.math_backend = <const char *>math_bytes if math_bytes else NULL
-        native_options.trace = int(options["trace"])
-        native_options.compiler_output = int(options["compiler_output"])
-        with nogil:
-            if self._infer_output:
-                rc = b2_artifact_load_inferred(json, size, self._jit_mode, &native_options, &legacy, error)
-            else:
-                rc = b2_artifact_load_options(json, size, self._jit_mode, &native_options, &legacy, error)
-        if rc:
-            raise_artifact_error(rc, error)
-        return legacy
 
     def __cinit__(self, bytes artifact=None, int jit_mode=0, bint infer_output=False):
         cdef b2_artifact_error error
         cdef int rc
-        cdef const char *json
         cdef const char *display_ptr
         cdef const char *compile_ptr
-        cdef size_t size, n, nc, i
+        cdef size_t n, nc, i
         cdef me_jit_options native_options
         cdef me_input_spec slots[128]
         cdef me_capture constants[128]
@@ -2704,104 +1184,75 @@ cdef class MenudetArtifactHandle:
         native_options.trace = int(options["trace"])
         native_options.compiler_output = int(options["compiler_output"])
         self._handle = NULL
-        self._is_core = False
-        self._jit_mode = jit_mode
-        self._infer_output = infer_output
         if artifact is None:
             return
-        self._artifact_document = artifact
-        if b2_exec_available():
-            from .menudet_v1 import parse_v1_manifest
+        from .menudet_v1 import parse_v1_manifest
 
-            (
-                display_src,
-                compile_src,
-                input_dtypes,
-                captures,
-                out_dtype,
-                contract,
-                ndim,
-                casting,
-                integer_powers,
-                forbidden_features,
-                prepended_lines,
-            ) = parse_v1_manifest(artifact, infer_output=infer_output)
-            n = len(input_dtypes)
-            nc = len(captures)
-            if n + nc > 128:
-                raise ValueError("Too many Menudet parameters")
-            names = [key.encode("utf-8") for key in input_dtypes]
-            constant_names = [item[0].encode("utf-8") for item in captures]
-            owned = [item[1] for item in captures]
-            for i in range(n):
-                name = names[i]
-                dtype = np.dtype(list(input_dtypes.values())[i])
-                slots[i].name = name
-                slots[i].dtype = _me_dtype_from_numpy_dtype(dtype)
-                slots[i].itemsize = dtype.itemsize
-            for i in range(nc):
-                name = constant_names[i]
-                array = owned[i]
-                constants[i].spec.name = name
-                constants[i].spec.dtype = _me_dtype_from_numpy_dtype(array.dtype)
-                constants[i].spec.itemsize = array.dtype.itemsize
-                constants[i].value = np.PyArray_DATA(array)
-                constants[i].category = ME_CAPTURE_WEAK if captures[i][2] else ME_CAPTURE_TYPED
-            memset(&signature, 0, sizeof(signature))
-            signature.struct_size = sizeof(signature)
-            signature.inputs = slots
-            signature.ninputs = n
-            signature.captures = constants
-            signature.ncaptures = nc
-            signature.output_dtype = ME_AUTO if out_dtype is None else _me_dtype_from_numpy_dtype(out_dtype)
-            signature.output_itemsize = 0 if out_dtype is None else out_dtype.itemsize
-            signature.cardinality = ME_BLOCK_SCALAR if contract == "block_scalar" else ME_ELEMENTWISE
-            signature.context_ndim = ndim
-            signature.casting = {"unsafe": ME_CAST_UNSAFE, "safe": ME_CAST_SAFE, "same_kind": ME_CAST_SAME_KIND}[casting]
-            signature.integer_powers = integer_powers
-            display_ptr = display_src
-            compile_ptr = compile_src
-            with nogil:
-                rc = b2_core_kernel_prepare(b"0.1", display_ptr, compile_ptr, &signature, jit_mode,
-                                             forbidden_features, &native_options, 1, &self._handle, &error)
-            if rc:
-                if error.line > prepended_lines:
-                    error.line -= prepended_lines
-                elif error.line > 0:
-                    error.line = 0
-                raise_artifact_error(rc, &error)
-            self._is_core = True
-            return
-        json = artifact
-        size = len(artifact)
-        if infer_output and not b2_artifact_load_inferred_available():
-            raise NotImplementedError(
-                "Build with miniexpr inferred-output artifact support"
-            )
+        (
+            display_src,
+            compile_src,
+            input_dtypes,
+            captures,
+            out_dtype,
+            contract,
+            ndim,
+            casting,
+            integer_powers,
+            forbidden_features,
+            prepended_lines,
+        ) = parse_v1_manifest(artifact, infer_output=infer_output)
+        n = len(input_dtypes)
+        nc = len(captures)
+        if n + nc > 128:
+            raise ValueError("Too many Menudet parameters")
+        names = [key.encode("utf-8") for key in input_dtypes]
+        constant_names = [item[0].encode("utf-8") for item in captures]
+        owned = [item[1] for item in captures]
+        for i in range(n):
+            name = names[i]
+            dtype = np.dtype(list(input_dtypes.values())[i])
+            slots[i].name = name
+            slots[i].dtype = _me_dtype_from_numpy_dtype(dtype)
+            slots[i].itemsize = dtype.itemsize
+        for i in range(nc):
+            name = constant_names[i]
+            array = owned[i]
+            constants[i].spec.name = name
+            constants[i].spec.dtype = _me_dtype_from_numpy_dtype(array.dtype)
+            constants[i].spec.itemsize = array.dtype.itemsize
+            constants[i].value = np.PyArray_DATA(array)
+            constants[i].category = ME_CAPTURE_WEAK if captures[i][2] else ME_CAPTURE_TYPED
+        memset(&signature, 0, sizeof(signature))
+        signature.struct_size = sizeof(signature)
+        signature.inputs = slots
+        signature.ninputs = n
+        signature.captures = constants
+        signature.ncaptures = nc
+        signature.output_dtype = ME_AUTO if out_dtype is None else _me_dtype_from_numpy_dtype(out_dtype)
+        signature.output_itemsize = 0 if out_dtype is None else out_dtype.itemsize
+        signature.cardinality = ME_BLOCK_SCALAR if contract == "block_scalar" else ME_ELEMENTWISE
+        signature.context_ndim = ndim
+        signature.casting = {"unsafe": ME_CAST_UNSAFE, "safe": ME_CAST_SAFE, "same_kind": ME_CAST_SAME_KIND}[casting]
+        signature.integer_powers = integer_powers
+        display_ptr = display_src
+        compile_ptr = compile_src
         with nogil:
-            if infer_output:
-                rc = b2_artifact_load_inferred(json, size, jit_mode, &native_options, &self._handle, &error)
-            else:
-                rc = b2_artifact_load_options(json, size, jit_mode, &native_options, &self._handle, &error)
+            rc = b2_core_kernel_prepare(b"0.1", display_ptr, compile_ptr, &signature, jit_mode,
+                                         forbidden_features, &native_options, 1, &self._handle, &error)
         if rc:
+            if error.line > prepended_lines:
+                error.line -= prepended_lines
+            elif error.line > 0:
+                error.line = 0
             raise_artifact_error(rc, &error)
-
     def __dealloc__(self):
-        # Cyclic GC may clear _owner before __dealloc__. Native ownership must
-        # not depend on a Python reference which tp_clear can replace with None.
-        if not self._borrowed:
-            if self._is_core:
-                b2_core_kernel_free(self._handle)
-            else:
-                b2_artifact_free(self._handle)
+            b2_core_kernel_free(self._handle)
 
     @staticmethod
     def prepare_source(bytes version, bytes source, inputs, captures, output_dtype=None,
                        cardinality="elementwise", int ndim=0, casting="unsafe", int jit_mode=0,
                        recipe=None, bint integer_powers=False):
         """Specialize binary captures and typed slots without a JSON round trip."""
-        if not b2_core_prepare_available():
-            raise NotImplementedError("Build with direct miniexpr preparation support")
         if b'\x00' in source or b'\x00' in version or len(source) > 1024 * 1024:
             raise ValueError("Invalid Menudet source length or embedded NUL")
         import msgpack
@@ -2875,21 +1326,11 @@ cdef class MenudetArtifactHandle:
         native_options.compiler_output = int(options["compiler_output"])
         cdef const char *version_ptr = version
         cdef const char *source_ptr = source
-        if b2_exec_available():
-            with nogil:
-                rc = b2_core_kernel_prepare(version_ptr, source_ptr, source_ptr, &signature, jit_mode,
-                                            0, &native_options, 1, &handle._handle, &error)
-            if rc:
-                raise_artifact_error(rc, &error)
-            handle._is_core = True
-        else:
-            with nogil:
-                rc = b2_artifact_prepare_source(version_ptr, source_ptr, &signature, jit_mode,
-                                               &native_options, &handle._handle, &error)
-            if rc:
-                raise_artifact_error(rc, &error)
-        handle._jit_mode = jit_mode
-        handle._artifact_document = b""
+        with nogil:
+            rc = b2_core_kernel_prepare(version_ptr, source_ptr, source_ptr, &signature, jit_mode,
+                                        0, &native_options, 1, &handle._handle, &error)
+        if rc:
+            raise_artifact_error(rc, &error)
         if recipe is not None:
             handle._recipe_document = msgpack.packb(recipe, use_bin_type=True, strict_types=True)
         return handle
@@ -2915,22 +1356,24 @@ cdef class MenudetArtifactHandle:
     def info(self):
         cdef int i
         return {
-            "source": (<bytes>self._native_source()).decode("utf-8"),
-            "entry_point": (<bytes>self._native_entry()).decode("utf-8"),
-            "inputs": {(<bytes>self._native_name(i)).decode("utf-8"):
-                       _numpy_dtype_from_me_dtype(self._native_dtype(i))
-                       for i in range(self._native_ninputs())},
-            "output_dtype": _numpy_dtype_from_me_dtype(self._native_output()),
-            "jit": bool(self._native_jit()),
-            "execution_kind": (<bytes>self._native_execution_kind()).decode("ascii"),
-            "math_backend": (<bytes>self._native_math()).decode("ascii"),
-            "sleef_accuracy": (<bytes>self._native_math_ulp()).decode("ascii"),
-            "fp_mode": (<bytes>self._native_fp()).decode("ascii"),
+            "source": (<bytes>b2_core_kernel_source(self._handle)).decode("utf-8"),
+            "entry_point": (<bytes>b2_core_kernel_entry(self._handle)).decode("utf-8"),
+            "inputs": {(<bytes>b2_core_kernel_name(self._handle, i)).decode("utf-8"):
+                       _numpy_dtype_from_me_dtype(b2_core_kernel_dtype(self._handle, i))
+                       for i in range(b2_core_kernel_ninputs(self._handle))},
+            "output_dtype": _numpy_dtype_from_me_dtype(b2_core_kernel_output(self._handle)),
+            "jit": bool(b2_core_kernel_jit(self._handle)),
+            "execution_kind": (<bytes>b2_core_kernel_execution_kind(self._handle)).decode("ascii"),
+            "math_backend": (<bytes>b2_core_kernel_math(self._handle)).decode("ascii"),
+            "sleef_accuracy": (<bytes>b2_core_kernel_math_ulp(self._handle)).decode("ascii"),
+            "fp_mode": (<bytes>b2_core_kernel_fp(self._handle)).decode("ascii"),
         }
 
     cdef object signature_dtype(self, int index):
-        cdef me_dtype dtype = self._native_output() if index < 0 else self._native_dtype(index)
-        cdef size_t width = self._native_width(index)
+        cdef me_dtype dtype = (
+            b2_core_kernel_output(self._handle) if index < 0 else b2_core_kernel_dtype(self._handle, index)
+        )
+        cdef size_t width = b2_core_kernel_width(self._handle, index)
         if dtype == ME_STRING:
             return np.dtype(f"U{width // 4}")
         if dtype == ME_BYTES:
@@ -2938,26 +1381,24 @@ cdef class MenudetArtifactHandle:
         return _numpy_dtype_from_me_dtype(dtype)
 
     def _has_core_kernel(self):
-        return True if self._is_core else bool(b2_exec_artifact_has_core(self._handle))
+        return self._handle != NULL
 
     def descriptor_info(self):
-        """Authoritative draft native signature; unavailable on older pinned builds."""
-        if not b2_artifact_descriptor_available():
-            raise NotImplementedError("Build with draft miniexpr descriptor support")
-        partitionable = self._native_partitionable()
+        """Return the signature inferred by the prepared kernel."""
+        partitionable = b2_core_kernel_partitionable(self._handle)
         return {
-            "schema_version": (<bytes>self._native_version()).decode("ascii"),
-            "inputs": {(<bytes>self._native_name(i)).decode("utf-8"):
-                       self.signature_dtype(i) for i in range(self._native_ninputs())},
+            "schema_version": (<bytes>b2_core_kernel_version(self._handle)).decode("ascii"),
+            "inputs": {(<bytes>b2_core_kernel_name(self._handle, i)).decode("utf-8"):
+                       self.signature_dtype(i) for i in range(b2_core_kernel_ninputs(self._handle))},
             "output_dtype": self.signature_dtype(-1),
-            "inferred_dtype": (None if self._native_inferred() == ME_AUTO else
-                               _numpy_dtype_from_me_dtype(self._native_inferred())),
-            "cardinality": "block_scalar" if self._native_cardinality() == 1 else "elementwise",
-            "ndim": self._native_rank(),
+            "inferred_dtype": (None if b2_core_kernel_inferred(self._handle) == ME_AUTO else
+                               _numpy_dtype_from_me_dtype(b2_core_kernel_inferred(self._handle))),
+            "cardinality": "block_scalar" if b2_core_kernel_cardinality(self._handle) == 1 else "elementwise",
+            "ndim": b2_core_kernel_rank(self._handle),
             "native_partitionable": None if partitionable < 0 else bool(partitionable),
-            "math_backend": (<bytes>self._native_math()).decode("ascii"),
-            "sleef_accuracy": (<bytes>self._native_math_ulp()).decode("ascii"),
-            "fp_mode": (<bytes>self._native_fp()).decode("ascii"),
+            "math_backend": (<bytes>b2_core_kernel_math(self._handle)).decode("ascii"),
+            "sleef_accuracy": (<bytes>b2_core_kernel_math_ulp(self._handle)).decode("ascii"),
+            "fp_mode": (<bytes>b2_core_kernel_fp(self._handle)).decode("ascii"),
         }
 
     def evaluate_block(self, inputs, block_shape, *, logical_shape=None, block_origin=None, valid_mask=None,
@@ -2966,8 +1407,6 @@ cdef class MenudetArtifactHandle:
         cdef b2_artifact_fp_status fp_status
         from math import prod
 
-        if not b2_artifact_descriptor_available():
-            raise NotImplementedError("Build with draft miniexpr descriptor support")
         cdef Py_ssize_t n = len(inputs), i
         if n > 128:
             raise ValueError("Too many Menudet artifact inputs")
@@ -2989,7 +1428,7 @@ cdef class MenudetArtifactHandle:
         descriptor.struct_size = sizeof(descriptor)
         descriptor.version = 1
         descriptor.nitems = count
-        descriptor.ndim = self._native_rank()
+        descriptor.ndim = b2_core_kernel_rank(self._handle)
         if descriptor.ndim:
             if logical_shape is None or block_origin is None or len(block_shape) != descriptor.ndim:
                 raise ValueError("Explicit logical shape, block origin and matching block rank are required")
@@ -3010,7 +1449,7 @@ cdef class MenudetArtifactHandle:
             mask = np.ascontiguousarray(mask, dtype=np.uint8)
             descriptor.valid_mask = <const uint8_t *>np.PyArray_DATA(mask)
             descriptor.valid_mask_capacity = mask.nbytes
-        output_shape = () if self._native_cardinality() == 1 else block_shape
+        output_shape = () if b2_core_kernel_cardinality(self._handle) == 1 else block_shape
         output = (np.empty(output_shape, dtype=self.signature_dtype(-1))
                   if _output is None else _output)
         if ((<object>output).shape != output_shape or output.dtype != self.signature_dtype(-1)
@@ -3038,14 +1477,9 @@ cdef class MenudetArtifactHandle:
                 bindings[i].data = np.PyArray_DATA(array)
                 bindings[i].capacity = array.nbytes
             with nogil:
-                if self._is_core:
-                    rc = b2_core_kernel_eval_status(
-                        self._handle, bindings, <int>n, np.PyArray_DATA(output),
-                        &descriptor, fp_raise, &fp_status if (return_status or fp_raise) else NULL, &error)
-                elif return_status or fp_raise:
-                    rc = b2_artifact_eval_status(self._handle, bindings, <int>n, np.PyArray_DATA(output), &descriptor, fp_raise, &fp_status, &error)
-                else:
-                    rc = b2_artifact_eval_ex(self._handle, bindings, <int>n, np.PyArray_DATA(output), &descriptor, &error)
+                rc = b2_core_kernel_eval_status(
+                    self._handle, bindings, <int>n, np.PyArray_DATA(output),
+                    &descriptor, fp_raise, &fp_status if (return_status or fp_raise) else NULL, &error)
             if rc:
                 try:
                     raise_artifact_error(rc, &error)
@@ -3071,11 +1505,11 @@ cdef class MenudetArtifactHandle:
         cdef np.ndarray array, bound, output, initial_array
         cdef size_t n = len(inputs), i, j, normalization_bytes = 0
         cdef int rank = len(shape), rc, red_code
-        if not b2_exec_available() or n == 0 or rank > 16 or n > 128 or tile_items == 0:
+        if n == 0 or rank > 16 or n > 128 or tile_items == 0:
             return None
         sig_names = [
-            (<bytes>self._native_name(k)).decode("utf-8")
-            for k in range(self._native_ninputs())
+            (<bytes>b2_core_kernel_name(self._handle, k)).decode("utf-8")
+            for k in range(b2_core_kernel_ninputs(self._handle))
         ]
         if set(inputs) != set(sig_names):
             return None
@@ -3132,12 +1566,8 @@ cdef class MenudetArtifactHandle:
                 opts.initial_weak = 1 if isinstance(initial, (bool, int, float, np.number)) else 0
                 memcpy(opts.initial_scalar, np.PyArray_DATA(initial_array), opts.initial_size)
         with nogil:
-            if self._is_core:
-                rc = b2_exec_prepare_core_kernel(
-                    self._handle, red_code, &opts if red_code else NULL, &plan, &error)
-            else:
-                rc = b2_exec_prepare_artifact_kernel(
-                    self._handle, red_code, &opts if red_code else NULL, &plan, &error)
+            rc = b2_exec_prepare_core_kernel(
+                self._handle, red_code, &opts if red_code else NULL, &plan, &error)
         if rc == -2:
             return None
         if rc:
@@ -3211,268 +1641,15 @@ cdef class MenudetArtifactHandle:
 
     def evaluate_array(self, inputs, shape, reduction=None, axes=None, bint keepdims=False,
                        accumulator=None, initial=None, where=None, size_t tile_items=1024):
-        cdef b2_array_view *views = NULL
-        cdef b2_array_view mask_view
-        cdef b2_array_options options
-        cdef b2_array_report report
-        cdef b2_artifact_error error
-        cdef int64_t domain[16]
-        cdef int64_t result_shape[16]
-        cdef int rank = len(shape), result_rank, rc, n = len(inputs), i, j
-        cdef me_dtype result_dtype
-        cdef size_t output_bytes
-        cdef np.ndarray array, output, initial_array
-        cdef bytes name
-        cdef list names = [value.encode('utf-8') for value in inputs]
-        cdef list owned = []
-        cdef size_t normalization_bytes = 0
-        cdef np.ndarray bound
-        memset(&options, 0, sizeof(options))
-        memset(&error, 0, sizeof(error))
-        if rank > 16 or n > 128:
+        if len(shape) > 16 or len(inputs) > 128:
             raise ValueError("Native array rank/input limit exceeded")
         typed_res = self._cblosc2_eval_array(
             inputs, shape, reduction, axes, keepdims, initial, where, accumulator, tile_items)
         if typed_res is not None:
             return typed_res
-        cdef void *eval_handle = self._handle
-        cdef void *legacy_handle = NULL
-        for i in range(rank):
-            domain[i] = shape[i]
-        options.version = 1
-        options.reduction = {None: 0, 'sum': 1, 'prod': 2, 'min': 3, 'max': 4, 'any': 5, 'all': 6}[reduction]
-        options.naxes = 0 if reduction is None else -1 if axes is None else len(axes)
-        if options.naxes > 16:
-            if legacy_handle != NULL:
-                b2_artifact_free(legacy_handle)
-            raise ValueError("Too many reduction axes")
-        if axes is not None:
-            for i in range(options.naxes):
-                options.axes[i] = axes[i]
-        options.keepdims = keepdims
-        options.accumulator = ME_AUTO if accumulator is None else _me_dtype_from_numpy_dtype(np.dtype(accumulator))
-        options.tile_items = tile_items
-        try:
-            if self._is_core:
-                if not b2_array_sources_available() or not self._artifact_document:
-                    from blosc2.menudet_kernel import MenudetError
-                    raise MenudetError("Native runtime does not support logical arrays",
-                                       status="unsupported_requirement")
-                legacy_handle = self._load_legacy_handle(&error)
-                eval_handle = legacy_handle
-            with nogil:
-                rc = b2_array_shape(eval_handle, rank, domain, &options, &result_rank, result_shape, &result_dtype, &error)
-            if rc:
-                raise_artifact_error(rc, &error)
-            output = np.empty(tuple(result_shape[i] for i in range(result_rank)), dtype=_numpy_dtype_from_me_dtype(result_dtype))
-            output_bytes = output.nbytes
-            if initial is not None:
-                initial_array = np.asarray(initial, dtype=output.dtype)
-                if initial_array.ndim != 0:
-                    raise ValueError("initial must be a scalar")
-                options.initial = np.PyArray_DATA(initial_array)
-            if where is not None:
-                array = np.asarray(where)
-                if array.dtype != np.dtype('bool'):
-                    raise TypeError("Participating mask must have bool dtype")
-                bound = array_view_binding(array, &mask_view)
-                if bound is not array:
-                    normalization_bytes += bound.nbytes
-                owned.append(bound)
-                options.where = &mask_view
-            if n:
-                views = <b2_array_view *>calloc(n, sizeof(b2_array_view))
-                if views == NULL:
-                    raise MemoryError()
-            for i, value in enumerate(inputs.values()):
-                array = np.asarray(value)
-                bound = array_view_binding(array, &views[i])
-                if bound is not array:
-                    normalization_bytes += bound.nbytes
-                owned.append(bound)
-                name = names[i]
-                if b'\x00' in name:
-                    raise ValueError("Input names cannot contain NUL")
-                views[i].name = name
-            with nogil:
-                rc = b2_array_eval(eval_handle, views, n, rank, domain, &options,
-                                   np.PyArray_DATA(output), output_bytes, &report, &error)
-            if rc:
-                raise_artifact_error(rc, &error)
-            return output, {"temporary_bytes": report.temporary_bytes, "gathered_bytes": report.gathered_bytes,
-                            "normalization_bytes": normalization_bytes,
-                            "zero_copy_tiles": report.zero_copy_tiles, "evaluated_tiles": report.evaluated_tiles,
-                            "fp_flags": report.fp_flags, "fp_supported": bool(report.fp_supported)}
-        finally:
-            free(views)
-            if legacy_handle != NULL:
-                b2_artifact_free(legacy_handle)
+        from blosc2.menudet_kernel import MenudetError
 
-    def resident_prefilter(self, shape, workers=1, block_items=32768, chunk_items=0, graph=None):
-        """Private reusable native scheduler for proven contiguous resident maps."""
-        return MenudetResidentPrefilter(self, shape, workers, block_items, chunk_items, graph)
-
-    def rebind_resident_prefilter(self, context, shape, int workers=1, int block_items=32768,
-                                  int64_t chunk_items=0, NativeGraphHandle graph=None):
-        """Rebind an idle resident prefilter context when worker/itemsize geometry matches."""
-        cdef MenudetResidentPrefilter prefilter
-        if isinstance(context, MenudetResidentPrefilter):
-            prefilter = <MenudetResidentPrefilter>context
-            if not prefilter.running and prefilter._rebind(
-                    self, shape, workers, block_items, chunk_items, graph):
-                return prefilter
-        return MenudetResidentPrefilter(self, shape, workers, block_items, chunk_items, graph)
-
-    def evaluate_prefilter(self, inputs, out=None, numpy_out=None, _chunk_range=None,
-                           _driver_input=None, _nthreads=None, _block_items=None, _diagonal=None,
-                           _chunk_indices=None, _reduction_op=None, _reduction_out=None,
-                           _candidate_blocks=None, _prune_chunks=False,
-                           _skip_identity=True, _arg_indices=None):
-        """Run an artifact through C-Blosc2 scheduling into Blosc2 or NumPy."""
-        if not menudet_prefilter_inputs_eligible(
-                inputs, allow_numpy=numpy_out is not None or out is not None or _reduction_out is not None,
-                output=out, output_dtype=self.signature_dtype(-1)):
-            raise NotImplementedError("Inputs are not eligible for Menudet prefilter execution")
-        signature = self.descriptor_info()
-        if set(inputs) != set(signature["inputs"]):
-            raise ValueError("Menudet prefilter input names disagree with signature")
-        if (signature["cardinality"] != "elementwise"
-                or signature["ndim"] not in (0, (out.ndim if not inputs and out is not None else 1))):
-            raise ValueError("Menudet prefilters require matching-rank elementwise kernels")
-        if any(value.dtype != signature["inputs"][name] for name, value in inputs.items()):
-            raise TypeError("Menudet prefilter input dtype disagrees with signature")
-        first = next((value for value in inputs.values() if isinstance(value, NDArray)), out)
-        if first is None:
-            raise ValueError("An output NDArray is required to schedule an input-free prefilter")
-        if inputs and first.ndim > 1 and signature["ndim"]:
-            raise ValueError("N-D Menudet prefilters require context-free kernels")
-        if _diagonal is not None and (inputs or first.ndim != 2 or out is None):
-            raise ValueError("Diagonal scheduling requires input-free 2-D NDArray output")
-        block_items = int(np.prod(first.blocks))
-        chunk_items = int(np.prod(first.chunks))
-        reduction_op = B2_REDUCE_NONE
-        reduction_src_type = -1
-        reduction_acc_type = -1
-        if _reduction_op is not None or _reduction_out is not None:
-            if (not inputs or out is not None or numpy_out is not None or _chunk_range is not None
-                    or _chunk_indices is not None or _block_items is not None
-                    or _candidate_blocks is not None or _prune_chunks):
-                raise ValueError("Prefilter reductions require direct full-domain compressed inputs")
-            reduction_op = _menudet_reduce_op_code(_reduction_op)
-            reduction_src_type = _menudet_reduce_type_code(self.signature_dtype(-1))
-            if (type(_reduction_out) is not np.ndarray
-                    or _reduction_out.ndim != 1
-                    or _reduction_out.size != (4 if reduction_op == B2_REDUCE_MOMENTS
-                                               else (first.size + block_items - 1) // block_items)
-                    or not _reduction_out.flags.c_contiguous or not _reduction_out.flags.aligned
-                    or not _reduction_out.flags.writeable):
-                raise ValueError("Prefilter reduction output must be a 1-D writable aligned C-contiguous array")
-            reduction_acc_type = _menudet_reduce_type_code(_reduction_out.dtype)
-            if reduction_op == B2_REDUCE_MOMENTS and (
-                    first.ndim != 1 or first.chunks[0] % first.blocks[0]):
-                raise ValueError("Moments prefilters require aligned 1-D chunks")
-            if reduction_op == B2_REDUCE_MOMENTS and any(
-                    type(value) is np.ndarray and np.shares_memory(_reduction_out, value)
-                    for value in inputs.values()):
-                raise ValueError("Moments partials must not overlap an input")
-            if (reduction_op == B2_REDUCE_NONE or reduction_src_type < 0 or reduction_acc_type < 0
-                    or (_arg_indices is None and not b2_block_reduce_supported(
-                        reduction_op, reduction_src_type, reduction_acc_type))):
-                raise ValueError("Unsupported Menudet prefilter reduction signature")
-        if _arg_indices is not None:
-            if (not b2_shared_reduction_rules_available()
-                    or _reduction_op not in ("native_min", "native_max") or _reduction_out is None
-                    or first.ndim != 1 or first.chunks[0] % first.blocks[0]
-                    or type(_arg_indices) is not np.ndarray or _arg_indices.ndim != 1
-                    or _arg_indices.size != _reduction_out.size or _arg_indices.dtype != np.dtype("int64")
-                    or not _arg_indices.flags.c_contiguous or not _arg_indices.flags.aligned
-                    or not _arg_indices.flags.writeable or _reduction_out.dtype != self.signature_dtype(-1)
-                    or np.shares_memory(_arg_indices, _reduction_out)):
-                raise ValueError("Invalid native index reduction buffers")
-        identity_map = (
-            bool(_skip_identity) and _reduction_out is not None and len(inputs) == 1
-            and self._identity_input in inputs and first.dtype == self.signature_dtype(-1)
-        )
-        if _candidate_blocks is not None or _prune_chunks:
-            if (_candidate_blocks is None or not inputs or first.ndim != 1 or _reduction_out is not None
-                    or _chunk_range is not None or _chunk_indices is not None or _block_items is not None):
-                raise ValueError("Candidate-block prefilters require 1-D full-domain inputs")
-            if _prune_chunks and out is None:
-                raise ValueError("Pruned prefilter chunks require a Blosc2 NDArray output")
-            _candidate_blocks = np.ascontiguousarray(_candidate_blocks, dtype=np.uint8)
-            if (_candidate_blocks.ndim != 1
-                    or _candidate_blocks.size < first.schunk.nchunks * (chunk_items // block_items)):
-                raise ValueError("Candidate-block bitmap is shorter than the chunk/block grid")
-        if _block_items is not None:
-            if (numpy_out is None or out is not None or _block_items <= 0
-                    or chunk_items % _block_items or _block_items % block_items):
-                raise ValueError("Invalid NumPy prefilter batch layout")
-            block_items = _block_items
-        block_bytes = sum(block_items * value.dtype.itemsize for value in inputs.values()
-                          if isinstance(value, NDArray))
-        threads = (max(1, min(blosc2.nthreads, (32 * 1024**2) // block_bytes))
-                   if block_bytes else blosc2.nthreads)
-        if _nthreads is not None:
-            if (numpy_out is None and _reduction_out is None) or not 1 <= _nthreads <= threads:
-                raise ValueError("Invalid NumPy prefilter thread count")
-            threads = _nthreads
-        if _chunk_range is not None:
-            if numpy_out is None or out is not None:
-                raise ValueError("Prefilter chunk ranges require a direct NumPy output")
-            begin, end = _chunk_range
-            if not 0 <= begin < end <= first.schunk.nchunks:
-                raise ValueError("Invalid prefilter chunk range")
-            threads = 1
-        if _chunk_indices is not None:
-            if (numpy_out is None and out is None) or _chunk_range is not None:
-                raise ValueError("Selected prefilter chunks require Blosc2 or NumPy output and no chunk range")
-            if out is None:
-                # NumPy callers can claim chunks from a shared queue across
-                # coarse workers. Compressed output retains block threading.
-                threads = 1
-        if out is None and numpy_out is None and _reduction_out is None:
-            numpy_out = np.empty(first.shape, dtype=self.signature_dtype(-1))
-        if numpy_out is not None:
-            if out is not None:
-                raise ValueError("Cannot specify both Blosc2 and NumPy prefilter outputs")
-            if (type(numpy_out) is not np.ndarray or numpy_out.shape != first.shape
-                    or numpy_out.dtype != self.signature_dtype(-1)):
-                raise ValueError("NumPy prefilter output must match the input shape and result dtype")
-            if (not numpy_out.flags.c_contiguous or not numpy_out.flags.aligned
-                    or not numpy_out.flags.writeable):
-                raise ValueError("NumPy prefilter output must be writable, aligned and C-contiguous")
-            if any(type(value) is np.ndarray and np.shares_memory(numpy_out, value)
-                   for value in inputs.values()):
-                raise ValueError("NumPy prefilter output must not overlap an input")
-        if _driver_input is not None:
-            if ((numpy_out is None and _reduction_out is None) or type(_driver_input) is not np.ndarray
-                    or _driver_input.dtype != np.dtype("uint8")
-                    or not _driver_input.flags.c_contiguous
-                    or _driver_input.nbytes != chunk_items * self.signature_dtype(-1).itemsize):
-                raise ValueError("Invalid shared prefilter driver buffer")
-        if out is None:
-            # Only a scheduling context is needed: no full-domain placeholder
-            # container and no result chunks are stored for a NumPy sink.
-            output = blosc2.uninit((chunk_items,), dtype=self.signature_dtype(-1),
-                                  chunks=(chunk_items,), blocks=(block_items,),
-                                  cparams=blosc2.CParams(clevel=1, nthreads=threads))
-            if _chunk_range is None:
-                _chunk_range = (0, first.schunk.nchunks)
-        else:
-            if (type(out) is not blosc2.NDArray or out.shape != first.shape
-                    or out.dtype != self.signature_dtype(-1)
-                    or out.chunks != first.chunks or out.blocks != first.blocks):
-                raise ValueError("Menudet prefilter output must match the input grid and result dtype")
-            if any(out is source for source in inputs.values()):
-                raise ValueError("Menudet prefilter output must not alias an input")
-            output = out
-        return output._execute_menudet_prefilter(
-            self, inputs, numpy_out=numpy_out, chunk_range=_chunk_range,
-            driver_input=_driver_input, diagonal=_diagonal, chunk_indices=_chunk_indices,
-            reduction_out=_reduction_out, reduction_op=reduction_op,
-            reduction_src_type=reduction_src_type, reduction_acc_type=reduction_acc_type,
-            candidate_blocks=_candidate_blocks, prune_chunks=bool(_prune_chunks),
-            identity_map=identity_map, arg_indices=_arg_indices)
+        raise MenudetError("Native runtime does not support logical arrays", status="unsupported_requirement")
 
     cdef object _cblosc2_eval_sources(self, inputs, readers, shape, size_t tile_items):
         cdef void *plan = NULL
@@ -3487,11 +1664,11 @@ cdef class MenudetArtifactHandle:
         cdef _TypedSourceState cb_state
         cdef size_t n = len(inputs), i, j
         cdef int rank = len(shape), rc, has_views = 0
-        if not b2_exec_available() or n == 0 or rank > 16 or n > 128 or tile_items == 0:
+        if n == 0 or rank > 16 or n > 128 or tile_items == 0:
             return None
         sig_names = [
-            (<bytes>self._native_name(k)).decode("utf-8")
-            for k in range(self._native_ninputs())
+            (<bytes>b2_core_kernel_name(self._handle, k)).decode("utf-8")
+            for k in range(b2_core_kernel_ninputs(self._handle))
         ]
         if set(inputs) != set(sig_names):
             return None
@@ -3520,10 +1697,7 @@ cdef class MenudetArtifactHandle:
         memset(&report, 0, sizeof(report))
         memset(&error, 0, sizeof(error))
         with nogil:
-            if self._is_core:
-                rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &plan, &error)
-            else:
-                rc = b2_exec_prepare_artifact_kernel(self._handle, 0, NULL, &plan, &error)
+            rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &plan, &error)
         if rc == -2:
             return None
         if rc:
@@ -3603,91 +1777,12 @@ cdef class MenudetArtifactHandle:
                 b2_exec_free(plan)
 
     def evaluate_sources(self, inputs, readers, shape, size_t tile_items=65536):
-        cdef b2_array_source *sources = NULL
-        cdef b2_array_options options
-        cdef b2_array_report report
-        cdef b2_artifact_error error
-        cdef int64_t domain[16]
-        cdef int64_t result_shape[16]
-        cdef int rank = len(shape), result_rank, rc, n = len(inputs), i, j
-        cdef me_dtype result_dtype
-        cdef size_t output_bytes
-        cdef np.ndarray array, bound, output
-        cdef bytes name
-        cdef object state, value
-        cdef list names = [key.encode('utf-8') for key in inputs]
-        cdef list owned = []
-        cdef list states = []
-        if not b2_array_sources_available() and not b2_exec_available():
-            raise NotImplementedError("Native runtime does not support storage readers")
-        if rank > 16 or n > 128 or tile_items == 0 or tile_items > 2147483647:
+        if len(shape) > 16 or len(inputs) > 128 or tile_items == 0 or tile_items > 2147483647:
             raise ValueError("Invalid storage-reader rank, input count or tile size")
         typed_res = self._cblosc2_eval_sources(inputs, readers, shape, tile_items)
         if typed_res is not None:
             return typed_res
-        if not b2_array_sources_available():
-            raise NotImplementedError("Native runtime does not support storage readers")
-        cdef void *eval_handle = self._handle
-        cdef void *legacy_handle = NULL
-        if self._is_core:
-            if not self._artifact_document:
-                raise NotImplementedError("Native runtime does not support storage readers")
-            legacy_handle = self._load_legacy_handle(&error)
-            eval_handle = legacy_handle
-        memset(&options, 0, sizeof(options))
-        options.version = 1
-        options.tile_items = tile_items
-        for i in range(rank):
-            domain[i] = shape[i]
-        try:
-            with nogil:
-                rc = b2_array_shape(eval_handle, rank, domain, &options, &result_rank, result_shape, &result_dtype, &error)
-            if rc:
-                raise_artifact_error(rc, &error)
-            output = np.empty(tuple(result_shape[i] for i in range(result_rank)), dtype=_numpy_dtype_from_me_dtype(result_dtype))
-            output_bytes = output.nbytes
-            if n:
-                sources = <b2_array_source *>calloc(n, sizeof(b2_array_source))
-                if sources == NULL:
-                    raise MemoryError()
-            for i, (key, value) in enumerate(inputs.items()):
-                name = names[i]
-                if b'\x00' in name:
-                    raise ValueError("Input names cannot contain NUL")
-                if key in readers:
-                    state = readers[key]
-                    states.append(state)
-                    sources[i].view.dtype = _me_dtype_from_numpy_dtype(state.dtype)
-                    sources[i].view.rank = len(state.reader.shape)
-                    if sources[i].view.rank > 16:
-                        raise ValueError("Storage reader rank limit exceeded")
-                    for j in range(sources[i].view.rank):
-                        sources[i].view.shape[j] = state.reader.shape[j]
-                    sources[i].read = storage_reader_callback
-                    sources[i].owner = <void *>state
-                else:
-                    array = np.asarray(value)
-                    bound = array_view_binding(array, &sources[i].view)
-                    owned.append(bound)
-                sources[i].view.name = name
-            with nogil:
-                rc = b2_array_eval_sources(eval_handle, sources, n, rank, domain, &options,
-                    np.PyArray_DATA(output), output_bytes, &report, &error)
-            for state in states:
-                if state.error is not None:
-                    raise state.error
-            if rc:
-                raise_artifact_error(rc, &error)
-            return output, {"temporary_bytes": report.temporary_bytes,
-                "gathered_bytes": report.gathered_bytes, "evaluated_tiles": report.evaluated_tiles,
-                "zero_copy_tiles": report.zero_copy_tiles, "fp_flags": report.fp_flags,
-                "fp_supported": bool(report.fp_supported), "tile_items": tile_items,
-                "maximum_reader_items": max((state.max_items for state in states), default=0),
-                "reader_bytes": sum(state.read_bytes for state in states)}
-        finally:
-            free(sources)
-            if legacy_handle != NULL:
-                b2_artifact_free(legacy_handle)
+        raise NotImplementedError("Native runtime does not support storage readers")
 
     def typed_plan(self):
         """Borrow the prepared kernel and its immutable compiler/FP policy."""
@@ -3696,10 +1791,7 @@ cdef class MenudetArtifactHandle:
         cdef int rc
         memset(&error, 0, sizeof(error))
         with nogil:
-            if self._is_core:
-                rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &result._plan, &error)
-            else:
-                rc = b2_exec_prepare_artifact_kernel(self._handle, 0, NULL, &result._plan, &error)
+            rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &result._plan, &error)
         if rc:
             raise_exec_error(rc, &error)
         result._borrowed_owners = (self,)
@@ -3709,8 +1801,10 @@ cdef class MenudetArtifactHandle:
 
     def evaluate_partitions(self, inputs, domain, partitions, selection=None,
                             unsigned raise_mask=0, size_t max_decode_bytes=67108864,
-                            size_t max_gather_bytes=67108864, bint _allow_unsupported=False):
+                            size_t max_gather_bytes=67108864, bint _allow_unsupported=False, _output=None,
+                            _chunk_shape=None, _TypedFieldSource _source=None, bint _independent_rows=False):
         """Evaluate an authored Menudet kernel across immutable logical partitions."""
+        cdef b2nd_source_t *reader = NULL
         cdef void *plan = NULL
         cdef void *schedule = NULL
         cdef b2_exec_meta metadata[128]
@@ -3722,11 +1816,12 @@ cdef class MenudetArtifactHandle:
         cdef b2_exec_storage_report report
         cdef me_error error
         cdef np.ndarray output, np_value
+        cdef b2nd_array_t *target = NULL
+        cdef void *out_ptr = NULL
+        cdef size_t out_bytes = 0
         cdef _TypedSourceState cb_state
         cdef size_t ndim = len(domain), n = len(inputs), i, j
         cdef int rc, admitted = 0, has_arrays = 0, has_views = 0, has_sources = 0
-        if not b2_exec_available():
-            raise NotImplementedError("Build with the C-Blosc2 typed executor")
         if ndim > 16 or len(partitions) != ndim or n > 128:
             raise ValueError("Invalid partition rank or input limit")
         memset(&spec, 0, sizeof(spec))
@@ -3734,10 +1829,7 @@ cdef class MenudetArtifactHandle:
         memset(&report, 0, sizeof(report))
         memset(&error, 0, sizeof(error))
         with nogil:
-            if self._is_core:
-                rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &plan, &error)
-            else:
-                rc = b2_exec_prepare_artifact_kernel(self._handle, 0, NULL, &plan, &error)
+            rc = b2_exec_prepare_core_kernel(self._handle, 0, NULL, &plan, &error)
         if rc:
             raise_exec_error(rc, &error)
         try:
@@ -3746,95 +1838,132 @@ cdef class MenudetArtifactHandle:
             if n != info.ninputs:
                 raise ValueError("Partition input count mismatch")
             sig_names = [
-                (<bytes>self._native_name(k)).decode("utf-8")
-                for k in range(self._native_ninputs())
+                (<bytes>b2_core_kernel_name(self._handle, k)).decode("utf-8")
+                for k in range(b2_core_kernel_ninputs(self._handle))
             ]
             if set(inputs) != set(sig_names):
                 raise ValueError("Partition input names disagree with signature")
             ordered = [inputs[name] for name in sig_names]
-            memset(metadata, 0, sizeof(metadata))
-            memset(arrays, 0, sizeof(arrays))
-            memset(views, 0, sizeof(views))
-            memset(sources, 0, sizeof(sources))
-            owners = []
-            cb_states = []
-            for i, value in enumerate(ordered):
-                if isinstance(value, NDArray):
-                    arrays[i] = <const void *>(<NDArray>value).array
-                    has_arrays = 1
-                    src_dtype = np.dtype(value.dtype).newbyteorder("=")
-                    src_shape = value.shape
-                elif type(value) is np.ndarray:
-                    np_value = value
-                    src_dtype = np_value.dtype.newbyteorder("=")
-                    src_shape = tuple(np_value.shape[k] for k in range(np_value.ndim))
-                    owners.append(typed_view_binding(np_value, &views[i]))
-                    has_views = 1
-                elif hasattr(value, "dtype") and hasattr(value, "shape") and callable(getattr(value, "read", None)):
-                    src_dtype = np.dtype(value.dtype).newbyteorder("=")
-                    src_shape = tuple(value.shape)
+            with HandleLocks([*ordered, _output]):
+                memset(metadata, 0, sizeof(metadata))
+                memset(arrays, 0, sizeof(arrays))
+                memset(views, 0, sizeof(views))
+                memset(sources, 0, sizeof(sources))
+                owners = []
+                cb_states = []
+                for i, value in enumerate(ordered):
+                    if isinstance(value, NDArray):
+                        arrays[i] = <const void *>(<NDArray>value).array
+                        has_arrays = 1
+                        src_dtype = np.dtype(value.dtype).newbyteorder("=")
+                        src_shape = value.shape
+                    elif type(value) is np.ndarray:
+                        np_value = value
+                        src_dtype = np_value.dtype.newbyteorder("=")
+                        src_shape = tuple(np_value.shape[k] for k in range(np_value.ndim))
+                        owners.append(typed_view_binding(np_value, &views[i]))
+                        has_views = 1
+                    elif type(value) is _TypedFieldSource or (
+                        hasattr(value, "dtype") and hasattr(value, "shape") and callable(getattr(value, "read", None))
+                    ):
+                        src_dtype = np.dtype(value.dtype).newbyteorder("=")
+                        src_shape = tuple(value.shape)
+                        if len(src_shape) > 16:
+                            raise ValueError("Partition input rank exceeded")
+                        if type(value) is _TypedFieldSource:
+                            _bind_field_source(value, src_dtype, src_shape, &sources[i])
+                        else:
+                            cb_state = _TypedSourceState(value, src_dtype, None)
+                            cb_states.append(cb_state)
+                            sources[i].read = _typed_source_read_cb
+                            sources[i].context = <void *>cb_state
+                        sources[i].dtype = _me_dtype_from_numpy_dtype(src_dtype)
+                        sources[i].itemsize = src_dtype.itemsize
+                        sources[i].ndim = len(src_shape)
+                        for j, ext in enumerate(src_shape):
+                            sources[i].shape[j] = ext
+                        has_sources = 1
+                    else:
+                        raise TypeError("Partition execution requires Blosc2, NumPy, or source adapter inputs")
                     if len(src_shape) > 16:
                         raise ValueError("Partition input rank exceeded")
-                    cb_state = _TypedSourceState(value, src_dtype, None)
-                    cb_states.append(cb_state)
-                    sources[i].dtype = _me_dtype_from_numpy_dtype(src_dtype)
-                    sources[i].itemsize = src_dtype.itemsize
-                    sources[i].ndim = len(src_shape)
+                    metadata[i].dtype = _me_dtype_from_numpy_dtype(src_dtype)
+                    metadata[i].itemsize = src_dtype.itemsize
+                    metadata[i].ndim = len(src_shape)
                     for j, ext in enumerate(src_shape):
-                        sources[i].shape[j] = ext
-                    sources[i].read = _typed_source_read_cb
-                    sources[i].context = <void *>cb_state
-                    has_sources = 1
-                else:
-                    raise TypeError("Partition execution requires Blosc2, NumPy, or source adapter inputs")
-                if len(src_shape) > 16:
-                    raise ValueError("Partition input rank exceeded")
-                metadata[i].dtype = _me_dtype_from_numpy_dtype(src_dtype)
-                metadata[i].itemsize = src_dtype.itemsize
-                metadata[i].ndim = len(src_shape)
-                for j, ext in enumerate(src_shape):
-                    metadata[i].shape[j] = ext
-            spec.ndim = ndim
-            for i in range(ndim):
-                spec.domain[i] = domain[i]
-                spec.partitions[i] = partitions[i]
-            if selection is not None:
-                sel_start, sel_stop = selection
-                if len(sel_start) != ndim or len(sel_stop) != ndim:
-                    raise ValueError("Invalid partition selection rank")
-                spec.has_selection = 1
+                        metadata[i].shape[j] = ext
+                spec.ndim = ndim
+                spec.independent_rows = _independent_rows
+                if _chunk_shape is not None and len(_chunk_shape) != ndim:
+                    raise ValueError("Invalid partition grid rank")
                 for i in range(ndim):
-                    spec.sel_start[i] = sel_start[i]
-                    spec.sel_stop[i] = sel_stop[i]
-            with nogil:
-                rc = b2_exec_specialize_partitions(
-                    plan, metadata if n else NULL, n, &spec, 64 * 1024 * 1024, &schedule, &error)
-            if rc:
-                raise_exec_error(rc, &error)
-            if b2_exec_schedule_describe(schedule, &info):
-                raise ValueError("Cannot describe partition schedule")
-            # Only this metadata/header-only admission result may select an old
-            # wrapper route. Never catch execution exceptions to infer admission.
-            with nogil:
-                rc = b2_exec_admit_partitions(
-                    schedule, arrays if has_arrays else NULL, views if has_views else NULL,
-                    sources if has_sources else NULL, n, &admitted, &error)
-            if rc:
-                raise_exec_error(rc, &error)
-            if not admitted:
-                if _allow_unsupported:
-                    return None
-                raise NotImplementedError("Partition storage binding is not admitted")
-            out_shape = tuple(info.output_shape[i] for i in range(info.output_ndim))
-            out_dtype = self.signature_dtype(-1)
-            output = np.empty(out_shape, dtype=out_dtype)
-            out_bytes = <size_t>output.nbytes
-            out_ptr = <void *>np.PyArray_DATA(output) if out_bytes else NULL
-            with nogil:
-                rc = b2_exec_execute_partitions(
-                    schedule, arrays if has_arrays else NULL, views if has_views else NULL,
-                    sources if has_sources else NULL, n, out_ptr, out_bytes, raise_mask,
-                    max_decode_bytes, max_gather_bytes, &report, &error)
+                    spec.domain[i] = domain[i]
+                    spec.partitions[i] = partitions[i]
+                    if _chunk_shape is not None:
+                        spec.chunk_shape[i] = _chunk_shape[i]
+                if selection is not None:
+                    sel_start, sel_stop = selection[:2]
+                    sel_step = selection[2] if len(selection) == 3 else (1,) * ndim
+                    if len(selection) not in (2, 3) or len(sel_start) != ndim or len(sel_stop) != ndim or len(sel_step) != ndim:
+                        raise ValueError("Invalid partition selection rank")
+                    spec.has_selection = 1
+                    for i in range(ndim):
+                        spec.sel_start[i] = sel_start[i]
+                        spec.sel_stop[i] = sel_stop[i]
+                        spec.sel_step[i] = sel_step[i]
+                with nogil:
+                    rc = b2_exec_specialize_partitions(
+                        plan, metadata if n else NULL, n, &spec, 64 * 1024 * 1024, &schedule, &error)
+                if rc:
+                    raise_exec_error(rc, &error)
+                if b2_exec_schedule_describe(schedule, &info):
+                    raise ValueError("Cannot describe partition schedule")
+                if _source is not None:
+                    if _source.reader == NULL or has_sources:
+                        return False
+                    reader = _source.reader
+                    _source.owners = (self, ordered, owners)
+                    _source.dtype = self.signature_dtype(-1)
+                    _source.shape = tuple(info.output_shape[i] for i in range(info.output_ndim))
+                # Only this metadata/header-only admission result may select an old
+                # wrapper route. Never catch execution exceptions to infer admission.
+                with nogil:
+                    rc = b2_exec_admit_partitions(
+                        schedule, arrays if has_arrays else NULL, views if has_views else NULL,
+                        sources if has_sources else NULL, n, &admitted, reader, &error)
+                if rc:
+                    raise_exec_error(rc, &error)
+                if _source is not None:
+                    return bool(admitted)
+                if not admitted:
+                    if _allow_unsupported:
+                        return None
+                    raise NotImplementedError("Partition storage binding is not admitted")
+                out_shape = tuple(info.output_shape[i] for i in range(info.output_ndim))
+                out_dtype = self.signature_dtype(-1)
+                if _output is None:
+                    output = np.empty(out_shape, dtype=out_dtype)
+                    out_bytes = <size_t>output.nbytes
+                    out_ptr = <void *>np.PyArray_DATA(output) if out_bytes else NULL
+                elif isinstance(_output, NDArray) and _output.dtype == out_dtype:
+                    target = (<NDArray>_output).array
+                    out_bytes = _output.schunk.chunksize
+                else:
+                    raise ValueError("Invalid partition destination")
+                if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM and target == NULL):
+                    try:
+                        with nogil:
+                            rc = b2_exec_execute_partitions(
+                                schedule, arrays if has_arrays else NULL, views if has_views else NULL,
+                                sources if has_sources else NULL, n, out_ptr, out_bytes, target, raise_mask,
+                                max_decode_bytes, max_gather_bytes, &report, &error)
+                    finally:
+                        _nogil_exit()
+                else:
+                    rc = b2_exec_execute_partitions(
+                        schedule, arrays if has_arrays else NULL, views if has_views else NULL,
+                        sources if has_sources else NULL, n, out_ptr, out_bytes, target, raise_mask,
+                        max_decode_bytes, max_gather_bytes, &report, &error)
             for cb_state in cb_states:
                 if cb_state.error is not None:
                     raise cb_state.error
@@ -3842,8 +1971,12 @@ cdef class MenudetArtifactHandle:
                 raise _typed_exec_error(
                     rc, (<bytes>error.message).decode("utf-8", "replace"),
                     report.execution.fp.flags, report.execution.fp.supported, 0, 0)
-            return output, {
+            return (output if _output is None else _output), {
                 "route": "c-blosc2-logical-partitions",
+                "tasks": report.execution.tasks,
+                "output_buffer_bytes": report.output_buffer_bytes,
+                "write_calls": report.write_calls,
+                "written_bytes": report.written_bytes,
                 "logical_partitions": tuple(partitions),
                 "evaluated_groups": report.evaluated_groups,
                 "max_group_items": report.max_group_items,
@@ -3884,7 +2017,7 @@ cdef class MenudetArtifactHandle:
         cdef int rc
         cdef Py_ssize_t i
         cdef size_t count
-        output = np.empty(shape, dtype=_numpy_dtype_from_me_dtype(self._native_output()))
+        output = np.empty(shape, dtype=_numpy_dtype_from_me_dtype(b2_core_kernel_output(self._handle)))
         count = output.size
         if n:
             bindings = <b2_artifact_input *> calloc(n, sizeof(b2_artifact_input))
@@ -3903,327 +2036,12 @@ cdef class MenudetArtifactHandle:
                 bindings[i].data = np.PyArray_DATA(array)
                 bindings[i].nitems = array.size
             with nogil:
-                if self._is_core:
-                    rc = b2_core_kernel_eval(self._handle, bindings, <int>n, np.PyArray_DATA(output), count, &error)
-                else:
-                    rc = b2_artifact_eval(self._handle, bindings, <int>n, np.PyArray_DATA(output), count, &error)
+                rc = b2_core_kernel_eval(self._handle, bindings, <int>n, np.PyArray_DATA(output), count, &error)
             if rc:
                 raise_artifact_error(rc, &error)
             return output
         finally:
             free(bindings)
-
-
-cdef class MenudetResidentPrefilter:
-    """Own native worker resources, never numerical inputs or result arrays.
-
-    Each instance is exclusively leased to one invocation at a time. The Python
-    configured schedule keeps one instance per calling thread, not one global
-    mutable context. All callbacks and chunk traversal run without the GIL.
-    """
-    cdef MenudetArtifactHandle owner
-    cdef NativeGraphHandle graph
-    cdef blosc2_context *context
-    cdef menudet_prefilter_state state
-    cdef blosc2_prefilter_params parameters
-    cdef uint8_t *placeholder
-    cdef int32_t placeholder_capacity
-    cdef int workers_capacity
-    cdef object shape, output_dtype, input_dtypes, names
-    cdef int itemsize, nworkers, block_items
-    cdef int64_t count, chunk_items
-    cdef bint running
-    cdef size_t invocations
-
-    def __cinit__(self):
-        self.context = NULL
-        self.placeholder = NULL
-        self.workers_capacity = 0
-        memset(&self.state, 0, sizeof(self.state))
-        memset(&self.parameters, 0, sizeof(self.parameters))
-
-    def __init__(self, MenudetArtifactHandle owner, shape, int workers=1, int block_items=32768,
-                 int64_t chunk_items=0, NativeGraphHandle graph=None):
-        cdef blosc2_cparams cparams = BLOSC2_CPARAMS_DEFAULTS
-        if self.owner is not None:
-            raise RuntimeError("Resident prefilter context is already initialized")
-        self._rebind(owner, shape, workers, block_items, chunk_items, graph)
-        self.parameters.user_data = &self.state
-        self.parameters.output_is_disposable = True
-        self.parameters.output_typesize = self.itemsize
-        cparams.clevel = 1
-        cparams.typesize = self.itemsize
-        cparams.nthreads = self.nworkers
-        cparams.blocksize = block_items * self.itemsize
-        cparams.splitmode = blosc2.SplitMode.NEVER_SPLIT.value
-        memset(cparams.filters, 0, sizeof(cparams.filters))
-        memset(cparams.filters_meta, 0, sizeof(cparams.filters_meta))
-        cparams.prefilter = menudet_menudet_prefilter
-        cparams.preparams = &self.parameters
-        self.context = blosc2_create_cctx(cparams)
-        if self.context == NULL:
-            raise MemoryError("Cannot create resident prefilter context")
-
-    cdef bint _rebind(self, MenudetArtifactHandle owner, object shape, int workers, int block_items,
-                      int64_t chunk_items, NativeGraphHandle graph) except -1:
-        cdef int i, tid, ninputs, nworkers, itemsize
-        cdef int32_t needed_placeholder
-        cdef int64_t count = 1, dim, maximum_chunk_items, resolved_chunk_items, maximum_blocks
-        cdef uint8_t *new_placeholder
-        cdef menudet_prefilter_worker *new_workers
-        if owner is None or owner._handle == NULL:
-            raise ValueError("Resident prefilters require an initialized artifact")
-        if blosc2.IS_WASM or not b2_artifact_descriptor_available():
-            raise NotImplementedError("Resident prefilters require the host descriptor runtime")
-        if not 1 <= workers <= 32 or not 128 <= block_items <= 1048576 or block_items % 128:
-            raise ValueError("Invalid resident prefilter worker count or block geometry")
-        if owner._resident_meta is None:
-            if owner._native_rank():
-                raise NotImplementedError("Resident prefilters require a proven context-free artifact")
-            info = owner.descriptor_info()
-            if info["cardinality"] != "elementwise" or not 1 <= len(info["inputs"]) <= 128:
-                raise NotImplementedError("Resident prefilters require an elementwise numeric signature")
-            output_dtype = owner.signature_dtype(-1)
-            input_dtypes = info["inputs"]
-            if any(dtype.kind not in "biuf" or dtype.itemsize > 8
-                   for dtype in (*input_dtypes.values(), output_dtype)):
-                raise NotImplementedError("Resident prefilters require native numeric dtypes")
-            owner._resident_meta = (output_dtype, input_dtypes, tuple(input_dtypes))
-        else:
-            output_dtype, input_dtypes, _ = owner._resident_meta
-        if graph is None:
-            if owner._native_partitionable() <= 0:
-                raise NotImplementedError("Resident prefilters require an authoritative partitioning proof")
-        elif owner._attested_graph is not graph:
-            # Configured kernels are imported from this very graph's map JSON.
-            # A conservative artifact rejection of checked weak captures does
-            # not replace the graph's stronger whole-expression proof.
-            graph_info = graph.info()
-            if not graph_info["partitionable"] or graph_info["stages"] != 1:
-                raise NotImplementedError("The native graph rejected partitioned execution")
-            if graph_info["inputs"] != input_dtypes or graph_info["inferred_dtype"] != output_dtype:
-                raise ValueError("Graph proof and resident artifact signatures disagree")
-            map_doc = <bytes>b2_graph_map_json(graph._handle)
-            if owner._artifact_document != map_doc:
-                import json
-                expected = json.loads(map_doc)
-                actual = json.loads(owner._artifact_document)
-                expected_source = expected.pop("source")
-                actual_source = actual.pop("source")
-                expected_source = "\n".join(
-                    line for line in expected_source.splitlines()
-                    if not line.lstrip().startswith("# me:compiler=")).strip()
-                actual_source = "\n".join(
-                    line for line in actual_source.splitlines()
-                    if not line.lstrip().startswith("# me:compiler=")).strip()
-                # Only compiler selection may differ from the proven recipe. In
-                # particular, equal source text alone would not attest captures.
-                if expected != actual or expected_source != actual_source:
-                    raise ValueError("Graph proof and resident artifact documents disagree")
-            owner._attested_graph = graph
-        normalized_shape = tuple(d.__index__() for d in shape)
-        for dim in normalized_shape:
-            if dim <= 0:
-                raise ValueError("Resident prefilters require a nonempty domain")
-            count *= dim
-        if count > 2**63 - 1:
-            raise ValueError("Resident prefilter domain is too large")
-        itemsize = output_dtype.itemsize
-        nworkers = min(workers, (count + block_items - 1) // block_items)
-        # There is no full-chunk driver allocation: only bounded per-block
-        # worker scratch and a small placeholder/index table. Use the valid
-        # NumPy sink's address range up to the ordinary Blosc2 chunk-size limit.
-        maximum_chunk_items = (((INT_MAX - BLOSC2_MAX_OVERHEAD) // itemsize)
-                               // block_items) * block_items
-        if (chunk_items < 0 or chunk_items > (INT_MAX - BLOSC2_MAX_OVERHEAD) // itemsize
-                or (0 < chunk_items < count and chunk_items % block_items)):
-            raise ValueError("Invalid resident prefilter chunk geometry")
-        resolved_chunk_items = min(count, chunk_items if chunk_items else maximum_chunk_items)
-        if self.context != NULL and (self.itemsize != itemsize or self.nworkers != nworkers
-                                     or self.block_items != block_items):
-            return False
-        maximum_blocks = (resolved_chunk_items + block_items - 1) // block_items
-        needed_placeholder = BLOSC2_MAX_OVERHEAD + max(128, maximum_blocks * (4 + 4 * itemsize))
-        if needed_placeholder > self.placeholder_capacity or self.placeholder == NULL:
-            new_placeholder = <uint8_t *>malloc(needed_placeholder)
-            if new_placeholder == NULL:
-                raise MemoryError()
-            free(self.placeholder)
-            self.placeholder = new_placeholder
-            self.placeholder_capacity = needed_placeholder
-        names = owner._resident_meta[2]
-        ninputs = len(names)
-        if ninputs > self.workers_capacity or self.state.workers == NULL:
-            new_workers = <menudet_prefilter_worker *>calloc(nworkers,
-                sizeof(menudet_prefilter_worker) + ninputs * sizeof(b2_artifact_buffer))
-            if new_workers == NULL:
-                raise MemoryError()
-            free(self.state.workers)
-            self.state.workers = new_workers
-            self.workers_capacity = ninputs
-        self.owner = owner
-        self.graph = graph
-        self.shape = normalized_shape
-        self.output_dtype = output_dtype
-        self.input_dtypes = input_dtypes
-        self.names = names
-        self.count = count
-        self.itemsize = itemsize
-        self.nworkers = nworkers
-        self.block_items = block_items
-        self.chunk_items = resolved_chunk_items
-        self.state.artifact = owner._handle
-        self.state.is_core = owner._is_core
-        self.state.resident = True
-        self.state.grid_ndim = 1
-        self.state.size = count
-        self.state.chunk_items = resolved_chunk_items
-        self.state.block_items = block_items
-        self.state.ninputs = ninputs
-        self.state.nworkers = nworkers
-        for i in range(ninputs):
-            self.state.signature[i].name = owner._native_name(i)
-            self.state.signature[i].dtype = owner._native_dtype(i)
-            self.state.signature[i].itemsize = owner._native_width(i)
-        for tid in range(nworkers):
-            self.state.workers[tid].bindings = (
-                <b2_artifact_buffer *>(self.state.workers + nworkers) + tid * self.workers_capacity)
-            for i in range(ninputs):
-                self.state.workers[tid].bindings[i] = self.state.signature[i]
-        return True
-
-    def __dealloc__(self):
-        if self.context != NULL:
-            blosc2_free_ctx(self.context)
-        free(self.state.workers)
-        free(self.placeholder)
-
-    cdef int _schedule(self, int32_t *encoded, size_t *chunks, size_t *discarded) noexcept nogil:
-        """evaluate()'s chunk loop: adds to *chunks and *discarded, leaves the last result in *encoded and
-        returns the first error code, or 0.  The disposable prefilter ignores its scheduling source and
-        writes directly to the real sink. Borrow that same sink's valid address range as the driver: no
-        dummy input allocation or numerical copy."""
-        cdef int64_t origin = 0, live
-        cdef int32_t nbytes
-        cdef int tid, rc = 0
-        cdef blosc2_prefilter_params tail_params
-        while origin < self.count:
-            live = min(self.chunk_items, self.count - origin)
-            nbytes = <int32_t>(live * self.itemsize)
-            self.state.resident_origin = origin
-            self.state.resident_chunk_items = live
-            if live <= self.state.block_items:
-                # A single-block chunk needs no thread pool and must not
-                # let C-Blosc2's tuner shrink context->blocksize.
-                tail_params = self.parameters
-                tail_params.tid = 0
-                tail_params.nchunk = <int32_t>chunks[0]
-                tail_params.nblock = 0
-                tail_params.output = self.placeholder
-                tail_params.output_size = 0
-                menudet_menudet_prefilter(&tail_params)
-                encoded[0] = BLOSC2_MAX_OVERHEAD
-            else:
-                encoded[0] = blosc2_compress_ctx(self.context,
-                    self.state.numpy_output + origin * self.itemsize, nbytes,
-                    self.placeholder, self.placeholder_capacity)
-            chunks[0] += 1
-            if encoded[0] <= 0:
-                rc = encoded[0]
-                break
-            discarded[0] += encoded[0]
-            for tid in range(self.nworkers):
-                if self.state.workers[tid].status:
-                    rc = self.state.workers[tid].status
-                    break
-            if rc:
-                break
-            origin += live
-        return rc
-
-    def evaluate(self, inputs, out=None):
-        cdef np.ndarray array, output
-        cdef list owned = []
-        cdef int i, tid, rc = 0, active_workers = 0
-        cdef int32_t encoded = 0
-        cdef size_t discarded = 0, chunks = 0
-        cdef menudet_prefilter_worker *worker
-        if self.context == NULL:
-            raise RuntimeError("Resident prefilter context is not initialized")
-        if self.running:
-            raise RuntimeError("Resident prefilter context is already in use")
-        if set(inputs) != set(self.names):
-            raise ValueError("Resident prefilter inputs disagree with the artifact signature")
-        output = np.empty(self.shape, dtype=self.output_dtype) if out is None else out
-        if (type(output) is not np.ndarray or (<object>output).shape != self.shape
-                or output.dtype != self.output_dtype or not output.flags.c_contiguous
-                or not output.flags.aligned or not output.flags.writeable):
-            raise ValueError("Invalid resident prefilter output shape, dtype or layout")
-        # Complete all Python preflight before binding any borrowed data pointer.
-        for name in self.names:
-            value = inputs[name]
-            if (type(value) is not np.ndarray or value.shape != self.shape
-                    or value.dtype != self.input_dtypes[name] or not value.flags.c_contiguous
-                    or not value.flags.aligned or not value.dtype.isnative):
-                raise ValueError("Invalid resident prefilter input shape, dtype or layout")
-            if np.shares_memory(output, value):
-                raise ValueError("Resident prefilter output must not overlap an input")
-            owned.append(value)
-        self.running = True
-        try:
-            self.state.status = 0
-            self.state.error_block = 0
-            memset(&self.state.error, 0, sizeof(self.state.error))
-            self.state.numpy_output = <uint8_t *>output.data
-            for i in range(self.state.ninputs):
-                array = owned[i]
-                self.state.numpy_inputs[i] = <const uint8_t *>array.data
-            for tid in range(self.nworkers):
-                worker = &self.state.workers[tid]
-                worker.status = 0
-                worker.error_block = 0
-                worker.fp_flags = 0
-                worker.fp_supported = 1
-                worker.evaluated_blocks = 0
-                worker.output_zero_fill_bytes = 0
-                memset(&worker.error, 0, sizeof(worker.error))
-            if _nogil_enter(True):
-                with nogil:
-                    rc = self._schedule(&encoded, &chunks, &discarded)
-                _nogil_exit()
-            else:
-                rc = self._schedule(&encoded, &chunks, &discarded)
-            menudet_prefilter_merge(&self.state)
-            if self.state.status:
-                try:
-                    raise_artifact_error(self.state.status, &self.state.error)
-                except Exception as error:
-                    error.fp_status = {"flags": self.state.fp_flags, "supported": bool(self.state.fp_supported)}
-                    raise
-            if encoded <= 0:
-                raise RuntimeError(f"Resident prefilter scheduling failed: {rc}")
-            for tid in range(self.nworkers):
-                active_workers += self.state.workers[tid].evaluated_blocks != 0
-            return output, {"route": "resident-prefilter", "tasks": self.nworkers,
-                "threads": self.nworkers, "threads_used": active_workers,
-                "evaluated_blocks": self.state.evaluated_blocks, "chunk_calls": chunks,
-                "block_items": self.state.block_items, "chunk_items": self.chunk_items,
-                "first_touch_order": "striped", "driver_buffer_bytes": 0,
-                "discarded_output_bytes": discarded, "context_reused": self.invocations != 0,
-                "fp_flags": self.state.fp_flags, "fp_supported": bool(self.state.fp_supported),
-                "input_buffer_bytes": 0, "output_copy_bytes": 0, "normalization_bytes": 0}
-        finally:
-            # Neither cached native contexts nor their bindings retain operands,
-            # even after partial execution or a worker error. compress_ctx joins.
-            self.state.numpy_output = NULL
-            for i in range(self.state.ninputs):
-                self.state.numpy_inputs[i] = NULL
-            for tid in range(self.nworkers):
-                for i in range(self.state.ninputs):
-                    self.state.workers[tid].bindings[i].data = NULL
-                    self.state.workers[tid].bindings[i].capacity = 0
-            self.invocations += 1
-            self.running = False
 
 
 def me_output_dtype(expression, operands):
@@ -4235,8 +2053,7 @@ def me_output_dtype(expression, operands):
     fixed itemsize and string widths are known only to miniexpr's own inference
     (e.g. `<U20` + `<U15` -> `<U34`).
 
-    Returns a numpy dtype, or None when miniexpr cannot compile the expression,
-    in which case the caller should use its numpy fallback.
+    Returns a NumPy dtype, or None when MiniExpr cannot infer the expression.
     """
     cdef Py_ssize_t n = len(operands)
     cdef me_input_spec* variables = NULL
@@ -4313,85 +2130,6 @@ def me_output_dtype(expression, operands):
         for i in range(built):
             free(<void *>variables[i].name)
         free(variables)
-
-
-cdef inline void _free_me_udata_tables(me_udata* udata, b2nd_array_t** inputs_,
-                                       uint8_t** np_data, int32_t* np_typesizes):
-    """Release the per-input tables and the udata block itself.
-
-    ``_fill_me_udata`` has half a dozen allocation-failure exits; routing them
-    all through here is what keeps the tables from drifting apart, which they
-    already had once -- ``np_data``/``np_typesizes`` arrived later and every
-    exit but the first kept freeing only ``inputs``.  ``free(NULL)`` is a no-op,
-    so no exit needs to know which tables it got as far as allocating.
-    """
-    free(inputs_)
-    free(np_data)
-    free(np_typesizes)
-    free(udata)
-
-
-cdef int _me_compile_nd_configured(const char *expression, const me_variable *variables,
-    int n, me_dtype dtype, int ndims, const int64_t *shape, const int32_t *chunkshape,
-    const int32_t *blockshape, int jit_mode, int *error, me_expr **out_expr) except *:
-    options = blosc2.jit_config.execution_options()
-    cdef bytes math_bytes = options["math_backend"].encode("utf-8") if options["math_backend"] is not None else b""
-    cdef bytes configured_expression
-    cdef str expression_text
-    cdef list parameter_names
-    if math_bytes:
-        # Plain miniexpr expressions do not consult the DSL math policy. A
-        # function wrapper selects the same validated DSL path without a source
-        # pragma, so author pragmas remain authoritative.
-        expression_text = (<bytes>expression).decode("utf-8")
-        if not any(line.lstrip().startswith("def ") for line in expression_text.splitlines()):
-            parameter_names = [(<bytes>variables[i].name).decode("utf-8") for i in range(n)]
-            expression_text = f"def __me_math({', '.join(parameter_names)}):\n    return {expression_text}"
-            configured_expression = expression_text.encode("utf-8")
-            expression = configured_expression
-    cdef bytes compiler_bytes = options["compiler"].encode("utf-8") if options["compiler"] is not None else b""
-    cdef bytes flags_bytes = options["cflags"].encode("utf-8") if options["cflags"] is not None else b""
-    cdef bytes cache_bytes = options["cache_dir"].encode("utf-8") if options["cache_dir"] is not None else b""
-    cdef me_jit_options native_options
-    native_options.compiler = <const char *>compiler_bytes if compiler_bytes else NULL
-    native_options.cflags = <const char *>flags_bytes if flags_bytes else NULL
-    native_options.cache_dir = <const char *>cache_bytes if cache_bytes else NULL
-    native_options.trace = int(options["trace"])
-    native_options.compiler_output = int(options["compiler_output"])
-    native_options.math_backend = <const char *>math_bytes if math_bytes else NULL
-    return me_compile_nd_jit_options(expression, variables, n, dtype, ndims, shape,
-                                    chunkshape, blockshape, jit_mode, &native_options, error, out_expr)
-
-
-cdef inline str _me_compile_status_name(int rc):
-    if rc == ME_COMPILE_SUCCESS:
-        return "ME_COMPILE_SUCCESS"
-    if rc == ME_COMPILE_ERR_OOM:
-        return "ME_COMPILE_ERR_OOM"
-    if rc == ME_COMPILE_ERR_PARSE:
-        return "ME_COMPILE_ERR_PARSE"
-    if rc == ME_COMPILE_ERR_INVALID_ARG:
-        return "ME_COMPILE_ERR_INVALID_ARG"
-    if rc == ME_COMPILE_ERR_REDUCTION_INVALID:
-        return "ME_COMPILE_ERR_REDUCTION_INVALID"
-    if rc == ME_COMPILE_ERR_VAR_MIXED:
-        return "ME_COMPILE_ERR_VAR_MIXED"
-    if rc == ME_COMPILE_ERR_VAR_UNSPECIFIED:
-        return "ME_COMPILE_ERR_VAR_UNSPECIFIED"
-    if rc == ME_COMPILE_ERR_INVALID_ARG_TYPE:
-        return "ME_COMPILE_ERR_INVALID_ARG_TYPE"
-    if rc == ME_COMPILE_ERR_MIXED_TYPE_NESTED:
-        return "ME_COMPILE_ERR_MIXED_TYPE_NESTED"
-    return "ME_COMPILE_ERR_UNKNOWN"
-
-
-cdef inline str _me_compile_error_details(int rc, int error):
-    cdef str details = f"{_me_compile_status_name(rc)} ({rc})"
-    if rc == ME_COMPILE_ERR_PARSE and error > 0:
-        details += f", parse_error_pos={error}"
-    elif error != 0:
-        details += f", error_pos={error}"
-    return details
 
 
 @cython.cdivision(True)
@@ -4671,12 +2409,6 @@ cdef c_bool _python_codec_ids[256]
 cdef c_bool _python_filter_ids[256]
 cdef c_bool _python_ids_registered = False
 
-cdef inline c_bool _prefilter_runs_python(blosc2_prefilter_fn prefilter) noexcept:
-    """Whether `prefilter` is set and calls Python, i.e. is not the C-only miniexpr, matmul or menudet one."""
-    return (prefilter != NULL and prefilter != <blosc2_prefilter_fn>miniexpr_prefilter
-            and prefilter != <blosc2_prefilter_fn>matmul_prefilter
-            and prefilter != <blosc2_prefilter_fn>menudet_menudet_prefilter)
-
 cdef inline c_bool _uses_python_filter(const blosc2_cparams *cparams) noexcept:
     cdef int i
     for i in range(BLOSC2_MAX_FILTERS):
@@ -4690,7 +2422,7 @@ cdef c_bool _cctx_can_release_gil(blosc2_context *cctx) noexcept:
     cdef blosc2_cparams cparams
     if blosc2.IS_WASM or cctx == NULL or blosc2_ctx_get_cparams(cctx, &cparams) < 0:
         return False
-    return not (_prefilter_runs_python(cparams.prefilter) or _python_codec_ids[cparams.compcode]
+    return not (cparams.prefilter != NULL or _python_codec_ids[cparams.compcode]
                 or _uses_python_filter(&cparams))
 
 cdef c_bool _can_compress_without_gil(blosc2_context *cctx) noexcept:
@@ -4776,7 +2508,6 @@ cdef int64_t _store_data(blosc2_schunk *schunk, _write_op op, int64_t nchunk, da
         PyBuffer_Release(&buf)
     if rc < 0:
         _raise_callback_error()
-        _raise_miniexpr_error(schunk.storage.cparams)
         raise RuntimeError(error)
     return rc
 
@@ -4808,8 +2539,7 @@ cdef _check_cparams(blosc2_cparams *cparams):
             raise ValueError("Cannot use multi-threading with user defined Python codecs")
         if _uses_python_filter(cparams):
             raise ValueError("Cannot use multi-threading with user defined Python filters")
-        if _prefilter_runs_python(cparams.prefilter):
-            raise ValueError("`nthreads` must be 1 when a prefilter is set")
+        if cparams.prefilter != NULL:
             raise ValueError("`nthreads` must be 1 when a prefilter is set")
 
 cdef _check_dparams(blosc2_dparams* dparams, blosc2_cparams* cparams=NULL):
@@ -5366,8 +3096,8 @@ cdef inline c_bool _nogil_enter(c_bool release) noexcept:
     releases the GIL goes through here, except opening a frame and lock(): nothing needs to wait for
     them, as they run no codec or filter from Python and use neither the global context nor (unless
     BLOSC_NTHREADS asks for it) a thread pool, and most of them can wait for another thread's frame
-    lock.  miniexpr's native graph and artifact calls reach C-Blosc2 only through native span
-    readers, so of those only NativeGraphSchedule._execute_sources_bound() counts."""
+    lock. Typed resident and storage executors can use C worker pools and are counted too.
+    Serial callbacks acquire the GIL and their Blosc2 operations count their own calls."""
     global _nogil_calls
     if release and not _nogil_calls_blocked:
         _nogil_calls += 1
@@ -5923,27 +3653,6 @@ cdef class SChunk:
         return _store_data(self.schunk, _WRITE_UPDATE, nchunk, data,
                            "Could not compress and update the chunk")
 
-    # This is used internally for prefiltering
-    @_handle_locked
-    def _prefilter_data(self, nchunk, data, chunk_data):
-        cdef Py_buffer buf
-        PyObject_GetBuffer(data, &buf, PyBUF_SIMPLE)
-        cdef Py_buffer chunk_buf
-        PyObject_GetBuffer(chunk_data, &chunk_buf, PyBUF_SIMPLE)
-        self.schunk.current_nchunk = nchunk  # prefilter needs this value to be set
-        cdef int size
-        try:
-            size = _compress_ctx(self.schunk.cctx, buf.buf, <int32_t> buf.len, chunk_buf.buf,
-                                 <int32_t> chunk_buf.len)
-        finally:
-            PyBuffer_Release(&buf)
-            PyBuffer_Release(&chunk_buf)
-        _raise_miniexpr_error(self.schunk.storage.cparams)
-        _check_rc(size, "Could not compress the data")
-        if size == 0:
-            raise RuntimeError("The result could not fit ")
-        return size
-
     @_handle_locked
     def get_slice(self, start=0, stop=None, out=None):
         _one_thread_for_python_callbacks(self.schunk)
@@ -6245,71 +3954,11 @@ cdef class SChunk:
         self._remove_prefilter(func_name, _new_ctx)
 
     cdef _remove_prefilter(self, func_name, _new_ctx):
-        cdef udf_udata* udf_data
         cdef user_filters_udata* udata
-        cdef mm_udata* mm_data
-        cdef me_udata* me_data
-        cdef me_input_cache_s* input_cache
-        cdef int i, tid
-
         if func_name is not None and func_name in blosc2.prefilter_funcs:
             del blosc2.prefilter_funcs[func_name]
 
-        # Clean up the miniexpr handle if this is a miniexpr_prefilter
-        if self.schunk.storage.cparams.prefilter == <blosc2_prefilter_fn>miniexpr_prefilter:
-            if self.schunk.storage.cparams.preparams != NULL:
-                me_data = <me_udata*>self.schunk.storage.cparams.preparams.user_data
-                if me_data != NULL:
-                    for tid in range(256):
-                        if me_data.workers[tid].owned_buffers != NULL:
-                            for i in range(me_data.ninputs):
-                                if me_data.workers[tid].owned_buffers[i] != NULL:
-                                    free(me_data.workers[tid].owned_buffers[i])
-                            free(me_data.workers[tid].owned_buffers)
-                        if me_data.workers[tid].decoders != NULL:
-                            for i in range(me_data.ninputs):
-                                if me_data.workers[tid].decoders[i] != NULL:
-                                    blosc2_free_ctx(me_data.workers[tid].decoders[i])
-                            free(me_data.workers[tid].decoders)
-                        if me_data.workers[tid].owned_capacities != NULL:
-                            free(me_data.workers[tid].owned_capacities)
-                        if me_data.workers[tid].input_buffers != NULL:
-                            free(me_data.workers[tid].input_buffers)
-                    if me_data.input_chunk_caches != NULL:
-                        for i in range(me_data.ninputs):
-                            input_cache = &me_data.input_chunk_caches[i]
-                            if input_cache.data != NULL:
-                                free(input_cache.data)
-                                input_cache.data = NULL
-                            input_cache.nchunk = -1
-                            input_cache.state = ME_CACHE_EMPTY
-                            if input_cache.state_lock != NULL:
-                                PyThread_free_lock(input_cache.state_lock)
-                                input_cache.state_lock = NULL
-                            if input_cache.ready_lock != NULL:
-                                PyThread_free_lock(input_cache.ready_lock)
-                                input_cache.ready_lock = NULL
-                        free(me_data.input_chunk_caches)
-                    if me_data.inputs != NULL:
-                        free(me_data.inputs)
-                    if me_data.np_data != NULL:
-                        free(me_data.np_data)
-                    if me_data.np_typesizes != NULL:
-                        free(me_data.np_typesizes)
-                    if me_data.miniexpr_handle != NULL:  # XXX do we really need the conditional?
-                        me_free(me_data.miniexpr_handle)
-                    b2_formula_grid_free(me_data.formula_grid_handle)
-                    if me_data.eval_params != NULL:
-                        free(me_data.eval_params)
-                    free(me_data)
-        elif self.schunk.storage.cparams.prefilter == <blosc2_prefilter_fn>matmul_prefilter:
-            if self.schunk.storage.cparams.preparams != NULL:
-                mm_data = <mm_udata*>self.schunk.storage.cparams.preparams.user_data
-                if mm_data != NULL:
-                    if mm_data.inputs != NULL:
-                        free(mm_data.inputs)
-                    free(mm_data)
-        elif self.schunk.storage.cparams.prefilter != NULL:
+        if self.schunk.storage.cparams.prefilter != NULL:
             # From Python the preparams->udata with always have the field py_func
             if self.schunk.storage.cparams.preparams != NULL:
                 udata = <user_filters_udata*>self.schunk.storage.cparams.preparams.user_data
@@ -6405,547 +4054,1056 @@ cdef int general_filler(blosc2_prefilter_params *params):
     return 0
 
 
-cdef inline int _miniexpr_fail(me_worker_s *worker, const char *error) noexcept nogil:
-    """Error exit of aux_miniexpr(): keep the worker's first `error` for _raise_miniexpr_error()."""
-    if worker.error == NULL:
-        worker.error = error
-    return -1
+cdef inline c_bool _reads_need_python(blosc2_schunk *sc) noexcept:
+    """Check the array configuration before admitting reads on native workers."""
+    return _python_codec_ids[sc.storage.cparams.compcode] or _uses_python_filter(sc.storage.cparams)
 
-# Auxiliary function for miniexpr as a prefilter
-# Only meant for (input and output) arrays that are blosc2.NDArray objects.
-# cdivision: ZeroDivisionError checks take the GIL; all operands are sizes and indices, divisors > 0.
-@cython.cdivision(True)
-cdef int aux_miniexpr(me_udata *udata, int64_t nchunk, int32_t nblock,
-                      c_bool is_postfilter, uint8_t *params_output, int32_t typesize,
-                      int32_t tid) noexcept nogil:
-    # Declare all C variables at the beginning
-    cdef int64_t chunk_ndim[B2ND_MAX_DIM]
-    cdef int64_t block_ndim[B2ND_MAX_DIM]
-    cdef int64_t start_ndim[B2ND_MAX_DIM]
-    cdef int64_t stop_ndim[B2ND_MAX_DIM]
-    cdef int64_t buffershape[B2ND_MAX_DIM]
-    # Raw-NumPy-input gather (odometer copy of a block out of a C-order buffer)
-    cdef int64_t counter[B2ND_MAX_DIM]
-    cdef int64_t shape_strides[B2ND_MAX_DIM]
-    cdef int64_t blockshape_strides[B2ND_MAX_DIM]
-    cdef int32_t np_ts
-    cdef int np_ndim
-    cdef c_bool all_pad
-    cdef int64_t ext, row_items, row_bytes, src_flat, dst_flat
-    cdef int dd
+def reads_need_python(NDArray array):
+    """_reads_need_python() for the routing gates in Python (matmul, native graphs)."""
+    return _reads_need_python(array.array.sc)
 
-    cdef b2nd_array_t* ndarr
+
+cdef extern from "b2nd_matmul.h":
+    enum:
+        B2ND_MATMUL_MAX_DIM
+    ctypedef struct b2nd_matmul_view:
+        b2nd_array_t *array
+        void *data
+        size_t nbytes, offset
+        int32_t typesize
+        int8_t ndim
+        int64_t shape[B2ND_MATMUL_MAX_DIM]
+        int64_t strides[B2ND_MATMUL_MAX_DIM]
+    ctypedef struct b2nd_matmul_options:
+        size_t max_scratch_bytes
+        int16_t nthreads
+    ctypedef struct b2nd_matmul_report:
+        size_t tasks, workers, kernel_calls, decodes, decoded_bytes
+        size_t scratch_bytes, cache_bytes, gathered_bytes
+        int backend
+        c_bool gemv
+    ctypedef struct b2nd_matmul_view_report:
+        b2nd_matmul_report execution
+        int blas_threads
+        c_bool isolated_blas
+    ctypedef int (*b2nd_gather_fn)(void *, const size_t *, size_t, void *, size_t) noexcept nogil
+    ctypedef struct b2nd_contract_spec:
+        char kind[3]
+        c_bool swap[2]
+        c_bool conjugate
+        int naxes
+        const int *axes[2]
+        b2nd_gather_fn read[2]
+    int b2nd_contract(const b2nd_matmul_view *, const b2nd_matmul_view *, const b2nd_matmul_view *,
+                      const b2nd_contract_spec *, const b2nd_matmul_options *, b2nd_matmul_view_report *) nogil
+    int b2nd_matmul_float_views(const b2nd_matmul_view *, const b2nd_matmul_view *,
+                               const b2nd_matmul_view *, const b2nd_matmul_options *,
+                               b2nd_matmul_view_report *) nogil
+
+
+cdef extern from *:
+    """
+    #include "b2nd_matmul.h"
+    static int py_bf16_product(const b2nd_matmul_view *a, const b2nd_matmul_view *x,
+        const b2nd_matmul_view *y, const b2nd_matmul_options *options, int mode, int naxes, const int *la, const int *ra,
+        b2nd_matmul_view_report *execution, size_t *counts) {
+      b2nd_bf16_report r = {0};
+      int rc = naxes >= 0 ? b2nd_tensordot_bf16(a, x, naxes, la, ra, y, options, &r) :
+          b2nd_matmul_bf16_views(a, x, y, options, (b2nd_bf16_mode)mode, &r);
+      *execution = r.matmul;
+      counts[0] = r.fused_blocks;
+      counts[1] = r.raw_blocks;
+      counts[2] = r.buffered_blocks;
+      counts[3] = r.special_blocks;
+      counts[4] = r.encoded_bytes;
+      return rc;
+    }
+    """
+    int b2nd_has_bfdot() noexcept nogil
+    int py_bf16_product(const b2nd_matmul_view *, const b2nd_matmul_view *, const b2nd_matmul_view *,
+                     const b2nd_matmul_options *, int, int, const int *, const int *,
+                     b2nd_matmul_view_report *, size_t *) noexcept nogil
+
+
+cdef int _view_read(void *context, const size_t *indices, size_t count,
+                        void *dst, size_t capacity) noexcept nogil:
+    return _typed_source_read_cb(context, indices, count, dst, capacity, NULL)
+
+
+cdef extern from "b2nd_exec.h":
+    int b2nd_store_view(const b2nd_view_t *, b2nd_array_t *, b2nd_gather_fn,
+                        c_bool, b2nd_array_t *, size_t, size_t *, unsigned *) noexcept nogil
+    int b2nd_cast_view(const b2nd_view_t *, b2nd_exec_dtype_t, size_t,
+                       void *, size_t, unsigned *) noexcept nogil
+
+
+def _cast_view(source, dtype, result=None):
+    cdef b2nd_view_t src, dst
+    cdef b2nd_array_t *array = NULL
+    cdef unsigned flags = 0
     cdef int rc
-    cdef me_worker_s* worker = &udata.workers[tid if 0 <= tid < 256 else 0]
-    cdef void** input_buffers = NULL
-    cdef uint8_t* src
-    cdef uint8_t* chunk
-    cdef c_bool needs_free
-    cdef uint8_t* loaded_chunk
-    cdef me_input_cache_s* input_cache
-    cdef int32_t chunk_nbytes, chunk_cbytes, block_nbytes
-    cdef int start, blocknitems, expected_blocknitems
-    cdef int64_t valid_nitems
-    cdef int64_t global_block
-    cdef int32_t input_typesize
-    cdef blosc2_context* dctx
-    expected_blocknitems = -1
-    valid_nitems = 0
+    roots = []
+    if type(source) is not np.ndarray or not np.dtype(dtype).isnative:
+        raise ValueError("Invalid resident cast")
+    if result is None:
+        result = np.empty(source.shape, dtype=dtype)
+    elif (type(result) is not np.ndarray or result.shape != source.shape or result.dtype != dtype
+          or not result.flags.c_contiguous or not result.flags.writeable or np.may_share_memory(source, result)):
+        raise ValueError("Invalid cast output")
+    _bind_source_view(source, None, False, roots, &array, &src)
+    _bind_source_view(result, None, False, roots, &array, &dst)
+    with nogil:
+        rc = b2nd_cast_view(&src, dst.dtype, dst.itemsize, <void *>dst.base, dst.capacity, &flags)
+    _check_rc(rc, "Could not cast array")
+    if flags:
+        from .native_graph import translate_statistical_fp_flags
+        translate_statistical_fp_flags(flags, "cast")
+    return result, flags
 
-    cdef me_expr* miniexpr_handle = udata.miniexpr_handle
-    cdef void* aux_reduc_ptr
 
-    if miniexpr_handle == NULL and udata.formula_grid_handle == NULL:
-        return _miniexpr_fail(worker, "miniexpr: handle not assigned")
-
-    # Query valid (unpadded) items for this block
-    if udata.formula_grid_handle != NULL:
-        rc = b2_formula_grid_valid(udata.formula_grid_handle, nchunk, nblock, &valid_nitems)
-    else:
-        rc = me_nd_valid_nitems(miniexpr_handle, nchunk, nblock, &valid_nitems)
-    if rc != 0:
-        return _miniexpr_fail(worker, "miniexpr: invalid block")
-    if valid_nitems <= 0:
-        # Nothing to compute for this block.
-        # For reductions, keep aux_reduc neutral values untouched.
-        if udata.aux_reduc_ptr == NULL:
-            memset(params_output, 0, udata.array.blocknitems * typesize)
-        return 0
-
-    # Candidate-block pruning (1-D arrays only): when a bitmap is supplied and
-    # this block is not a candidate, write a zero (false) result and return
-    # without decompressing inputs or running miniexpr.  Disabled for reductions
-    # (aux_reduc_ptr) to avoid perturbing accumulator state.
-    if udata.candidate_blocks != NULL and udata.aux_reduc_ptr == NULL:
-        global_block = nchunk * udata.blocks_in_chunk[0] + nblock
-        if global_block < udata.candidate_blocks_len and udata.candidate_blocks[global_block] == 0:
-            memset(params_output, 0, udata.array.blocknitems * typesize)
-            return 0
-
-    if udata.ninputs > 0:
-        if worker.input_buffers == NULL:
-            worker.input_buffers = <void**> calloc(udata.ninputs, sizeof(void*))
-            worker.owned_buffers = <void**> calloc(udata.ninputs, sizeof(void*))
-            worker.owned_capacities = <int32_t*> calloc(udata.ninputs, sizeof(int32_t))
-            worker.decoders = <blosc2_context**> calloc(udata.ninputs, sizeof(blosc2_context*))
-            if (worker.input_buffers == NULL or worker.owned_buffers == NULL or
-                worker.owned_capacities == NULL or worker.decoders == NULL):
-                return _miniexpr_fail(worker, "miniexpr: cannot allocate input buffer table")
-        input_buffers = worker.input_buffers
-
-    for i in range(udata.ninputs):
-        if udata.np_data != NULL and udata.np_data[i] != NULL:
-            # Raw NumPy input: gather block (nchunk, nblock) from a C-order buffer.
-            # All geometry comes from the output array, valid because the Python
-            # gates guarantee every operand shares the output's shape and grid.
-            np_ts = udata.np_typesizes[i]
-            blocknitems = udata.array.blocknitems
-            block_nbytes = blocknitems * np_ts
-            if expected_blocknitems == -1:
-                expected_blocknitems = blocknitems
-            elif blocknitems != expected_blocknitems:
-                return _miniexpr_fail(worker, "miniexpr: inconsistent block element counts across inputs")
-            np_ndim = udata.array.ndim
-            if np_ndim == 1 and valid_nitems == blocknitems:
-                start_ndim[0] = nchunk * udata.array.chunkshape[0] + nblock * udata.array.blockshape[0]
-                input_buffers[i] = udata.np_data[i] + start_ndim[0] * np_ts
-                continue
-            if worker.owned_capacities[i] < block_nbytes:
-                if worker.owned_buffers[i] != NULL:
-                    free(worker.owned_buffers[i])
-                worker.owned_buffers[i] = malloc(block_nbytes)
-                if worker.owned_buffers[i] == NULL:
-                    worker.owned_capacities[i] = 0
-                    return _miniexpr_fail(worker, "miniexpr: cannot allocate input block buffer")
-                worker.owned_capacities[i] = block_nbytes
-            input_buffers[i] = worker.owned_buffers[i]
-            if valid_nitems < blocknitems:
-                # Partial blocks need zero-filled padding. Full blocks are
-                # overwritten byte-for-byte by the raw NumPy gather below.
-                memset(input_buffers[i], 0, block_nbytes)
-
-            blosc2_unidim_to_multidim(np_ndim, udata.chunks_in_array, nchunk, chunk_ndim)
-            blosc2_unidim_to_multidim(np_ndim, udata.blocks_in_chunk, nblock, block_ndim)
-
-            all_pad = False
-            for dd in range(np_ndim):
-                start_ndim[dd] = chunk_ndim[dd] * udata.array.chunkshape[dd] + block_ndim[dd] * udata.array.blockshape[dd]
-                ext = udata.array.shape[dd] - start_ndim[dd]
-                stop_ndim[dd] = udata.array.blockshape[dd] if ext >= udata.array.blockshape[dd] else ext
-                if stop_ndim[dd] <= 0:
-                    all_pad = True  # fully-padded block: buffer stays zeroed
-
-            if not all_pad:
-                # C-order element strides for the full array shape and for the block shape.
-                shape_strides[np_ndim - 1] = 1
-                blockshape_strides[np_ndim - 1] = 1
-                for dd in range(np_ndim - 2, -1, -1):
-                    shape_strides[dd] = shape_strides[dd + 1] * udata.array.shape[dd + 1]
-                    blockshape_strides[dd] = blockshape_strides[dd + 1] * udata.array.blockshape[dd + 1]
-
-                row_items = stop_ndim[np_ndim - 1]
-                row_bytes = row_items * np_ts
-                for dd in range(np_ndim):
-                    counter[dd] = 0
-                # Odometer over the outer np_ndim-1 dims; the innermost dim is
-                # copied in bulk per row (1-D collapses to a single memcpy).
-                while True:
-                    src_flat = 0
-                    dst_flat = 0
-                    for dd in range(np_ndim):
-                        src_flat += (start_ndim[dd] + counter[dd]) * shape_strides[dd]
-                        dst_flat += counter[dd] * blockshape_strides[dd]
-                    memcpy(<uint8_t*> input_buffers[i] + dst_flat * np_ts,
-                           udata.np_data[i] + src_flat * np_ts,
-                           row_bytes)
-                    dd = np_ndim - 2
-                    while dd >= 0:
-                        counter[dd] += 1
-                        if counter[dd] < stop_ndim[dd]:
-                            break
-                        counter[dd] = 0
-                        dd -= 1
-                    else:
-                        break
-            continue
-
-        ndarr = udata.inputs[i]
-        # sc.data only holds the chunks of in-memory super-chunks that are not frames
-        # (contiguous=True or from a cframe); read frames through blosc2_schunk_get_chunk()
-        if ndarr.sc.storage.urlpath == NULL and ndarr.sc.frame == NULL:
-            src = ndarr.sc.data[nchunk]
+def _store_view(source, NDArray out, *, axes=None, diagonal=None, reshape=None):
+    """Bind the requested layout. The C writer owns all reads and chunk writes."""
+    from math import prod
+    cdef b2nd_view_t view
+    cdef b2nd_array_t *array = NULL
+    cdef b2nd_gather_fn read = NULL
+    cdef _TypedSourceState state = None
+    cdef size_t decodes
+    cdef int d, rc
+    cdef c_bool flat = reshape is not None and not reshape
+    cdef size_t cache_bytes = 64 << 20
+    cdef unsigned flags = 0
+    cdef bint raw = source.dtype == out.dtype
+    op = source.src if type(source) is blosc2.SimpleProxy else source
+    if isinstance(op, np.ndarray):
+        op = np.asarray(op)
+    owner = op.ndarr if type(op) is blosc2.NDField else op
+    if source.dtype.hasobject or out.dtype.hasobject or source.ndim > B2ND_MAX_DIM:
+        raise ValueError("Incompatible source for a stored view")
+    roots = []
+    with HandleLocks((owner, out) if isinstance(owner, NDArray) else (out,)):
+        if isinstance(owner, (np.ndarray, NDArray)):
+            try:
+                _bind_source_view(op, None, raw, roots, &array, &view)
+            except ValueError as exc:
+                if str(exc) != "Typed buffer allocation extent is unknown":
+                    raise
+                op = None
         else:
-            input_cache = &udata.input_chunk_caches[i]
-            if input_cache.state_lock == NULL or input_cache.ready_lock == NULL:
-                return _miniexpr_fail(worker, "miniexpr: cache locks not assigned")
-            while True:
-                PyThread_acquire_lock(input_cache.state_lock, 1)
-                if input_cache.state == ME_CACHE_READY and input_cache.nchunk == nchunk and input_cache.data != NULL:
-                    src = input_cache.data
-                    PyThread_release_lock(input_cache.state_lock)
-                    break
-                if input_cache.state == ME_CACHE_ERROR and input_cache.nchunk == nchunk:
-                    PyThread_release_lock(input_cache.state_lock)
-                    return _miniexpr_fail(worker, "miniexpr: error getting chunk")
-                if input_cache.state == ME_CACHE_LOADING:
-                    PyThread_release_lock(input_cache.state_lock)
-                    PyThread_acquire_lock(input_cache.ready_lock, 1)
-                    PyThread_release_lock(input_cache.ready_lock)
-                    continue
-                PyThread_acquire_lock(input_cache.ready_lock, 1)
-                input_cache.state = ME_CACHE_LOADING
-                input_cache.nchunk = nchunk
-                PyThread_release_lock(input_cache.state_lock)
+            op = None
+        if op is None:
+            from .storage_readers import StorageReader
+            state = _TypedSourceState(StorageReader(source, source.shape), source.dtype)
+            read = _view_read
+            memset(&view, 0, sizeof(view))
+            view.base = <void *>state
+            _bind_view_dtype(source.dtype, raw, &view)
+            stride = source.dtype.itemsize
+            for d in reversed(range(source.ndim)):
+                view.strides[d] = stride
+                stride *= source.shape[d]
+            view.capacity = stride
+        shape = out.shape
+        strides = tuple(view.strides[d] for d in range(source.ndim))
+        if axes is not None:
+            strides = tuple(strides[i] for i in axes)
+        elif diagonal is not None:
+            row, col = strides[source.ndim-2], strides[source.ndim-1]
+            if shape[len(shape)-1]:
+                view.offset = int(view.offset) + max(0, -diagonal) * row + max(0, diagonal) * col
+            strides = (*strides[:source.ndim-2], row + col)
+        elif reshape is not None:
+            if source.ndim != 1 or prod(shape) != source.shape[0]:
+                raise ValueError("Invalid reshape source")
+            strides = tuple(strides[0] * prod(shape[d+1:]) for d in range(len(shape)))
+        else:
+            if np.broadcast_shapes(source.shape, shape) != shape:
+                raise ValueError("Invalid broadcast shape")
+            strides = (0,) * (len(shape) - source.ndim) + tuple(
+                0 if size == 1 else stride for size, stride in zip(source.shape, strides))
+        if len(shape) != len(strides) or len(shape) > B2ND_MAX_DIM:
+            raise ValueError("Invalid target rank")
+        view.ndim = len(shape)
+        for d in range(len(shape)):
+            view.shape[d], view.strides[d] = shape[d], strides[d]
+        if array != NULL and array.sc.chunksize > <int64_t>cache_bytes:
+            cache_bytes = array.sc.chunksize
+        if _nogil_enter(read == NULL and _can_release_gil(out.array.sc)
+                        and (array == NULL or _can_release_gil(array.sc))):
+            with nogil:
+                rc = b2nd_store_view(&view, array, read, flat, out.array, cache_bytes, &decodes, &flags)
+            _nogil_exit()
+        else:
+            rc = b2nd_store_view(&view, array, read, flat, out.array, cache_bytes, &decodes, &flags)
+        if state is not None and state.error is not None:
+            raise state.error
+        _check_rc(rc, "Could not store array view")
+        if flags:
+            from .native_graph import translate_statistical_fp_flags
+            translate_statistical_fp_flags(flags, "cast")
+        out._native_execution_report = {"route": "native-view" if raw else "native-cast",
+                                        "source_chunk_decodes": decodes, "cast_flags": flags}
+    return out
 
-                rc = blosc2_schunk_get_chunk(ndarr.sc, nchunk, &chunk, &needs_free)
-                if rc < 0:
-                    PyThread_acquire_lock(input_cache.state_lock, 1)
-                    input_cache.state = ME_CACHE_ERROR
-                    PyThread_release_lock(input_cache.state_lock)
-                    PyThread_release_lock(input_cache.ready_lock)
-                    return _miniexpr_fail(worker, "miniexpr: error getting chunk")
 
-                if not needs_free:
-                    loaded_chunk = <uint8_t*> malloc(rc)
-                    if loaded_chunk == NULL:
-                        PyThread_acquire_lock(input_cache.state_lock, 1)
-                        input_cache.state = ME_CACHE_ERROR
-                        PyThread_release_lock(input_cache.state_lock)
-                        PyThread_release_lock(input_cache.ready_lock)
-                        return _miniexpr_fail(worker, "miniexpr: cannot allocate chunk copy")
-                    memcpy(loaded_chunk, chunk, rc)
-                else:
-                    loaded_chunk = chunk
-
-                PyThread_acquire_lock(input_cache.state_lock, 1)
-                if input_cache.data != NULL:
-                    free(input_cache.data)
-                input_cache.data = loaded_chunk
-                input_cache.nchunk = nchunk
-                input_cache.state = ME_CACHE_READY
-                src = input_cache.data
-                PyThread_release_lock(input_cache.state_lock)
-                PyThread_release_lock(input_cache.ready_lock)
-                break
-        rc = blosc2_cbuffer_sizes(src, &chunk_nbytes, &chunk_cbytes, &block_nbytes)
-        if rc < 0:
-            return _miniexpr_fail(worker, "miniexpr: error getting cbuffer sizes")
-        if block_nbytes <= 0:
-            return _miniexpr_fail(worker, "miniexpr: invalid block size")
-        if worker.owned_capacities[i] < block_nbytes:
-            if worker.owned_buffers[i] != NULL:
-                free(worker.owned_buffers[i])
-            worker.owned_buffers[i] = malloc(block_nbytes)
-            if worker.owned_buffers[i] == NULL:
-                worker.owned_capacities[i] = 0
-                return _miniexpr_fail(worker, "miniexpr: cannot allocate input block buffer")
-            worker.owned_capacities[i] = block_nbytes
-        input_buffers[i] = worker.owned_buffers[i]
-        input_typesize = ndarr.sc.typesize
-        blocknitems = block_nbytes // input_typesize
-        if expected_blocknitems == -1:
-            expected_blocknitems = blocknitems
-        elif blocknitems != expected_blocknitems:
-            return _miniexpr_fail(worker, "miniexpr: inconsistent block element counts across inputs")
-        if worker.decoders[i] == NULL:
-            worker.decoders[i] = blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS)
-            if worker.decoders[i] == NULL:
-                return _miniexpr_fail(worker, "miniexpr: cannot allocate decompression context")
-        dctx = worker.decoders[i]
-        if valid_nitems > blocknitems:
-            return _miniexpr_fail(worker, "miniexpr: valid items exceed padded block size")
-        # Ask in bytes: blosc2_getitem_ctx() counts in the typesize the *chunk*
-        # records, which c-blosc2 caps to 1 above BLOSC_MAX_TYPESIZE (255), so its
-        # unit changes silently with the data -- every block past the first once
-        # came back as uninitialised memory here.  Bytes are unambiguous, and a
-        # block offset is already one.
-        rc = blosc2_getitem_bytes_ctx(dctx, src, chunk_cbytes, nblock * block_nbytes,
-                                      block_nbytes, input_buffers[i], block_nbytes)
-        if rc != block_nbytes:
-            return _miniexpr_fail(worker, "miniexpr: error decompressing the chunk")
-    # For reduction operations, we need to track which block we're processing
-    # The linear_block_index should be based on the same grid the output shares
-    # with every input (raw NumPy inputs have no b2nd_array_t to read ndim from).
-    cdef int nblocks_per_chunk = 1
-    for i in range(udata.array.ndim):
-        nblocks_per_chunk *= <int>udata.blocks_in_chunk[i]
-    # Calculate the global linear block index: nchunk * blocks_per_chunk + nblock
-    # This works because blocks never span chunks (chunks are padded to block boundaries)
-    cdef int64_t linear_block_index = nchunk * nblocks_per_chunk + nblock
-    cdef uintptr_t offset_bytes = typesize * linear_block_index
-
-    # Call thread-safe miniexpr C API
-    # NOTE: me_eval_nd expects the OUTPUT block size (in items), not the input block size.
-    # For element-wise operations with same dtypes, they're equal, but for type-changing
-    # operations (e.g., arccos(int32) -> float64), we must use the output's block item count.
-    cdef int output_blocknitems = udata.array.blocknitems
-
-    if udata.aux_reduc_ptr == NULL:
-        if valid_nitems < output_blocknitems:
-            memset(params_output, 0, <size_t>output_blocknitems * <size_t>typesize)
-        aux_reduc_ptr = <void *> params_output
+cdef object matmul_view_binding(object op, b2nd_matmul_view *view, object axes=None, object reader=None):
+    cdef NDArray array
+    cdef np.ndarray resident
+    cdef b2_exec_view bound
+    cdef int d
+    cdef object owner = op
+    memset(view, 0, sizeof(b2nd_matmul_view))
+    if isinstance(op, NDArray) or reader is not None:
+        shape = tuple(op.shape)
+        if reader is not None:
+            from math import prod
+            view.data = <void *>reader
+            view.nbytes = prod(shape) * op.dtype.itemsize
+            owner = reader
+        else:
+            array = op
+            view.array = array.array
+        strides = [op.dtype.itemsize] * len(shape)
+        for d in range(len(shape)-2, -1, -1):
+            strides[d] = strides[d+1] * shape[d+1]
     else:
-        # Reduction operation: evaluate only valid items into a single output element.
-        # NOTE: miniexpr handles scalar outputs in me_eval_nd without touching tail bytes.
-        aux_reduc_ptr = <void *> (<uintptr_t> udata.aux_reduc_ptr + offset_bytes)
-    if udata.formula_grid_handle != NULL:
-        rc = b2_formula_grid_eval(udata.formula_grid_handle, <const void **>input_buffers,
-                                 output_blocknitems, nchunk, nblock, aux_reduc_ptr)
-    else:
-        rc = me_eval_nd(miniexpr_handle, <const void**> input_buffers, udata.ninputs,
-                       aux_reduc_ptr, output_blocknitems, nchunk, nblock, udata.eval_params)
-    if rc != 0:
-        return _miniexpr_fail(worker, "miniexpr: issues during evaluation")
+        resident = op
+        owner = typed_view_binding(resident, &bound)
+        view.data = <void *>bound.base
+        view.nbytes = bound.capacity
+        view.offset = bound.offset
+        shape = tuple(op.shape)
+        strides = op.strides
+    order = range(len(shape)) if axes is None else tuple(int(a) % len(shape) for a in axes)
+    if sorted(order) != list(range(len(shape))):
+        raise ValueError("Invalid matrix view permutation")
+    view.ndim = len(shape)
+    view.typesize = op.dtype.itemsize
+    for d, axis in enumerate(order):
+        view.shape[d] = shape[axis]
+        view.strides[d] = strides[axis]
+    return owner
 
+
+def _contract_views(left, right, out, *, axes=None, vector_axis=None, output_shape=None, bf16_fused=None, contract_axes=None):
+    """One native request; None is a metadata-only admission decline."""
+    cdef b2nd_matmul_view sources[2]
+    cdef b2nd_matmul_view target
+    cdef b2nd_matmul_view_report report
+    cdef b2nd_matmul_options options
+    cdef b2nd_contract_spec spec
+    cdef NDArray array
+    cdef int i, d, rc, axis, rank
+    cdef int64_t length, stride
+    memset(&options, 0, sizeof(options))
+    operands = tuple(op.src if type(op) is blosc2.SimpleProxy else op for op in (left, right))
+    arrays = tuple(op for op in (*operands, out) if isinstance(op, NDArray))
+    cdef int fusion_mode, naxes = -1
+    cdef int la[B2ND_MAX_DIM]
+    cdef int ra[B2ND_MAX_DIM]
+    cdef size_t counts[5]
+    cdef c_bool bf16 = (left.dtype.name == "bfloat16" and left.dtype == right.dtype and left.dtype.isnative
+                        and (out.dtype == left.dtype or out.dtype == np.dtype("float32")))
+    cdef c_bool typed = not bf16 and (contract_axes is not None or left.dtype != right.dtype
+        or left.dtype != out.dtype or out.dtype not in (np.dtype("float32"), np.dtype("float64")))
+    if typed and not bf16 and left.dtype == right.dtype and left.dtype.isnative and left.dtype != out.dtype:
+        return None
+    if contract_axes is not None:
+        naxes = len(contract_axes[0])
+        if naxes > B2ND_MAX_DIM or naxes != len(contract_axes[1]):
+            raise ValueError("Invalid tensor contraction axes")
+        for d in range(naxes):
+            la[d], ra[d] = contract_axes[0][d], contract_axes[1][d]
+    owners = []
+    cdef c_bool synchronous = False
+    cdef _TypedSourceState state
+    memset(&spec, 0, sizeof(spec))
+    with HandleLocks(arrays):
+        if isinstance(out, NDArray):
+            array = out
+            if array.array.sc.storage.cparams.prefilter != NULL:
+                return None
+            synchronous = _reads_need_python(array.array.sc)
+        elif not isinstance(out, np.ndarray) or not out.flags.c_contiguous or not out.flags.writeable:
+            return None
+        if (out.ndim > B2ND_MAX_DIM or
+                out.ndim + (2 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM):
+            return None
+        for i, op in enumerate(operands):
+            rank = len(op.shape)
+            if ((not rank and naxes < 0) or rank > B2ND_MAX_DIM
+                    or rank + (1 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM
+                    or (naxes < 0 and vector_axis is None and output_shape is None and rank < 2)):
+                return None
+            if isinstance(op, NDArray):
+                array = op
+                if _reads_need_python(array.array.sc) or array.schunk._has_postfilter:
+                    synchronous = True
+            order = None if axes is None else axes[i]
+            owner = None
+            if isinstance(op, (NDArray, np.ndarray)):
+                try:
+                    owner = matmul_view_binding(op, &sources[i], order)
+                except ValueError as exc:
+                    if str(exc) != "Typed buffer allocation extent is unknown":
+                        raise
+            if owner is None:
+                from .storage_readers import StorageReader
+                source = (left, right)[i] if not isinstance(op, np.ndarray) else op
+                state = _TypedSourceState(StorageReader(source, source.shape), source.dtype)
+                spec.read[i] = _view_read
+                owner = matmul_view_binding(source, &sources[i], order, state)
+                synchronous = True
+            owners.append(owner)
+            if vector_axis is not None:
+                rank = sources[i].ndim
+                axis = vector_axis + rank if vector_axis < 0 else vector_axis
+                if axis < 0 or axis >= rank:
+                    raise ValueError("Invalid vector axis")
+                length = sources[i].shape[axis]
+                stride = sources[i].strides[axis]
+                for d in range(axis, rank-1):
+                    sources[i].shape[d] = sources[i].shape[d+1]
+                    sources[i].strides[d] = sources[i].strides[d+1]
+                sources[i].ndim = rank+1
+                sources[i].shape[rank-1] = 1 if i == 0 else length
+                sources[i].shape[rank] = length if i == 0 else 1
+                sources[i].strides[rank-1] = 0 if i == 0 else stride
+                sources[i].strides[rank] = stride if i == 0 else 0
+            elif naxes < 0 and rank == 1:
+                length = sources[i].shape[0]
+                stride = sources[i].strides[0]
+                sources[i].ndim = 2
+                sources[i].shape[0] = 1 if i == 0 else length
+                sources[i].shape[1] = length if i == 0 else 1
+                sources[i].strides[0] = 0 if i == 0 else stride
+                sources[i].strides[1] = stride if i == 0 else 0
+        owners.append(matmul_view_binding(out, &target))
+        if output_shape is not None:
+            if len(output_shape) > B2ND_MATMUL_MAX_DIM:
+                return None
+            target.ndim = len(output_shape)
+            stride = target.typesize
+            for d in range(target.ndim-1, -1, -1):
+                target.shape[d] = output_shape[d]
+                target.strides[d] = stride
+                stride *= output_shape[d]
+        if vector_axis is not None:
+            target.shape[target.ndim] = 1
+            target.shape[target.ndim+1] = 1
+            target.strides[target.ndim] = target.typesize
+            target.strides[target.ndim+1] = target.typesize
+            target.ndim += 2
+        if synchronous:
+            typed, bf16 = True, False
+        if typed:
+            spec.naxes = naxes
+            spec.axes[0], spec.axes[1] = la, ra
+            spec.conjugate = vector_axis is not None
+            for i, op in enumerate((left, right, out)):
+                if op.dtype.kind not in "biufc" and op.dtype.name != "bfloat16":
+                    return None
+                spec.kind[i] = ord("B" if op.dtype.name == "bfloat16" else op.dtype.kind)
+                if i < 2:
+                    spec.swap[i] = not op.dtype.isnative
+                elif not op.dtype.isnative:
+                    return None
+        if bf16:
+            fusion_mode = -1 if bf16_fused is None else int(bool(bf16_fused))
+            if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+                with nogil:
+                    rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
+                _nogil_exit()
+            else:
+                rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
+        elif typed:
+            if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM and not synchronous):
+                with nogil:
+                    rc = b2nd_contract(&sources[0], &sources[1], &target, &spec, &options, &report)
+                _nogil_exit()
+            else:
+                rc = b2nd_contract(&sources[0], &sources[1], &target, &spec, &options, &report)
+        elif _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
+            with nogil:
+                rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
+            _nogil_exit()
+        else:
+            rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
+        if rc == 1:
+            return None
+        if rc < 0 and synchronous:
+            for owner in owners:
+                if isinstance(owner, _TypedSourceState) and (<_TypedSourceState>owner).error is not None:
+                    raise (<_TypedSourceState>owner).error
+        _check_rc(rc, "Could not compute matrix product" if typed else "Could not compute floating matrix product")
+        info = {"route": "native-vecdot" if vector_axis is not None else
+                "native-tensordot" if naxes >= 0 else
+                "native-gemv" if report.execution.gemv else "native-gemm",
+                "tasks": report.execution.tasks, "workers": report.execution.workers,
+                "kernel_calls": report.execution.kernel_calls, "decodes": report.execution.decodes,
+                "decoded_bytes": report.execution.decoded_bytes,
+                "scratch_bytes": report.execution.scratch_bytes,
+                "cache_bytes": report.execution.cache_bytes,
+                "gathered_bytes": report.execution.gathered_bytes,
+                "blas_threads": report.blas_threads, "isolated_blas": bool(report.isolated_blas),
+                "backend": ("auto", "naive", "accelerate", "cblas")[report.execution.backend]}
+        if bf16:
+            info.update(route=("native-bf16-tensordot" if naxes >= 0 else
+                               "native-bf16-vecdot" if vector_axis is not None else
+                               "native-bf16-gemv" if report.execution.gemv else "native-bf16-gemm"),
+                        bfdot_available=bool(b2nd_has_bfdot()),
+                        fused_blocks=counts[0], raw_blocks=counts[1],
+                        buffered_blocks=counts[2], special_blocks=counts[3], encoded_bytes=counts[4])
+        return info
+
+
+cdef extern from "b2nd.h":
+    ctypedef enum b2nd_random_kind:
+        B2ND_RANDOM_UNIT_UNIFORM
+        B2ND_RANDOM_UNIFORM
+        B2ND_RANDOM_INTEGERS
+        B2ND_RANDOM_NORMAL
+        B2ND_RANDOM_STANDARD_NORMAL
+        B2ND_RANDOM_BETA
+        B2ND_RANDOM_BINOMIAL
+        B2ND_RANDOM_CHISQUARE
+        B2ND_RANDOM_EXPONENTIAL
+        B2ND_RANDOM_F
+        B2ND_RANDOM_GAMMA
+        B2ND_RANDOM_GEOMETRIC
+        B2ND_RANDOM_GUMBEL
+        B2ND_RANDOM_HYPERGEOMETRIC
+        B2ND_RANDOM_LAPLACE
+        B2ND_RANDOM_LOGISTIC
+        B2ND_RANDOM_LOGNORMAL
+        B2ND_RANDOM_LOGSERIES
+        B2ND_RANDOM_NEGATIVE_BINOMIAL
+        B2ND_RANDOM_NONCENTRAL_CHISQUARE
+        B2ND_RANDOM_NONCENTRAL_F
+        B2ND_RANDOM_PARETO
+        B2ND_RANDOM_POISSON
+        B2ND_RANDOM_POWER
+        B2ND_RANDOM_RAYLEIGH
+        B2ND_RANDOM_STANDARD_CAUCHY
+        B2ND_RANDOM_STANDARD_EXPONENTIAL
+        B2ND_RANDOM_STANDARD_EXPONENTIAL_INV
+        B2ND_RANDOM_STANDARD_GAMMA
+        B2ND_RANDOM_STANDARD_T
+        B2ND_RANDOM_TRIANGULAR
+        B2ND_RANDOM_VONMISES
+        B2ND_RANDOM_WALD
+        B2ND_RANDOM_WEIBULL
+        B2ND_RANDOM_ZIPF
+        B2ND_RANDOM_CHOICE
+        B2ND_RANDOM_DIRICHLET
+        B2ND_RANDOM_MULTINOMIAL
+        B2ND_RANDOM_MULTIVARIATE_HYPERGEOMETRIC
+        B2ND_RANDOM_MULTIVARIATE_NORMAL
+    ctypedef struct b2nd_random_options:
+        size_t struct_size
+        b2nd_random_kind kind
+        double location, scale
+        uint64_t offset, range
+        c_bool fused
+    ctypedef struct b2nd_distribution:
+        b2nd_random_options options
+        double third
+        int64_t counts[3]
+        size_t k
+        const double *weights
+        const void *data
+        size_t data_bytes
+        c_bool *invalid_covariance
+    ctypedef struct b2nd_random_seed:
+        const uint32_t *words
+        size_t nwords, pool_size
+        uint64_t next_call
+    int b2nd_sample_rows(const b2nd_random_seed *, const b2nd_span_input *, size_t, size_t, b2nd_array_t *) except? -1 nogil
+    int b2nd_random_check(const b2nd_distribution *, char, size_t) noexcept nogil
+    int b2nd_random_generate(b2nd_array_t *, b2nd_random_seed *, const b2nd_distribution *) noexcept nogil
+    int b2nd_random_permute(b2nd_random_seed *, const b2nd_array_t *, const void *, size_t,
+                             int, c_bool, b2nd_array_t *) noexcept nogil
+
+
+cdef dict _distribution_ids = {
+    "random": B2ND_RANDOM_UNIT_UNIFORM,
+    "uniform": B2ND_RANDOM_UNIFORM,
+    "integers": B2ND_RANDOM_INTEGERS,
+    "normal": B2ND_RANDOM_NORMAL,
+    "standard_normal": B2ND_RANDOM_STANDARD_NORMAL,
+    "beta": B2ND_RANDOM_BETA,
+    "binomial": B2ND_RANDOM_BINOMIAL,
+    "chisquare": B2ND_RANDOM_CHISQUARE,
+    "exponential": B2ND_RANDOM_EXPONENTIAL,
+    "f": B2ND_RANDOM_F,
+    "gamma": B2ND_RANDOM_GAMMA,
+    "geometric": B2ND_RANDOM_GEOMETRIC,
+    "gumbel": B2ND_RANDOM_GUMBEL,
+    "hypergeometric": B2ND_RANDOM_HYPERGEOMETRIC,
+    "laplace": B2ND_RANDOM_LAPLACE,
+    "logistic": B2ND_RANDOM_LOGISTIC,
+    "lognormal": B2ND_RANDOM_LOGNORMAL,
+    "logseries": B2ND_RANDOM_LOGSERIES,
+    "negative_binomial": B2ND_RANDOM_NEGATIVE_BINOMIAL,
+    "noncentral_chisquare": B2ND_RANDOM_NONCENTRAL_CHISQUARE,
+    "noncentral_f": B2ND_RANDOM_NONCENTRAL_F,
+    "pareto": B2ND_RANDOM_PARETO,
+    "poisson": B2ND_RANDOM_POISSON,
+    "power": B2ND_RANDOM_POWER,
+    "rayleigh": B2ND_RANDOM_RAYLEIGH,
+    "standard_cauchy": B2ND_RANDOM_STANDARD_CAUCHY,
+    "standard_exponential": B2ND_RANDOM_STANDARD_EXPONENTIAL,
+    "standard_exponential_inv": B2ND_RANDOM_STANDARD_EXPONENTIAL_INV,
+    "standard_gamma": B2ND_RANDOM_STANDARD_GAMMA,
+    "standard_t": B2ND_RANDOM_STANDARD_T,
+    "triangular": B2ND_RANDOM_TRIANGULAR,
+    "vonmises": B2ND_RANDOM_VONMISES,
+    "wald": B2ND_RANDOM_WALD,
+    "weibull": B2ND_RANDOM_WEIBULL,
+    "zipf": B2ND_RANDOM_ZIPF,
+    "choice": B2ND_RANDOM_CHOICE,
+    "dirichlet": B2ND_RANDOM_DIRICHLET,
+    "multinomial": B2ND_RANDOM_MULTINOMIAL,
+    "multivariate_hypergeometric": B2ND_RANDOM_MULTIVARIATE_HYPERGEOMETRIC,
+    "multivariate_normal": B2ND_RANDOM_MULTIVARIATE_NORMAL,
+}
+
+
+cdef void _bind_seed(b2nd_random_seed *seed, root, np.ndarray words, bint advance=True) except *:
+    if words.dtype != np.dtype("uint32") or words.ndim != 1 or not np.PyArray_ISCARRAY_RO(words):
+        raise ValueError("Invalid seed words")
+    seed.words = <const uint32_t *>np.PyArray_DATA(words)
+    seed.nwords = words.size
+    seed.pool_size = root.pool_size
+    # Reserve one call on the caller's SeedSequence. C derives every chunk stream.
+    seed.next_call = root.spawn(1)[0].spawn_key[len(root.spawn_key)] if advance else 0
+
+
+def _random_generate(root, words, method, shape, dtype, params, counts, bounds, size_t k,
+                     np.ndarray weights, np.ndarray data, c_bool fused, kwargs):
+    cdef b2nd_distribution dist
+    cdef b2nd_random_seed seed
+    cdef c_bool invalid_covariance = False
+    cdef int rc, i
+    cdef NDArray out
+    memset(&dist, 0, sizeof(dist))
+    dtype = np.dtype(dtype)
+    if dtype.hasobject or not dtype.isnative and method != "choice":
+        raise TypeError("Expected a native-endian, fixed-width sample type")
+    dist.options.struct_size = sizeof(dist.options)
+    dist.options.kind = _distribution_ids[method]
+    dist.options.location, dist.options.scale, dist.third = params
+    dist.options.offset, dist.options.range = bounds
+    dist.options.fused = fused
+    for i in range(3):
+        dist.counts[i] = counts[i]
+    dist.k = k
+    dist.invalid_covariance = &invalid_covariance
+    if weights is not None:
+        if weights.dtype != np.dtype("float64") or weights.ndim != 1 or not np.PyArray_ISCARRAY_RO(weights) or weights.size != k:
+            raise ValueError("Invalid distribution parameter vector")
+        dist.weights = <const double *>np.PyArray_DATA(weights)
+    if data is not None:
+        if not np.PyArray_ISCARRAY_RO(data) or data.dtype.hasobject:
+            raise ValueError("Invalid distribution data")
+        dist.data = np.PyArray_DATA(data)
+        dist.data_bytes = np.PyArray_NBYTES(data)
+    if b2nd_random_check(&dist, ord(dtype.kind), dtype.itemsize) < 0:
+        raise ValueError(f"Invalid parameters for {method}")
+    out = blosc2.empty(shape, dtype=dtype, **kwargs)
+    with HandleLocks((out,)):
+        _bind_seed(&seed, root, words)
+        if _nogil_enter(_can_release_gil(out.array.sc)):
+            with nogil:
+                rc = b2nd_random_generate(out.array, &seed, &dist)
+            _nogil_exit()
+        else:
+            rc = b2nd_random_generate(out.array, &seed, &dist)
+        _check_rc(rc, "Could not generate random samples")
+    if invalid_covariance:
+        import warnings
+        warnings.warn("covariance is not symmetric positive-semidefinite.", RuntimeWarning, stacklevel=3)
+    return out
+
+
+def _random_permute(root, words, source, NDArray out, int axis, c_bool independent):
+    cdef b2nd_random_seed seed
+    cdef b2nd_array_t *array = NULL
+    cdef const void *resident = NULL
+    cdef size_t capacity = 0
+    cdef int rc
+    cdef np.ndarray values
+    if out.dtype.hasobject or not -1 <= axis < out.ndim:
+        raise ValueError("Invalid permutation dtype or axis")
+    if source is not None and (source.shape != out.shape or source.dtype != out.dtype):
+        raise ValueError("Invalid permutation destination")
+    check_access_mode(out.schunk.urlpath, out.schunk.mode)
+    with HandleLocks((source, out) if isinstance(source, NDArray) else (out,)):
+        if isinstance(source, NDArray):
+            array = (<NDArray>source).array
+        elif source is not None:
+            values = np.ascontiguousarray(source)
+            resident = np.PyArray_DATA(values)
+            capacity = np.PyArray_NBYTES(values)
+        _bind_seed(&seed, root, words)
+        try:
+            if _nogil_enter(_can_release_gil(out.array.sc) and (array == NULL or _can_release_gil(array.sc))):
+                with nogil:
+                    rc = b2nd_random_permute(&seed, array, resident, capacity, axis, independent, out.array)
+                _nogil_exit()
+            else:
+                rc = b2nd_random_permute(&seed, array, resident, capacity, axis, independent, out.array)
+            _check_rc(rc, "Could not permute array")
+        finally:
+            if source is out:
+                out._mark_indexes_stale(None)
+    return out
+
+
+cdef int _read_input_span(void *ctx, size_t start, size_t count, void *dst, size_t nbytes) except -1:
+    source = <object>ctx
+    if type(source) is tuple:
+        source, dtype = source
+    else:
+        dtype = source.dtype
+    cdef np.ndarray data = np.ascontiguousarray(source[start:start + count], dtype=dtype)
+    if data.ndim != 1 or data.dtype.hasobject or data.nbytes != nbytes:
+        raise ValueError("Invalid input span")
+    memcpy(dst, data.data, nbytes)
     return 0
 
-cdef int matmul_block_kernel(T* A, T* B, T* C, int M, int K, int N) noexcept nogil:
-    cdef int r, c, k
-    cdef T a
-    cdef int rowA, rowC, rowB
-    for r in range(M):
-        rowA = r * K
-        rowC = r * N
-        for k in range(K):
-            a = A[rowA + k]
-            rowB = k * N
-            for c in range(N):
-                C[rowC + c] += <T>(a * B[rowB + c])
+
+cdef int _group_object_key(const void *left, const void *right, c_bool order,
+                            uint64_t *key_hash, int *cmp) except -1:
+    # Only resident object arrays require the host's hash / comparison protocol.
+    a = <object>(<PyObject **>left)[0]
+    nan = isinstance(a, float) and a != a
+    if right == NULL:
+        key_hash[0] = 0 if nan else <uint64_t>hash(a)
+        cmp[0] = nan
+        return 0
+    b = <object>(<PyObject **>right)[0]
+    other_nan = isinstance(b, float) and b != b
+    if nan or other_nan:
+        cmp[0] = int(nan) - int(other_nan)
+    elif a is None or b is None:
+        cmp[0] = (b is None) - (a is None)
+    elif a is b or a == b:
+        cmp[0] = 0
+    else:
+        cmp[0] = -1 if order and a < b else 1
     return 0
 
-cdef inline int _matmul_exit(void **input_buffers, blosc2_context *dctx, int rc) noexcept nogil:
-    """Free what aux_matmul() allocated and return `rc`."""
-    if dctx != NULL:
-        blosc2_free_ctx(dctx)
-    free(input_buffers[0])
-    free(input_buffers[1])
-    return rc
 
-@cython.cdivision(True)  # see aux_miniexpr()
-cdef int aux_matmul(mm_udata *udata, int64_t nchunk, int32_t nblock, void *params_output, int32_t typesize, int typecode) noexcept nogil:
-    # Declare all C variables at the beginning
-    cdef b2nd_array_t* out_arr
-    cdef b2nd_array_t* ndarr
-    cdef c_bool first_run
-    cdef int rc, p, q, r
-    cdef void* input_buffers[2]
-    cdef uint8_t* src[2]
-    cdef int32_t chunk_nbytes[2]
-    cdef int32_t chunk_cbytes[2]
-    cdef int32_t block_nbytes[2]
-    cdef int startA, startB, expected_blocknitems
-    cdef blosc2_context* dctx = NULL
-    cdef int i, j, block_i, block_j, chunk_i, chunk_j, ncols, block_ncols, Bblock_ncols, Bncols, Ablock_ncols, Ancols
-    cdef int nchunkA = 0, nchunkB = 0, nblockA = 0, nblockB = 0, offsetA = 0, offsetB = 0, offset = 0
-    out_arr = udata.array
-    cdef int ndim = out_arr.ndim
-    cdef int nchunk_ = nchunk
-    cdef int coord, batch, batch_, batches = 1
-    cdef int out_chunk_nrows, out_chunk_ncols, out_block_nrows, out_block_ncols
-    cdef int selected_backend = b2_get_selected_matmul_backend()
-    input_buffers[0] = input_buffers[1] = NULL
-
-    # batches = sum(strides[i]*elcoords[i])
-    for i in range(ndim - 2):
-        batches *= out_arr.blockshape[i]
-
-    # nchunk = sum(strides[i]*chunkcoords[i])
-    for i in range(ndim - 2):
-        coord = nchunk_ // udata.chunks_strides[0][i]
-        nchunk_ = nchunk_ % udata.chunks_strides[0][i]
-        nchunkA += coord * udata.chunks_strides[1][i]
-        nchunkB += coord * udata.chunks_strides[2][i]
-
-    ncols = udata.chunks_strides[0][ndim - 2]
-    Ancols = udata.chunks_strides[1][ndim - 2]
-    Bncols = udata.chunks_strides[2][ndim - 2]
-    out_chunk_nrows = out_arr.chunkshape[ndim - 2]
-    out_chunk_ncols = out_arr.chunkshape[ndim - 1]
-
-    # nblock = sum(strides[i]*blockcoords[i])
-    cdef int nblock_ = nblock
-    for i in range(ndim - 2):
-        coord = nblock_ // udata.blocks_strides[0][i]
-        nblock_ = nblock_ % udata.blocks_strides[0][i]
-        nblockA += coord * udata.blocks_strides[1][i]
-        nblockB += coord * udata.blocks_strides[2][i]
-
-    block_ncols = udata.blocks_strides[0][ndim - 2]
-    Ablock_ncols = udata.blocks_strides[1][ndim - 2]
-    Bblock_ncols = udata.blocks_strides[2][ndim - 2]
-    out_block_nrows = out_arr.blockshape[ndim - 2]
-    out_block_ncols = out_arr.blockshape[ndim - 1]
-
-    # Move nchunkA/nchunkB to the first chunks this output chunk needs: A's chunk in the
-    # same row and B's chunk in the same column, both at K = 0.  The chunk loop reads src[]
-    # from them, so this must happen before it starts.
-    ndarr = udata.inputs[0]
-    ndim = ndarr.ndim
-    q = ndarr.blockshape[ndim - 1]
-    p = ndarr.blockshape[ndim - 2]
-    # nchunk_ = chunks_in_row * chunk_row + chunk_col
-    # convert from chunk_idx to element idx chunk_i (row)
-    chunk_i = nchunk_ // ncols * out_chunk_nrows
-    nchunkA += chunk_i // ndarr.chunkshape[ndim - 2] * Ancols
-    # nblock_ = blocks_in_chunkrow * block_row + block_col
-    # convert from block_idx to element idx block_i (row)
-    block_i = nblock_ // block_ncols * out_block_nrows
-    block_startA = nblockA + block_i // p * Ablock_ncols
-    # Elements of K from the current block on.  The chunks along K are whole blocks (see
-    # _matmul_can_use_fast_path()), so each step of the block loop advances K by q.
-    cdef int64_t k_left = ndarr.shape[ndim - 1]
-    ndarr = udata.inputs[1]
-    ndim = ndarr.ndim
-    r = ndarr.blockshape[ndim - 1]
-    # convert from chunk_idx to element idx chunk_j (col)
-    chunk_j = nchunk_ % ncols * out_chunk_ncols
-    nchunkB += chunk_j // ndarr.chunkshape[ndim - 1]
-    # convert from block_idx to element idx block_j (col)
-    block_j = nblock_ % block_ncols * out_block_ncols
-    block_startB = nblockB + block_j // r
-
-    memset(params_output, 0, out_arr.blocknitems * typesize)
-
-    dctx = blosc2_create_dctx(BLOSC2_DPARAMS_DEFAULTS)
-    if dctx == NULL:
-        return _matmul_exit(input_buffers, dctx, -1)
-
-    first_run = True
-    while True: # chunk loop
-        for i in range(2):
-            chunk_idx = nchunkA if i == 0 else nchunkB
-            ndarr = udata.inputs[i]
-            ndim = ndarr.ndim
-            src[i] = ndarr.sc.data[chunk_idx]
-            rc = blosc2_cbuffer_sizes(src[i], &chunk_nbytes[i], &chunk_cbytes[i], &block_nbytes[i])
-            if rc < 0 or block_nbytes[i] <= 0:
-                return _matmul_exit(input_buffers, dctx, -1)
-            if first_run:
-                input_buffers[i] = malloc(block_nbytes[i])
-            if input_buffers[i] == NULL:
-                return _matmul_exit(input_buffers, dctx, -1)
-
-        first_run = False
-        nblockA = block_startA
-        nblockB = block_startB
-        while True: # block loop
-            if k_left <= 0:
-                break  # only padding left (in the last chunk along K)
-            startA = nblockA * block_nbytes[0]
-            startB = nblockB * block_nbytes[1]
-            # In bytes, for the reason given in aux_miniexpr().  matmul only ever
-            # sees numeric scalars (typesize <= 8), so the capped-typesize case is
-            # unreachable here today; asking in the unambiguous unit keeps that from
-            # becoming a latent trap if it ever stops being true.
-            rc = blosc2_getitem_bytes_ctx(dctx, src[0], chunk_cbytes[0], startA,
-                                          block_nbytes[0], input_buffers[0], block_nbytes[0])
-            if rc != block_nbytes[0]:
-                return _matmul_exit(input_buffers, dctx, -1)
-            rc = blosc2_getitem_bytes_ctx(dctx, src[1], chunk_cbytes[1], startB,
-                                          block_nbytes[1], input_buffers[1], block_nbytes[1])
-            if rc != block_nbytes[1]:
-                return _matmul_exit(input_buffers, dctx, -1)
-            batch = 0
-            if k_left < q:
-                # The block ends in the padding, which need not hold zeros (full() fills it,
-                # resize() leaves old data there): zero A's padding columns and B's padding
-                # rows so that their products add nothing
-                for i in range(block_nbytes[0] // (q * typesize)):
-                    memset(<uint8_t*>input_buffers[0] + (i * q + k_left) * typesize, 0,
-                           (q - k_left) * typesize)
-                for i in range(block_nbytes[1] // (q * r * typesize)):
-                    memset(<uint8_t*>input_buffers[1] + (i * q + k_left) * r * typesize, 0,
-                           (q - k_left) * r * typesize)
-            while batch < batches:
-                batch_ = batch
-                offsetA = 0
-                offsetB = 0
-                offset = 0
-                for i in range(ndim - 2):
-                    coord = batch_ // udata.el_strides[0][i]
-                    batch_ = batch_ % udata.el_strides[0][i]
-                    offsetA += coord * udata.el_strides[1][i]
-                    offsetB += coord * udata.el_strides[2][i]
-                    offset += coord * udata.el_strides[0][i]
-                if typecode == 0:
-                    if typesize == 4:
-                        if selected_backend == B2_MATMUL_BACKEND_ACCELERATE:
-                            rc = b2_gemm_accelerate_f32(
-                                <float*>input_buffers[0] + offsetA,
-                                <float*>input_buffers[1] + offsetB,
-                                <float*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                        elif selected_backend == B2_MATMUL_BACKEND_CBLAS:
-                            rc = b2_gemm_cblas_f32(
-                                <float*>input_buffers[0] + offsetA,
-                                <float*>input_buffers[1] + offsetB,
-                                <float*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                        else:
-                            rc = matmul_block_kernel[float](
-                                <float*>input_buffers[0] + offsetA,
-                                <float*>input_buffers[1] + offsetB,
-                                <float*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                    else:
-                        if selected_backend == B2_MATMUL_BACKEND_ACCELERATE:
-                            rc = b2_gemm_accelerate_f64(
-                                <double*>input_buffers[0] + offsetA,
-                                <double*>input_buffers[1] + offsetB,
-                                <double*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                        elif selected_backend == B2_MATMUL_BACKEND_CBLAS:
-                            rc = b2_gemm_cblas_f64(
-                                <double*>input_buffers[0] + offsetA,
-                                <double*>input_buffers[1] + offsetB,
-                                <double*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                        else:
-                            rc = matmul_block_kernel[double](
-                                <double*>input_buffers[0] + offsetA,
-                                <double*>input_buffers[1] + offsetB,
-                                <double*>params_output + offset,
-                                p,
-                                q,
-                                r,
-                            )
-                elif typecode == 1:
-                    if typesize == 4:
-                        rc = matmul_block_kernel[int32_t](<int32_t*>input_buffers[0] + offsetA, <int32_t*>input_buffers[1] + offsetB, <int32_t*>params_output + offset, p, q, r)
-                    else:
-                        rc = matmul_block_kernel[int64_t](<int64_t*>input_buffers[0] + offsetA, <int64_t*>input_buffers[1] + offsetB, <int64_t*>params_output + offset, p, q, r)
-                else:
-                    return _matmul_exit(input_buffers, dctx, -1)
-                batch += 1
-            k_left -= q
-            nblockA += 1
-            nblockB += Bblock_ncols
-            if (nblockA % Ablock_ncols == 0):
-                break
-        nchunkA += 1
-        nchunkB += Bncols
-        if (nchunkA % Ancols == 0):
-            break
+cdef bint _bind_span_input(b2nd_span_input *dest, source, dtype, keep) except *:
+    cdef np.ndarray raw
+    cdef NDArray arr
+    if source is None:
+        return True
+    if source.ndim != 1 or source.dtype != dtype:
+        raise ValueError("Invalid input shape or dtype")
+    dest.count = source.shape[0]
+    if type(source) is blosc2.NDField:
+        dest.offset = source.offset
+        source = source.ndarr
+    if isinstance(source, NDArray):
+        arr = source
+        if dtype.hasobject:
+            raise TypeError("Object columns must be resident")
+        dest.array = arr.array
+        return not _reads_need_python(arr.array.sc) and not arr.schunk._has_postfilter
+    if isinstance(source, np.ndarray):
+        raw = np.require(source, requirements=["C", "A"])
+        keep.append(raw)
+        dest.data = raw.data
+        return not dtype.hasobject
+    if dtype.hasobject:
+        raise TypeError("Cannot stream an object column")
+    dest.ctx = <void *>source
+    dest.read = _read_input_span
+    return False
 
 
-    return _matmul_exit(input_buffers, dctx, 0)
+def _sample_rows(root, words, valid, size_t population, size_t take):
+    cdef b2nd_random_seed seed
+    cdef b2nd_span_input live
+    cdef NDArray out
+    cdef int rc
+    keep = []
+    memset(&live, 0, sizeof(live))
+    _bind_seed(&seed, root, words, False)
+    out = blosc2.empty(len(valid), dtype=bool)
+    with HandleLocks((valid,)):
+        release = _bind_span_input(&live, valid, np.dtype(bool), keep)
+        if _nogil_enter(release and _can_release_gil(out.array.sc) and _cctx_can_release_gil(out.array.sc.cctx)):
+            try:
+                with nogil:
+                    rc = b2nd_sample_rows(&seed, &live, population, take, out.array)
+            finally:
+                _nogil_exit()
+        else:
+            rc = b2nd_sample_rows(&seed, &live, population, take, out.array)
+        _check_rc(rc, "Could not sample live rows")
+    return out
 
-# Aux function for prefilter and postfilter udf
+
+cdef bint _bind_group_column(b2nd_group_column *dest, desc, keep) except *:
+    cdef np.ndarray raw
+    values, valid, sentinel, skip_nan, offsets, labels = desc
+    dtype = np.dtype(values.dtype)
+    if offsets is not None and dtype != np.dtype("u1"):
+        raise ValueError("UTF8 grouping requires bytes")
+    if dtype.hasobject and dtype != np.dtype("O"):
+        raise TypeError("Unsupported grouped object layout")
+    dest.kind = ord("T" if offsets is not None else dtype.kind)
+    dest.width = dtype.itemsize
+    dest.swap = not dtype.isnative
+    dest.skip_nan = skip_nan
+    if dtype.kind == "O":
+        dest.compare = _group_object_key
+    if labels is not None:
+        raw = np.ascontiguousarray(labels, dtype="U")
+        if raw.ndim != 1:
+            raise ValueError("Invalid dictionary labels")
+        keep.append(raw)
+        dest.labels = raw.data
+        dest.label_width = raw.itemsize
+        dest.nlabels = len(raw)
+    if sentinel is not None:
+        if offsets is not None:
+            raw = np.frombuffer(sentinel.encode("utf-8"), dtype=np.uint8)
+        else:
+            raw = np.asarray(sentinel, dtype=dtype).reshape(1)
+        keep.append(raw)
+        dest.sentinel = raw.data
+        dest.sentinel_size = raw.nbytes
+    release = _bind_span_input(&dest.values, values, dtype, keep)
+    release &= _bind_span_input(&dest.valid, valid, np.dtype("bool"), keep)
+    release &= _bind_span_input(&dest.offsets, offsets, np.dtype("int64"), keep)
+    return release
+
+
+cdef extern from "b2nd_exec.h":
+    int b2nd_compare_utf8(const b2nd_group_column *, size_t, size_t, b2nd_text_op_t, uint8_t *, size_t) except? -1 nogil
+
+
+    ctypedef struct b2nd_utf8_eval_t:
+        const char *expression
+        const char **names
+        const b2nd_group_column *columns
+        size_t rows, ninputs, tile_rows, scratch_bytes
+        b2nd_exec_dtype_t dtype
+        void *output
+        size_t output_bytes
+        b2nd_array_t *offsets
+        b2nd_array_t *data
+    int b2nd_eval_utf8(const b2nd_utf8_eval_t *, size_t *) except? -1 nogil
+
+
+def _eval_utf8(expr, columns, size_t rows, size_t tile_rows, size_t budget,
+               np.ndarray output=None, NDArray offsets=None, NDArray data=None):
+    cdef b2nd_utf8_eval_t q
+    cdef const char *names[128]
+    cdef b2nd_group_column *inputs
+    cdef size_t i, tiles = 0
+    cdef bytes formula = expr.encode("utf-8")
+    cdef int rc
+    cdef bint release = RELEASEGIL and not blosc2.IS_WASM
+    if not 0 < len(columns) <= 128 or b"\0" in formula:
+        raise ValueError("Invalid UTF8 expression or operand count")
+    keep = [name.encode("utf-8") for name in columns]
+    arrays = [a.ndarr if type(a) is blosc2.NDField else a
+              for d in columns.values() for a in (d[0], d[1], d[4]) if a is not None]
+    memset(&q, 0, sizeof(q))
+    q.expression = formula
+    q.ninputs = len(columns)
+    q.names = names
+    q.rows = rows
+    q.tile_rows = tile_rows
+    q.scratch_bytes = budget
+    if output is None:
+        if offsets is None or data is None:
+            raise ValueError("Missing UTF8 destination")
+        q.dtype = B2ND_DTYPE_STRING
+        q.offsets = offsets.array
+        q.data = data.array
+        arrays.extend((offsets, data))
+        release &= _can_release_gil(q.offsets.sc) and _cctx_can_release_gil(q.offsets.sc.cctx)
+        release &= _can_release_gil(q.data.sc) and _cctx_can_release_gil(q.data.sc.cctx)
+    else:
+        if not output.flags.carray or not output.dtype.isnative or output.dtype.hasobject:
+            raise ValueError("Invalid UTF8 formula result buffer")
+        q.dtype = <b2nd_exec_dtype_t>_me_dtype_from_numpy_dtype(output.dtype)
+        q.output = output.data
+        q.output_bytes = output.nbytes
+    inputs = <b2nd_group_column *>calloc(q.ninputs, sizeof(b2nd_group_column))
+    if inputs == NULL:
+        raise MemoryError()
+    try:
+        q.columns = inputs
+        with HandleLocks(arrays):
+            for i, desc in enumerate(columns.values()):
+                names[i] = keep[i]
+                release &= _bind_group_column(inputs + i, desc, keep)
+            if _nogil_enter(release):
+                try:
+                    with nogil:
+                        rc = b2nd_eval_utf8(&q, &tiles)
+                finally:
+                    _nogil_exit()
+            else:
+                rc = b2nd_eval_utf8(&q, &tiles)
+            _check_rc(rc, "Could not evaluate UTF8 expression")
+    finally:
+        free(inputs)
+    return tiles
+
+
+cdef extern from "b2nd.h":
+    int b2nd_isin(const b2nd_group_column *, bint, const int64_t *, uint8_t *, size_t) except? -1 nogil
+
+
+def _column_isin(left, right, bint match_null, size_t count, rows=None):
+    cdef b2nd_group_column inputs[2]
+    cdef np.ndarray positions
+    cdef const int64_t *ids = NULL
+    if rows is not None:
+        positions = np.require(rows, dtype=np.int64, requirements=["C", "A"])
+        if positions.ndim != 1 or positions.size != count:
+            raise ValueError("Invalid column membership selection")
+        ids = <const int64_t *>positions.data
+    cdef np.ndarray out = np.empty(count, dtype=bool)
+    cdef int rc
+    keep = []
+    memset(inputs, 0, sizeof(inputs))
+    with HandleLocks((left[0], left[1], left[4], right[0], right[1], right[4])):
+        release = _bind_group_column(inputs, left, keep) and RELEASEGIL and not blosc2.IS_WASM
+        release &= _bind_group_column(inputs + 1, right, keep)
+        if _nogil_enter(release):
+            try:
+                with nogil:
+                    rc = b2nd_isin(inputs, match_null, ids, <uint8_t *>out.data, count)
+            finally:
+                _nogil_exit()
+        else:
+            rc = b2nd_isin(inputs, match_null, ids, <uint8_t *>out.data, count)
+    _check_rc(rc, "Could not test column membership")
+    return out
+
+
+def _compare_utf8(left, right, op, size_t start, size_t count, size_t size):
+    cdef b2nd_group_column inputs[2]
+    cdef b2nd_text_op_t code = _text_ops[op]
+    cdef np.ndarray out
+    cdef int rc
+    keep = []
+    memset(inputs, 0, sizeof(inputs))
+    if count > size:
+        raise ValueError("Invalid UTF8 comparison length")
+    out = np.zeros(size, dtype=bool)
+    with HandleLocks((left[0], left[1], left[4], right[0], right[1], right[4])):
+        release = _bind_group_column(inputs, left, keep) and RELEASEGIL and not blosc2.IS_WASM
+        release &= _bind_group_column(inputs + 1, right, keep)
+        if _nogil_enter(release):
+            try:
+                with nogil:
+                    rc = b2nd_compare_utf8(inputs, start, count, code, <uint8_t *>out.data, size)
+            finally:
+                _nogil_exit()
+        else:
+            rc = b2nd_compare_utf8(inputs, start, count, code, <uint8_t *>out.data, size)
+        _check_rc(rc, "Could not compare UTF8 columns")
+    return out
+
+
+cdef extern from "b2nd.h":
+    int b2nd_unpack_utf8(const b2nd_group_column *, size_t, uint32_t *, size_t, size_t *, c_bool) except? -1 nogil
+
+
+def _unpack_utf8(values, offsets, size_t tile_rows, np.ndarray out=None):
+    cdef b2nd_group_column column
+    cdef size_t width = 0, size = 0
+    cdef uint32_t *dst = NULL
+    cdef bint swap = False
+    cdef int rc
+    keep = []
+    memset(&column, 0, sizeof(column))
+    if out is not None:
+        if not out.flags.carray or out.dtype.kind != "U" or out.ndim != 1 or out.size + 1 != len(offsets):
+            raise ValueError("Invalid UTF-32 destination")
+        width = out.itemsize // 4
+        size = out.nbytes
+        dst = <uint32_t *>out.data
+        swap = not out.dtype.isnative
+    with HandleLocks((values, offsets)):
+        release = _bind_group_column(&column, (values, None, None, False, offsets, None), keep)
+        if _nogil_enter(release and RELEASEGIL and not blosc2.IS_WASM):
+            try:
+                with nogil:
+                    rc = b2nd_unpack_utf8(&column, tile_rows, dst, size, &width, swap)
+            finally:
+                _nogil_exit()
+        else:
+            rc = b2nd_unpack_utf8(&column, tile_rows, dst, size, &width, swap)
+    _check_rc(rc, "Could not unpack UTF8")
+    return width
+
+
+cdef class _UTF8History:
+    cdef b2nd_utf8_dict *ptr
+    cdef bint busy, failed
+
+    def __dealloc__(self):
+        b2nd_utf8_dict_free(self.ptr)
+
+
+def _factorize_utf8(values, offsets, size_t start, size_t count, valid=None, sentinel=None,
+                    _UTF8History history=None):
+    cdef b2nd_group_column col
+    cdef b2nd_group_result result
+    cdef b2nd_utf8_dict **state = NULL
+    cdef np.ndarray codes
+    cdef int rc
+    memset(&col, 0, sizeof(col))
+    memset(&result, 0, sizeof(result))
+    if start + count > len(offsets) - 1 or start + count < start:
+        raise ValueError("Invalid UTF8 span")
+    codes = np.empty(count, dtype=np.int64)
+    keep = []
+    if history is not None:
+        if history.busy or history.failed:
+            raise RuntimeError("UTF8 dictionary unavailable")
+        history.busy = True
+        state = &history.ptr
+    try:
+        with HandleLocks((values, offsets, valid)):
+            release = _bind_group_column(&col, (values, valid, sentinel, False, offsets, None), keep)
+            release = release and RELEASEGIL and not blosc2.IS_WASM
+            if _nogil_enter(release):
+                try:
+                    with nogil:
+                        rc = b2nd_factorize_utf8(&col, start, count, <int64_t *>codes.data, count,
+                                                  &result, state)
+                finally:
+                    _nogil_exit()
+            else:
+                rc = b2nd_factorize_utf8(&col, start, count, <int64_t *>codes.data, count, &result, state)
+            _check_rc(rc, "Could not factorize UTF8 rows")
+        strings, _ = _group_result_column(result.columns, result.ngroups, None, None, True)
+        return codes, strings
+    except BaseException:
+        if history is not None:
+            history.failed = True
+        raise
+    finally:
+        if history is not None:
+            history.busy = False
+        b2nd_group_free(&result)
+
+
+cdef _group_result_column(b2nd_group_output *col, size_t n, dtype, op, bint utf8):
+    cdef np.ndarray data
+    cdef np.ndarray valid
+    cdef np.ndarray offsets
+    cdef size_t i
+    valid = None
+    if col.valid != NULL:
+        valid = np.empty(n, dtype=bool)
+        memcpy(valid.data, col.valid, n)
+    if utf8:
+        strings = [PyBytes_FromStringAndSize(<char *>col.data + col.offsets[i],
+                       col.offsets[i+1] - col.offsets[i]).decode("utf-8") if col.offsets[i+1] != col.offsets[i]
+                       else "" for i in range(n)]
+        return strings, valid
+    if col.offsets != NULL:
+        offsets = np.empty(n + 1, dtype=np.uintp)
+        memcpy(offsets.data, col.offsets, (n + 1) * sizeof(size_t))
+    if op in ("count", "size", "argmin", "argmax"):
+        dtype = np.dtype("i8")
+    elif op == "sum":
+        dtype = np.dtype("c16" if dtype.kind == "c" else "f8" if dtype.kind == "f" else "i8")
+    elif op == "mean":
+        dtype = np.dtype("f8")
+    if dtype.itemsize != col.width:
+        raise RuntimeError("Unexpected group result width")
+    size = col.offsets[n] if col.offsets != NULL else n
+    data = np.empty(size, dtype=dtype)
+    if dtype.hasobject:
+        for i in range(size):
+            if (<PyObject **>col.data)[i] != NULL:
+                data[i] = <object>(<PyObject **>col.data)[i]
+    elif size:
+        memcpy(data.data, col.data, data.nbytes)
+    if col.offsets != NULL:
+        return data, offsets
+    return data, valid
+
+
+_GROUP_OPS = {"size": B2ND_GROUP_SIZE, "count": B2ND_GROUP_COUNT, "sum": B2ND_GROUP_SUM,
+              "mean": B2ND_GROUP_MEAN, "min": B2ND_GROUP_MIN, "max": B2ND_GROUP_MAX,
+              "argmin": B2ND_GROUP_ARGMIN, "argmax": B2ND_GROUP_ARGMAX, "udf": B2ND_GROUP_COLLECT}
+
+
+def _group_reduce_native(columns, size_t nkeys, aggregates, live, sort, dropna, size_t tile_rows):
+    """Bind all keys, value columns and masks to one synchronous C request."""
+    cdef b2nd_group_request q
+    cdef b2nd_group_result result
+    cdef b2nd_group_column *inputs
+    cdef b2nd_group_agg *aggs
+    cdef int rc
+    cdef size_t i
+    cdef bint release = RELEASEGIL and not blosc2.IS_WASM
+    memset(&q, 0, sizeof(q))
+    memset(&result, 0, sizeof(result))
+    q.nkeys = nkeys
+    q.ncolumns = len(columns)
+    q.naggs = len(aggregates)
+    q.sort = B2ND_GROUP_SIZE_DESC if sort == "size_desc" else -1 if sort is None else int(bool(sort))
+    q.dropna = dropna
+    q.tile_rows = tile_rows
+    keep = []
+    arrays = [a.ndarr if type(a) is blosc2.NDField else a
+              for d in columns for a in (d[0], d[1], d[4]) if a is not None]
+    arrays.append(live)
+    inputs = <b2nd_group_column *>calloc(q.ncolumns, sizeof(b2nd_group_column))
+    aggs = <b2nd_group_agg *>calloc(q.naggs, sizeof(b2nd_group_agg))
+    try:
+        if inputs == NULL or aggs == NULL:
+            raise MemoryError()
+        q.columns = inputs
+        q.aggs = aggs
+        with HandleLocks(arrays):
+            for i, desc in enumerate(columns):
+                release &= _bind_group_column(&inputs[i], desc, keep)
+            for i, (op, index) in enumerate(aggregates):
+                aggs[i].op = <b2nd_group_op>_GROUP_OPS[op]
+                aggs[i].column = index
+            release &= _bind_span_input(&q.live, live, np.dtype("bool"), keep)
+            if _nogil_enter(release):
+                try:
+                    with nogil:
+                        rc = b2nd_group_reduce(&q, &result)
+                finally:
+                    _nogil_exit()
+            else:
+                rc = b2nd_group_reduce(&q, &result)
+            _check_rc(rc, "Could not compute grouped reduction")
+        outputs = []
+        for i in range(result.ncolumns):
+            if i < nkeys:
+                op, index = None, i
+            else:
+                op, index = aggregates[i - nkeys]
+            desc = columns[index]
+            outputs.append(_group_result_column(&result.columns[i], result.ngroups, np.dtype(desc[0].dtype),
+                                                 op, desc[4] is not None and i < nkeys))
+        return outputs
+    finally:
+        b2nd_group_free(&result)
+        free(aggs)
+        free(inputs)
+
+
 cdef int aux_udf(udf_udata *udata, int64_t nchunk, int32_t nblock,
                  c_bool is_postfilter, uint8_t *params_output, int32_t typesize):
     cdef int64_t chunk_ndim[B2ND_MAX_DIM]
@@ -7023,436 +5181,6 @@ cdef int aux_udf(udf_udata *udata, int64_t nchunk, int32_t nblock,
 # noexcept nogil (Cython rejects Python code in them, except `raise`, which it would wrap in an
 # implicit `with gil`, so there is none) and return -1 on errors.  The operands they decompress
 # must not use Python codecs or filters either (_reads_need_python()).
-cdef int miniexpr_prefilter(blosc2_prefilter_params *params) noexcept nogil:
-    return aux_miniexpr(<me_udata *> params.user_data, params.nchunk, params.nblock, False,
-                        params.output, params.output_typesize, params.tid)
-
-cdef int matmul_prefilter(blosc2_prefilter_params *params) noexcept nogil:
-    cdef int typecode
-
-    cdef mm_udata* udata = <mm_udata *> params.user_data
-    cdef b2nd_array_t* out_arr = udata.array
-    cdef char dtype_kind = out_arr.dtype[1]
-    if dtype_kind == 'f':
-        typecode = 0
-    elif dtype_kind == 'i':
-        typecode = 1
-    else:
-        return -1  # _set_pref_matmul() lets no other dtype through
-    return aux_matmul(udata, params.nchunk, params.nblock, params.output, params.output_typesize, typecode)
-
-cdef inline c_bool _reads_need_python(blosc2_schunk *sc) noexcept:
-    """Whether reading `sc` runs a codec or filter registered from Python, which the miniexpr, matmul
-    and Menudet prefilters cannot do (they decompress their inputs on C-Blosc2's threads).  Judged by
-    the super-chunk's cparams, not by each chunk's header: a chunk written with other cparams
-    (update_chunk()) is not caught, but registering a Python codec or filter somewhere does not
-    disable these paths for every other array (unlike _decompress_ctx())."""
-    return _python_codec_ids[sc.storage.cparams.compcode] or _uses_python_filter(sc.storage.cparams)
-
-def reads_need_python(NDArray array):
-    """_reads_need_python() for the routing gates in Python (matmul, native graphs)."""
-    return _reads_need_python(array.array.sc)
-
-
-cdef extern from "b2nd_matmul.h":
-    enum:
-        B2ND_MATMUL_MAX_DIM
-    ctypedef struct b2nd_matmul_view:
-        b2nd_array_t *array
-        void *data
-        size_t nbytes, offset
-        int32_t typesize
-        int8_t ndim
-        int64_t shape[B2ND_MATMUL_MAX_DIM]
-        int64_t strides[B2ND_MATMUL_MAX_DIM]
-    ctypedef struct b2nd_matmul_options:
-        size_t max_scratch_bytes
-        int16_t nthreads
-    ctypedef struct b2nd_matmul_report:
-        size_t tasks, workers, kernel_calls, decodes, decoded_bytes
-        size_t scratch_bytes, cache_bytes, gathered_bytes
-        int backend
-        c_bool gemv
-    ctypedef struct b2nd_matmul_view_report:
-        b2nd_matmul_report execution
-        int blas_threads
-        c_bool isolated_blas
-    int b2nd_matmul_float_views(const b2nd_matmul_view *, const b2nd_matmul_view *,
-                               const b2nd_matmul_view *, const b2nd_matmul_options *,
-                               b2nd_matmul_view_report *) nogil
-
-
-cdef extern from *:
-    """
-    #include "b2nd_matmul.h"
-    static bool py_has_bfdot(void) {
-    #if defined(B2ND_BF16_GEMV_API) && B2ND_BF16_GEMV_API >= 2
-      return b2nd_has_bfdot() != 0;
-    #else
-      return false;
-    #endif
-    }
-    static int py_bf16_product(const b2nd_matmul_view *a, const b2nd_matmul_view *x,
-        const b2nd_matmul_view *y, const b2nd_matmul_options *options, int mode, int naxes, const int *la, const int *ra,
-        b2nd_matmul_view_report *execution, size_t *counts) {
-    #if defined(B2ND_BF16_GEMV_API)
-      b2nd_bf16_report r = {0};
-    #if defined(B2ND_BF16_MATMUL_API)
-      int rc = naxes >= 0 ? b2nd_tensordot_bf16(a, x, naxes, la, ra, y, options, &r) :
-          b2nd_matmul_bf16_views(a, x, y, options, (b2nd_bf16_mode)mode, &r);
-    #else
-      if (naxes >= 0) return 1;
-      bool fused = mode < 0 ? py_has_bfdot() : mode != 0;
-      int rc = b2nd_gemv_bf16(a, x, y, options, fused, &r);
-      // A metadata-only decline precedes all writes. An ordinary decode may fit a smaller budget.
-      if (rc == 1 && mode < 0 && fused)
-        rc = b2nd_gemv_bf16(a, x, y, options, false, &r);
-    #endif
-      *execution = r.matmul;
-      counts[0] = r.fused_blocks;
-      counts[1] = r.raw_blocks;
-      counts[2] = r.buffered_blocks;
-      counts[3] = r.special_blocks;
-      counts[4] = r.encoded_bytes;
-      return rc;
-    #else
-      return 1;
-    #endif
-    }
-    """
-    c_bool py_has_bfdot() noexcept nogil
-    int py_bf16_product(const b2nd_matmul_view *, const b2nd_matmul_view *, const b2nd_matmul_view *,
-                     const b2nd_matmul_options *, int, int, const int *, const int *,
-                     b2nd_matmul_view_report *, size_t *) noexcept nogil
-
-
-cdef object matmul_view_binding(object op, b2nd_matmul_view *view, object axes=None):
-    cdef NDArray array
-    cdef np.ndarray resident
-    cdef b2_exec_view bound
-    cdef int d
-    cdef object owner = op
-    memset(view, 0, sizeof(b2nd_matmul_view))
-    if isinstance(op, NDArray):
-        array = op
-        view.array = array.array
-        shape = tuple(op.shape)
-        strides = [op.dtype.itemsize] * len(shape)
-        for d in range(len(shape)-2, -1, -1):
-            strides[d] = strides[d+1] * shape[d+1]
-    else:
-        resident = op
-        owner = typed_view_binding(resident, &bound)
-        view.data = <void *>bound.base
-        view.nbytes = bound.capacity
-        view.offset = bound.offset
-        shape = tuple(op.shape)
-        strides = op.strides
-    order = range(len(shape)) if axes is None else tuple(int(a) % len(shape) for a in axes)
-    if sorted(order) != list(range(len(shape))):
-        raise ValueError("Invalid matrix view permutation")
-    view.ndim = len(shape)
-    view.typesize = op.dtype.itemsize
-    for d, axis in enumerate(order):
-        view.shape[d] = shape[axis]
-        view.strides[d] = strides[axis]
-    return owner
-
-
-def _matmul_float(left, right, out, *, axes=None, vector_axis=None, output_shape=None, bf16_fused=None, contract_axes=None):
-    """One native request; None is a metadata-only admission decline."""
-    cdef b2nd_matmul_view sources[2], target
-    cdef b2nd_matmul_view_report report
-    cdef b2nd_matmul_options options
-    cdef NDArray array
-    cdef int i, d, rc, axis, rank
-    cdef int64_t length, stride
-    memset(&options, 0, sizeof(options))
-    operands = tuple(op.src if type(op) is blosc2.SimpleProxy else op for op in (left, right))
-    arrays = tuple(op for op in (*operands, out) if isinstance(op, NDArray))
-    cdef int fusion_mode, naxes = -1
-    cdef int la[B2ND_MAX_DIM], ra[B2ND_MAX_DIM]
-    cdef size_t counts[5]
-    cdef c_bool bf16 = (left.dtype.name == "bfloat16" and left.dtype == right.dtype and left.dtype.isnative
-                        and (out.dtype == left.dtype or out.dtype == np.dtype("float32")))
-    if contract_axes is not None:
-        if not bf16: return None
-        naxes = len(contract_axes[0])
-        if naxes > B2ND_MAX_DIM or naxes != len(contract_axes[1]):
-            raise ValueError("Invalid tensor contraction axes")
-        for d in range(naxes):
-            la[d], ra[d] = contract_axes[0][d], contract_axes[1][d]
-    owners = []
-    with HandleLocks(arrays):
-        if not bf16 and out.dtype not in (np.dtype("float32"), np.dtype("float64")):
-            return None
-        if isinstance(out, NDArray):
-            array = out
-            if (_reads_need_python(array.array.sc)
-                    or _prefilter_runs_python(array.array.sc.storage.cparams.prefilter)):
-                return None
-        elif not isinstance(out, np.ndarray) or not out.flags.c_contiguous or not out.flags.writeable:
-            return None
-        if (out.ndim > B2ND_MAX_DIM or
-                out.ndim + (2 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM):
-            return None
-        for i, op in enumerate(operands):
-            if not isinstance(op, (NDArray, np.ndarray)):
-                return None
-            if ((not bf16 and op.dtype != out.dtype) or (not op.ndim and naxes < 0) or op.ndim > B2ND_MAX_DIM
-                    or op.ndim + (1 if vector_axis is not None else 0) > B2ND_MATMUL_MAX_DIM
-                    or (naxes < 0 and vector_axis is None and output_shape is None and op.ndim < 2)):
-                return None
-            if isinstance(op, NDArray):
-                array = op
-                if _reads_need_python(array.array.sc) or array.schunk._has_postfilter:
-                    return None
-            order = None if axes is None else axes[i]
-            try:
-                owners.append(matmul_view_binding(op, &sources[i], order))
-            except ValueError as exc:
-                if str(exc) == "Typed buffer allocation extent is unknown":
-                    return None
-                raise
-            if vector_axis is not None:
-                rank = sources[i].ndim
-                axis = vector_axis + rank if vector_axis < 0 else vector_axis
-                if axis < 0 or axis >= rank:
-                    raise ValueError("Invalid vector axis")
-                length = sources[i].shape[axis]
-                stride = sources[i].strides[axis]
-                for d in range(axis, rank-1):
-                    sources[i].shape[d] = sources[i].shape[d+1]
-                    sources[i].strides[d] = sources[i].strides[d+1]
-                sources[i].ndim = rank+1
-                sources[i].shape[rank-1] = 1 if i == 0 else length
-                sources[i].shape[rank] = length if i == 0 else 1
-                sources[i].strides[rank-1] = 0 if i == 0 else stride
-                sources[i].strides[rank] = stride if i == 0 else 0
-            elif naxes < 0 and op.ndim == 1:
-                length = sources[i].shape[0]
-                stride = sources[i].strides[0]
-                sources[i].ndim = 2
-                sources[i].shape[0] = 1 if i == 0 else length
-                sources[i].shape[1] = length if i == 0 else 1
-                sources[i].strides[0] = 0 if i == 0 else stride
-                sources[i].strides[1] = stride if i == 0 else 0
-        owners.append(matmul_view_binding(out, &target))
-        if output_shape is not None:
-            if len(output_shape) > B2ND_MATMUL_MAX_DIM:
-                return None
-            target.ndim = len(output_shape)
-            stride = target.typesize
-            for d in range(target.ndim-1, -1, -1):
-                target.shape[d] = output_shape[d]
-                target.strides[d] = stride
-                stride *= output_shape[d]
-        if vector_axis is not None:
-            target.shape[target.ndim] = 1
-            target.shape[target.ndim+1] = 1
-            target.strides[target.ndim] = target.typesize
-            target.strides[target.ndim+1] = target.typesize
-            target.ndim += 2
-        if bf16:
-            fusion_mode = -1 if bf16_fused is None else int(bool(bf16_fused))
-            if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-                with nogil:
-                    rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
-                _nogil_exit()
-            else:
-                rc = py_bf16_product(&sources[0], &sources[1], &target, &options, fusion_mode, naxes, la, ra, &report, counts)
-        elif _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-            with nogil:
-                rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
-            _nogil_exit()
-        else:
-            rc = b2nd_matmul_float_views(&sources[0], &sources[1], &target, &options, &report)
-        if rc == 1:
-            return None
-        _check_rc(rc, "Could not compute floating matrix product")
-        info = {"route": "native-vecdot" if vector_axis is not None else
-                "native-gemv" if report.execution.gemv else "native-gemm",
-                "tasks": report.execution.tasks, "workers": report.execution.workers,
-                "kernel_calls": report.execution.kernel_calls, "decodes": report.execution.decodes,
-                "decoded_bytes": report.execution.decoded_bytes,
-                "scratch_bytes": report.execution.scratch_bytes,
-                "cache_bytes": report.execution.cache_bytes,
-                "gathered_bytes": report.execution.gathered_bytes,
-                "blas_threads": report.blas_threads, "isolated_blas": bool(report.isolated_blas),
-                "backend": ("auto", "naive", "accelerate", "cblas")[report.execution.backend]}
-        if bf16:
-            info.update(route=("native-bf16-tensordot" if naxes >= 0 else
-                               "native-bf16-vecdot" if vector_axis is not None else
-                               "native-bf16-gemv" if report.execution.gemv else "native-bf16-gemm"),
-                        bfdot_available=bool(py_has_bfdot()),
-                        fused_blocks=counts[0], raw_blocks=counts[1],
-                        buffered_blocks=counts[2], special_blocks=counts[3], encoded_bytes=counts[4])
-        return info
-
-
-def _matmul_integer_available():
-    return bool(b2_matmul_integer_available())
-
-
-def _matmul_integer(NDArray left, NDArray right, NDArray out):
-    cdef int rc
-    with HandleLocks((left, right, out)):
-        if (not b2_matmul_integer_available()
-                or _reads_need_python(left.array.sc) or _reads_need_python(right.array.sc)
-                or _reads_need_python(out.array.sc)
-                or any(array.schunk._has_postfilter for array in (left, right, out))
-                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
-            return False
-        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-            with nogil:
-                rc = b2_matmul_integer(left.array, right.array, out.array)
-            _nogil_exit()
-        else:
-            rc = b2_matmul_integer(left.array, right.array, out.array)
-        _check_rc(rc, "Could not compute integer matrix product")
-        return True
-
-
-def _random_pcg64_available():
-    return bool(b2_random_pcg64_available())
-
-
-def _random_pcg64_nd_prefilter_available():
-    return b2_random_pcg64_available() >= 2
-
-
-def _random_sample_available():
-    return b2_random_sample_available()
-
-
-def _random_sample(NDArray out, np.ndarray states, int kind, double location, double scale,
-                   uint64_t offset, uint64_t span, int fused):
-    if states.dtype != np.dtype("uint64") or states.ndim != 2 or states.shape[1] != 4 or not (
-        states.flags.c_contiguous and states.flags.aligned
-    ):
-        raise ValueError("PCG64 state must contain four uint64 words per chunk")
-    cdef const uint64_t *words = <const uint64_t *>states.data
-    cdef size_t count = states.shape[0]
-    cdef int rc
-    with out._handle_lock:
-        if (not b2_random_sample_available() or _reads_need_python(out.array.sc)
-                or (out.ndim != 1 and b2_random_sample_available() < 3) or out.schunk._has_postfilter
-                or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
-            return False
-        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-            with nogil:
-                rc = b2_random_sample(out.array, words, count, kind, location, scale, offset, span, fused)
-            _nogil_exit()
-        else:
-            rc = b2_random_sample(out.array, words, count, kind, location, scale, offset, span, fused)
-        if rc == 1:
-            return False
-        _check_rc(rc, "Could not generate PCG64 distribution samples")
-        return True
-
-
-def _random_pcg64(NDArray out, np.ndarray states):
-    if states.dtype != np.dtype("uint64") or states.ndim != 2 or states.shape[1] != 4 or not (
-        states.flags.c_contiguous and states.flags.aligned
-    ):
-        raise ValueError("PCG64 state must contain four uint64 words per chunk")
-    cdef const uint64_t *words = <const uint64_t *>states.data
-    cdef size_t count = states.shape[0]
-    cdef int rc
-    with out._handle_lock:
-        if (not b2_random_pcg64_available() or _reads_need_python(out.array.sc)
-                or out.schunk._has_postfilter or _prefilter_runs_python(out.array.sc.storage.cparams.prefilter)):
-            return False
-        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-            with nogil:
-                rc = b2_random_pcg64(out.array, words, count)
-            _nogil_exit()
-        else:
-            rc = b2_random_pcg64(out.array, words, count)
-        _check_rc(rc, "Could not generate PCG64 samples")
-        return True
-
-
-def _group_counts_available():
-    return bool(b2_group_counts_available())
-
-
-def _group_counts(NDArray keys, NDArray values=None, NDArray live=None):
-    return _group_reduce_native(keys, values, live, 0, True)
-
-
-def _group_sum_mean_available():
-    return bool(b2_group_sum_mean_available())
-
-
-def _group_sum_mean(NDArray keys, NDArray values, NDArray live=None, bint mean=False, bint skip_nan=True):
-    return _group_reduce_native(keys, values, live, 2 if mean else 1, skip_nan)
-
-
-cdef _group_reduce_native(NDArray keys, NDArray values, NDArray live, int operation, bint skip_nan):
-    cdef size_t budget = 64 * 1024**2
-    cdef size_t capacity, n = 0
-    cdef b2nd_array_t *data = NULL if values is None else values.array
-    cdef b2nd_array_t *mask = NULL if live is None else live.array
-    cdef np.ndarray groups, counts
-    cdef int rc
-    arrays = tuple(array for array in (keys, values, live) if array is not None)
-    with HandleLocks(arrays):
-        if (not (b2_group_sum_mean_available() if operation else b2_group_counts_available())
-                or keys.ndim != 1 or keys.dtype not in (np.dtype("uint8"), np.dtype("uint16"))
-                or (operation and (values is None or values.dtype != np.dtype("float64")))
-                or (values is not None and (values.shape != keys.shape or
-                    values.dtype not in (np.dtype("float32"), np.dtype("float64"))))
-                or (live is not None and (live.shape != keys.shape or live.dtype != np.dtype("bool")))
-                or _reads_need_python(keys.array.sc)
-                or (values is not None and _reads_need_python(values.array.sc))
-                or (live is not None and _reads_need_python(live.array.sc))
-                or any(array.schunk._has_postfilter for array in arrays)
-                or sum(array.schunk.chunksize for array in arrays) > budget):
-            return None
-        capacity = min(keys.shape[0], 1 << (keys.dtype.itemsize * 8))
-        groups = np.empty(capacity, dtype=np.uint16)
-        counts = np.empty(capacity, dtype=np.float64 if operation else np.int64)
-        if _nogil_enter(RELEASEGIL and not blosc2.IS_WASM):
-            with nogil:
-                if operation:
-                    rc = b2_group_sum_mean(keys.array, data, mask, operation == 2, skip_nan,
-                                     <uint16_t *>groups.data, <double *>counts.data, capacity, &n, budget)
-                else:
-                    rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
-                                     capacity, &n, budget)
-            _nogil_exit()
-        else:
-            if operation:
-                rc = b2_group_sum_mean(keys.array, data, mask, operation == 2, skip_nan,
-                                     <uint16_t *>groups.data, <double *>counts.data, capacity, &n, budget)
-            else:
-                rc = b2_group_counts(keys.array, data, mask, <uint16_t *>groups.data, <int64_t *>counts.data,
-                                 capacity, &n, budget)
-        _check_rc(rc, "Could not compute grouped reduction")
-        return groups[:n].astype(keys.dtype), counts[:n].copy()
-
-
-cdef _raise_miniexpr_error(blosc2_cparams *cparams):
-    """Raise the first error that aux_miniexpr() recorded in a worker slot, if any, and clear them.
-    Call it after each compression with miniexpr_prefilter: C-Blosc2 ignores the prefilter's return
-    code when the output is disposable (reductions), and only reports a generic failure otherwise."""
-    cdef me_udata* udata
-    cdef const char* error = NULL
-    cdef int tid
-    if cparams.prefilter != <blosc2_prefilter_fn>miniexpr_prefilter or cparams.preparams == NULL:
-        return
-    udata = <me_udata*> cparams.preparams.user_data
-    if udata == NULL:
-        return
-    for tid in range(256):
-        if udata.workers[tid].error != NULL:
-            if error == NULL:
-                error = udata.workers[tid].error
-            udata.workers[tid].error = NULL
-    if error != NULL:
-        raise RuntimeError(error.decode())
-
 cdef int general_udf_prefilter(blosc2_prefilter_params *params):
     cdef udf_udata *udata = <udf_udata *> params.user_data
     return aux_udf(udata, params.nchunk, params.nblock, False, params.output, params.output_typesize)
@@ -8076,111 +5804,6 @@ cdef _check_rc(rc, message):
         raise RuntimeError(message)
 
 
-cdef class slice_flatter:
-    cdef long long ndim
-    cdef int done
-    cdef long long[:] shape
-    cdef long long[:] start
-    cdef long long[:] stop
-    cdef long long[:] strides
-    cdef long long[:] indices
-    cdef long long current_slice_start
-    cdef long long current_slice_end
-    cdef long long current_flat_idx  # Track the current flat index
-
-    def __cinit__(self, long long[:] start not None, long long[:] stop not None, long long[:] strides not None):
-        self.ndim = start.shape[0]
-        self.done = 0
-        self.start = start
-        self.stop = stop
-        self.strides = strides
-        self.current_slice_start = -1
-        self.current_slice_end = -1
-        shape = tuple(stop[i] - start[i] for i in range(self.ndim))
-        self.shape = np.array(shape, dtype=np.int64)
-        self.indices = np.zeros(self.ndim, dtype=np.int64)
-        # Initialize the flat index
-        self.current_flat_idx = 0
-        for j in range(self.ndim):
-            self.current_flat_idx += self.start[j] * self.strides[j]
-
-    def __iter__(self):
-        return self
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    def __next__(self):
-        cdef long long j, next_flat_idx
-        cdef int extended_slice = 0
-
-        # Check if we're done
-        if self.done:
-            if self.current_slice_start != -1:
-                result = slice(self.current_slice_start, self.current_slice_end + 1)
-                self.current_slice_start = -1
-                return result
-            raise StopIteration
-
-        # Initialize first slice point if needed
-        if self.current_slice_start == -1:
-            next_flat_idx = 0
-            for j in range(self.ndim):
-                next_flat_idx += (self.start[j] + self.indices[j]) * self.strides[j]
-            self.current_slice_start = next_flat_idx
-            self.current_slice_end = next_flat_idx
-            self.current_flat_idx = next_flat_idx
-            self.incr_indices()
-
-            # If we're done after the first element, return it
-            if self.done:
-                result = slice(self.current_slice_start, self.current_slice_end + 1)
-                self.current_slice_start = -1
-                return result
-
-        # Extend slice as long as indices remain contiguous
-        while not self.done:
-            # Calculate next flat index
-            next_flat_idx = 0
-            for j in range(self.ndim):
-                next_flat_idx += (self.start[j] + self.indices[j]) * self.strides[j]
-
-            # If indices are contiguous, extend current slice
-            if next_flat_idx == self.current_slice_end + 1:
-                self.current_slice_end = next_flat_idx
-                self.current_flat_idx = next_flat_idx
-                self.incr_indices()
-                extended_slice = 1
-            else:
-                # Non-contiguous index found, return current slice
-                result = slice(self.current_slice_start, self.current_slice_end + 1)
-                self.current_slice_start = next_flat_idx
-                self.current_slice_end = next_flat_idx
-                self.current_flat_idx = next_flat_idx
-                self.incr_indices()
-                return result
-
-        # If we've reached the end after extending the slice
-        if extended_slice:
-            result = slice(self.current_slice_start, self.current_slice_end + 1)
-            self.current_slice_start = -1
-            return result
-
-        # Should never reach here
-        raise StopIteration
-
-    @cython.boundscheck(False)
-    @cython.wraparound(False)
-    cdef void incr_indices(self) nogil:
-        cdef long long i
-        for i in range(self.ndim - 1, -1, -1):
-            self.indices[i] += 1
-            if self.indices[i] < self.shape[i]:
-                break
-            self.indices[i] = 0
-            if i == 0:
-                self.done = 1
-
-
 cdef c_bool _can_release_gil(blosc2_schunk *sc) except? False:
     """Whether decompressing from `sc` may run without the GIL, i.e. no Python callback can run on
     the way: no postfilter on its decompression context and no codec or filter registered from
@@ -8751,7 +6374,7 @@ cdef class NDArray:
             if needs_free:
                 free(chunk)
             raise RuntimeError("Could not create decompression context")
-        # In bytes, for the reason given in aux_miniexpr(): an index summary over a
+        # Read in bytes. An index summary over a
         # <U32 column is a 257-byte record, so in element units every such sidecar
         # decoded to garbage and the index pruned away every candidate.
         # For lazy chunks, blosc2_cbuffer_sizes() only reports the header cbytes.
@@ -9035,657 +6658,6 @@ cdef class NDArray:
 
         return udata
 
-    cdef me_udata *_fill_me_udata(self, inputs, fp_accuracy, aux_reduc, jit=None):
-        cdef me_udata *udata = NULL
-        cdef me_eval_params* eval_params
-        cdef b2nd_array_t** inputs_
-        cdef uint8_t** np_data
-        cdef int32_t* np_typesizes
-        cdef me_input_cache_s* input_chunk_caches
-        cdef void* aux_reduc_ptr = NULL
-        cdef int i
-        if aux_reduc is not None:
-            if not isinstance(aux_reduc, np.ndarray):
-                raise TypeError("aux_reduc must be a NumPy array")
-            aux_reduc_ptr = <void *> np.PyArray_DATA(<np.ndarray> aux_reduc)
-        operands = list(inputs.values())
-        ninputs = len(operands)
-        udata = <me_udata *> calloc(1, sizeof(me_udata))
-        if udata == NULL:
-            raise MemoryError("Cannot allocate miniexpr user data")
-        inputs_ = NULL
-        np_data = NULL
-        np_typesizes = NULL
-        if ninputs > 0:
-            inputs_ = <b2nd_array_t**> malloc(ninputs * sizeof(b2nd_array_t*))
-            if inputs_ == NULL:
-                free(udata)
-                raise MemoryError("Cannot allocate miniexpr input table")
-            np_data = <uint8_t**> calloc(ninputs, sizeof(uint8_t*))
-            np_typesizes = <int32_t*> calloc(ninputs, sizeof(int32_t))
-            if np_data == NULL or np_typesizes == NULL:
-                _free_me_udata_tables(udata, inputs_, np_data, np_typesizes)
-                raise MemoryError("Cannot allocate miniexpr raw-input tables")
-        for i, operand in enumerate(operands):
-            if isinstance(operand, np.ndarray):
-                # Caller (fast_eval) guarantees C-contiguous, native-endian, non-scalar.
-                inputs_[i] = NULL
-                np_data[i] = <uint8_t*> np.PyArray_DATA(<np.ndarray> operand)
-                np_typesizes[i] = <int32_t> (<np.ndarray> operand).itemsize
-            else:
-                inputs_[i] = <b2nd_array_t*><uintptr_t>operand.c_array
-        udata.inputs = inputs_
-        udata.np_data = np_data
-        udata.np_typesizes = np_typesizes
-        udata.ninputs = ninputs
-        input_chunk_caches = NULL
-        if ninputs > 0:
-            input_chunk_caches = <me_input_cache_s*> calloc(ninputs, sizeof(me_input_cache_s))
-            if input_chunk_caches == NULL:
-                _free_me_udata_tables(udata, inputs_, np_data, np_typesizes)
-                raise MemoryError("Cannot allocate miniexpr chunk caches")
-            for i in range(ninputs):
-                input_chunk_caches[i].nchunk = -1
-                input_chunk_caches[i].state = ME_CACHE_EMPTY
-                input_chunk_caches[i].state_lock = PyThread_allocate_lock()
-                if input_chunk_caches[i].state_lock == NULL:
-                    while i > 0:
-                        i -= 1
-                        if input_chunk_caches[i].state_lock != NULL:
-                            PyThread_free_lock(input_chunk_caches[i].state_lock)
-                        if input_chunk_caches[i].ready_lock != NULL:
-                            PyThread_free_lock(input_chunk_caches[i].ready_lock)
-                    free(input_chunk_caches)
-                    _free_me_udata_tables(udata, inputs_, np_data, np_typesizes)
-                    raise MemoryError("Cannot allocate miniexpr chunk cache state lock")
-                input_chunk_caches[i].ready_lock = PyThread_allocate_lock()
-                if input_chunk_caches[i].ready_lock == NULL:
-                    PyThread_free_lock(input_chunk_caches[i].state_lock)
-                    input_chunk_caches[i].state_lock = NULL
-                    while i > 0:
-                        i -= 1
-                        if input_chunk_caches[i].state_lock != NULL:
-                            PyThread_free_lock(input_chunk_caches[i].state_lock)
-                        if input_chunk_caches[i].ready_lock != NULL:
-                            PyThread_free_lock(input_chunk_caches[i].ready_lock)
-                    free(input_chunk_caches)
-                    _free_me_udata_tables(udata, inputs_, np_data, np_typesizes)
-                    raise MemoryError("Cannot allocate miniexpr chunk cache ready lock")
-        udata.input_chunk_caches = input_chunk_caches
-        eval_params = <me_eval_params*> malloc(sizeof(me_eval_params))
-        if eval_params == NULL:
-            for i in range(ninputs):
-                if input_chunk_caches[i].state_lock != NULL:
-                    PyThread_free_lock(input_chunk_caches[i].state_lock)
-                if input_chunk_caches[i].ready_lock != NULL:
-                    PyThread_free_lock(input_chunk_caches[i].ready_lock)
-            free(input_chunk_caches)
-            _free_me_udata_tables(udata, inputs_, np_data, np_typesizes)
-            raise MemoryError("Cannot allocate miniexpr eval params")
-        eval_params.disable_simd = False
-        eval_params.simd_ulp_mode = ME_SIMD_ULP_3_5 if fp_accuracy == blosc2.FPAccuracy.MEDIUM else ME_SIMD_ULP_1
-        if jit is None:
-            eval_params.jit_mode = <me_jit_mode>b2_artifact_auto_jit_mode()
-        elif jit:
-            eval_params.jit_mode = ME_JIT_ON
-        else:
-            eval_params.jit_mode = ME_JIT_OFF
-        udata.eval_params = eval_params
-        udata.array = self.array
-        udata.aux_reduc_ptr = aux_reduc_ptr
-        # Save these in udf_udata to avoid computing them for each block
-        for i in range(self.array.ndim):
-            udata.chunks_in_array[i] = udata.array.extshape[i] // udata.array.chunkshape[i]
-            udata.blocks_in_chunk[i] = udata.array.extchunkshape[i] // udata.array.blockshape[i]
-
-        return udata
-
-    cdef mm_udata *_fill_mm_udata(self, inputs):
-        cdef mm_udata *udata = <mm_udata *> malloc(sizeof(mm_udata))
-        cdef int cstrides, bstrides, estrides
-        cdef b2nd_array_t* inp
-        cdef b2nd_array_t** inputs_ = <b2nd_array_t**> malloc(2 * sizeof(b2nd_array_t*))
-        for i in range(2):
-            operand = inputs['x1'] if i == 0 else inputs['x2']
-            inputs_[i] = <b2nd_array_t*><uintptr_t>operand.c_array
-            inputs_[i].chunk_cache.nchunk = -1
-            inputs_[i].chunk_cache.data = NULL
-        udata.inputs = inputs_
-        udata.array = self.array
-
-        # Save these in udf_udata to avoid computing them for each block
-        for i in range(3):
-            udata.chunks_strides[i][self.array.ndim - 1] = 1
-            udata.blocks_strides[i][self.array.ndim - 1] = 1
-            udata.el_strides[i][self.array.ndim - 1] = 1
-        for idx in range(2, self.array.ndim + 1):
-            i = self.array.ndim - idx
-            udata.chunks_strides[0][i] = udata.chunks_strides[0][i + 1] * udata.array.extshape[i + 1] // udata.array.chunkshape[i + 1]
-            udata.blocks_strides[0][i] = udata.blocks_strides[0][i + 1] * udata.array.extchunkshape[i + 1] // udata.array.blockshape[i + 1]
-            udata.el_strides[0][i] = udata.el_strides[0][i + 1] * udata.array.blockshape[i + 1]
-
-        for j in range(1, 3):
-            inp = inputs_[j - 1]
-            cstrides = bstrides = estrides = 1
-            for idx in range(2, self.array.ndim + 1):
-                i = inp.ndim - idx
-                if (inp.shape[i + 1] == 1 and i < inp.ndim - 3) or i < 0:
-                    udata.chunks_strides[j][i] = 0
-                    udata.blocks_strides[j][i] = 0
-                    udata.el_strides[j][i] = 0
-                else:
-                    bstrides *= inp.extchunkshape[i + 1] // inp.blockshape[i + 1]
-                    cstrides *= inp.extshape[i + 1] // inp.chunkshape[i + 1]
-                    estrides *= inp.blockshape[i + 1]
-                    udata.chunks_strides[j][i] = cstrides
-                    udata.blocks_strides[j][i] = bstrides
-                    udata.el_strides[j][i] = estrides
-
-        return udata
-
-    @_handle_locked
-    def _set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None,
-                       candidate_blocks=None):
-        for operand in inputs.values():
-            if not isinstance(operand, np.ndarray) and _reads_need_python(
-                    (<b2nd_array_t*><uintptr_t>operand.c_array).sc):
-                raise ValueError("miniexpr cannot read operands that use a codec or filter registered "
-                                 "from Python")
-        # Do not install a prefilter or allocate worker state until preparation
-        # succeeds: rejected source must leave the destination usable.
-        cdef blosc2_cparams* cparams = self.array.sc.storage.cparams
-        if cparams.prefilter != NULL:
-            raise ValueError("The destination already has a prefilter")
-        _check_cparams(cparams)
-
-        cdef int jit_mode = b2_artifact_auto_jit_mode()
-        if jit is True:
-            jit_mode = ME_JIT_ON
-        elif jit is False:
-            jit_mode = ME_JIT_OFF
-
-        cdef me_udata* udata = NULL
-        cdef void* formula_grid_handle = NULL
-
-        # Optional candidate-block bitmap (1-D only): a contiguous uint8 array,
-        # one byte per global miniexpr block (0 = skip, non-zero = evaluate).
-        # The contiguous buffer is returned so the caller can keep it alive until
-        # the prefilter is removed (the prefilter runs synchronously during the
-        # update_data loop); letting it be collected would dangle the pointer.
-        cdef np.ndarray cb = None
-        if candidate_blocks is not None and self.array.ndim == 1:
-            cb = np.ascontiguousarray(candidate_blocks, dtype=np.uint8)
-
-        # Get the compiled expression handle for multi-threading
-        cdef Py_ssize_t n = len(inputs)
-        if n > 128:
-            raise ValueError("miniexpr supports at most 128 input slots")
-        cdef me_variable variables[128]
-        memset(variables, 0, sizeof(variables))
-        names = [k.encode("utf-8") if isinstance(k, str) else k for k in inputs]
-        cdef bytes var_name
-        cdef me_variable *var
-        cdef np.dtype out_np_dtype = np.dtype(self.dtype)
-        cdef me_dtype me_output_dtype = _me_dtype_from_numpy_dtype(out_np_dtype)
-        if <int>me_output_dtype < 0:
-            raise TypeError(f"miniexpr does not support output dtype: {out_np_dtype}")
-
-        cdef np.dtype operand_dtype
-        for i, (k, v) in enumerate(inputs.items()):
-            var = &variables[i]
-            var_name = names[i]
-            var.name = var_name
-            operand_dtype = np.dtype(v.dtype)
-            var.dtype = _me_dtype_from_numpy_dtype(operand_dtype)
-            if <int>var.dtype < 0:
-                raise TypeError(f"miniexpr does not support operand dtype '{operand_dtype}' for input '{k}'")
-            var.address = NULL  # chunked compile: addresses provided later
-            var.type = 0  # auto-set to ME_VARIABLE inside compiler
-            var.context = NULL
-            var.itemsize = v.dtype.itemsize if v.dtype.num in (18, 19) else 0 # only store item size for strings/bytes
-
-        cdef int error = 0
-        cdef bytes expression_bytes
-        cdef str expression_display
-        from blosc2.utils import canonicalize_miniexpr_functions
-        expression = canonicalize_miniexpr_functions(expression)
-        if isinstance(expression, str):
-            expression_display = expression
-            expression_bytes = (<str>expression).encode("utf-8")
-        elif isinstance(expression, bytes):
-            expression_bytes = expression
-            expression_display = (<bytes>expression).decode("utf-8", "replace")
-        else:
-            expression_display = str(expression)
-            expression_bytes = expression_display.encode("utf-8")
-        cdef me_dtype = me_output_dtype
-        cdef me_expr *out_expr = NULL
-        cdef int ndims = self.array.ndim
-        cdef int64_t* shape = &self.array.shape[0]
-        cdef int32_t* chunkshape = &self.array.chunkshape[0]
-        cdef int32_t* blockshape = &self.array.blockshape[0]
-        cdef int rc
-        import re
-        # Formula reductions and ND coordinates are deliberately not part of the
-        # new formula contract yet. Keep those historic callers on the
-        # compatibility evaluator instead of silently changing their semantics.
-        legacy_formula = re.search(
-            r"\b(?:block_)?(?:sum|mean|prod|min|max|any|all|argmin|argmax|std|var)\s*\(",
-            expression_display,
-        ) or re.search(r"\b(?:_flat_idx|_ndim|_[in]\d+)\b", expression_display)
-        if aux_reduc is None and not legacy_formula and not any(
-                line.lstrip().startswith("def ") for line in expression_display.splitlines()):
-            # Plain formulas keep their language regardless of JIT preference.
-            rc = b2_formula_grid_prepare(expression_bytes, variables, n, me_dtype,
-                                        out_np_dtype.itemsize, ndims, shape, chunkshape,
-                                         blockshape, &formula_grid_handle)
-            rc = ME_COMPILE_SUCCESS if rc == 0 else ME_COMPILE_ERR_OOM if rc == -6 else ME_COMPILE_ERR_INVALID_ARG
-        else:
-            # Explicit transition-only compatibility path. Never reclassify
-            # full source or unresolved formula reductions as portable kernels.
-            rc = _me_compile_nd_configured(expression_bytes, variables, n, me_dtype, ndims,
-                                          shape, chunkshape, blockshape, jit_mode,
-                                          &error, &out_expr)
-        cdef str me_error_msg = _me_compile_error_details(rc, error)
-        if rc != ME_COMPILE_SUCCESS:
-            me_free(out_expr)
-            b2_formula_grid_free(formula_grid_handle)
-        if rc == ME_COMPILE_ERR_INVALID_ARG_TYPE:
-            raise TypeError(f"miniexpr does not support operand or output dtype: {expression_display}; details: {me_error_msg}")
-        if rc != ME_COMPILE_SUCCESS:
-            raise NotImplementedError(f"Cannot compile expression: {expression_display}; details: {me_error_msg}")
-        # The output container was allocated before compiling, so a width miniexpr
-        # infers differently from the container's would overrun the block buffer.
-        cdef size_t inferred_itemsize = me_get_itemsize(out_expr) if out_expr != NULL else out_np_dtype.itemsize
-        if out_expr != NULL and me_output_dtype in (ME_STRING, ME_BYTES) and inferred_itemsize != <size_t> out_np_dtype.itemsize:
-            me_free(out_expr)
-            raise ValueError(
-                f"miniexpr infers a {inferred_itemsize}-byte string result for "
-                f"{expression_display}, but the output array is {out_np_dtype}"
-            )
-        cdef blosc2_prefilter_params* preparams = <blosc2_prefilter_params *> calloc(1, sizeof(blosc2_prefilter_params))
-        if preparams == NULL:
-            me_free(out_expr)
-            b2_formula_grid_free(formula_grid_handle)
-            raise MemoryError("Cannot allocate miniexpr prefilter parameters")
-        try:
-            udata = self._fill_me_udata(inputs, fp_accuracy, aux_reduc, jit=jit)
-        except BaseException:
-            free(preparams)
-            me_free(out_expr)
-            b2_formula_grid_free(formula_grid_handle)
-            raise
-        udata.miniexpr_handle = out_expr
-        udata.formula_grid_handle = formula_grid_handle
-        if cb is not None:
-            udata.candidate_blocks = <const uint8_t*> np.PyArray_DATA(cb)
-            udata.candidate_blocks_len = <int64_t> cb.shape[0]
-        preparams.user_data = udata
-        preparams.output_is_disposable = True if (aux_reduc is not None or cparams.clevel == 0) else False
-        cparams.preparams = preparams
-        cparams.prefilter = <blosc2_prefilter_fn> miniexpr_prefilter
-
-        if self.array.sc.cctx != NULL:
-            # Freeing NULL context can lead to segmentation fault
-            blosc2_free_ctx(self.array.sc.cctx)
-        self.array.sc.cctx = blosc2_create_cctx(dereference(cparams))
-        if self.array.sc.cctx == NULL:
-            (<SChunk>self.schunk)._remove_prefilter(None, False)
-            raise RuntimeError("Could not create compression context")
-
-        # Return the anchored bitmap buffer (or None) so the caller keeps it
-        # alive for the duration of the prefilter-driven update_data loop.
-        return cb
-
-    def _dsl_jit_status(self, expression, inputs):
-        """Compatibility spelling for a portable preparation-only JIT probe."""
-        import re
-        from blosc2.menudet_kernel import MenudetError, MenudetKernel, menudet_dtype_descriptor
-
-        entry = re.search(r"(?m)^def ([A-Za-z_]\w*)\(", expression)
-        if entry is None:
-            return {"compiled": False, "jit": False, "status": "invalid_source"}
-        ndim = self.ndim if re.search(r"\b(?:_flat_idx|_ndim|_[in]\d+)\b", expression) else 0
-        recipe = {
-            "version": 1, "language_version": "0.2", "source": expression,
-            "entry_point": entry.group(1), "inputs": list(inputs), "constants": [],
-            "output": menudet_dtype_descriptor(self.dtype),
-            "cardinality": "elementwise", "ndim": ndim, "casting": "unsafe",
-        }
-        try:
-            kernel = MenudetKernel.from_recipe(
-                recipe, {name: value.dtype for name, value in inputs.items()}, jit=True
-            )
-        except MenudetError as error:
-            if "declared elementwise result disagrees with block scalar source" not in str(error):
-                return {"compiled": False, "jit": False, "status": error.status}
-            recipe["cardinality"] = "block_scalar"
-            try:
-                kernel = MenudetKernel.from_recipe(
-                    recipe, {name: value.dtype for name, value in inputs.items()}, jit=True
-                )
-            except MenudetError as scalar_error:
-                return {"compiled": False, "jit": False, "status": scalar_error.status}
-        return {"compiled": True, "jit": kernel.has_jit, "status": "ME_COMPILE_SUCCESS"}
-
-    @_handle_locked
-    def _set_pref_matmul(self, inputs, fp_accuracy):
-        cdef b2nd_array_t* operand
-        # matmul_prefilter() has kernels for these only, and cannot raise
-        if self.dtype not in (np.float32, np.float64, np.int32, np.int64) or any(
-                inputs[name].dtype != self.dtype for name in ("x1", "x2")):
-            raise TypeError(
-                "The fast matmul path needs operands and output of one dtype out of float32, float64, "
-                f"int32, int64 (native byte order), not {inputs['x1'].dtype}, {inputs['x2'].dtype} -> "
-                f"{self.dtype}"
-            )
-        for name in ("x1", "x2"):
-            operand = <b2nd_array_t*><uintptr_t>inputs[name].c_array
-            # aux_matmul() reads the chunks from sc.data, which frames (on disk, or in memory
-            # with contiguous=True) do not fill
-            if operand.sc.frame != NULL:
-                raise ValueError("The fast matmul path does not support frame-backed operands")
-            if _reads_need_python(operand.sc):
-                raise ValueError("The fast matmul path does not support operands that use a codec or "
-                                 "filter registered from Python")
-        # Set prefilter for miniexpr
-        cdef blosc2_cparams* cparams = self.array.sc.storage.cparams
-        cparams.prefilter = <blosc2_prefilter_fn> matmul_prefilter
-
-        cdef mm_udata* udata = self._fill_mm_udata(inputs)
-        cdef b2nd_array_t* out_arr = udata.array
-        cdef blosc2_prefilter_params* preparams = <blosc2_prefilter_params *> calloc(1, sizeof(blosc2_prefilter_params))
-        preparams.user_data = udata
-        preparams.output_is_disposable = False
-        cparams.preparams = preparams
-        _check_cparams(cparams)
-
-        if self.array.sc.cctx != NULL:
-            # Freeing NULL context can lead to segmentation fault
-            blosc2_free_ctx(self.array.sc.cctx)
-        self.array.sc.cctx = blosc2_create_cctx(dereference(cparams))
-        if self.array.sc.cctx == NULL:
-            raise RuntimeError("Could not create compression context")
-
-    def _menudet_chunk_buffer(self):
-        """Decode one physical chunk without leaking codec floating flags."""
-        cdef fenv_t environment
-        buffer = np.empty(self.array.sc.chunksize // self.dtype.itemsize, dtype=self.dtype)
-        if feholdexcept(&environment):
-            raise RuntimeError("Cannot isolate Menudet chunk decoder floating environment")
-        try:
-            self.schunk.decompress_chunk(0, dst=buffer)
-        finally:
-            if fesetenv(&environment):
-                raise RuntimeError("Cannot restore Menudet chunk decoder floating environment")
-        return buffer[:self.size]
-
-    def _execute_menudet_prefilter(self, MenudetArtifactHandle kernel, inputs,
-                                    np.ndarray numpy_out=None, chunk_range=None, driver_input=None,
-                                    diagonal=None, chunk_indices=None,
-                                    np.ndarray reduction_out=None, int reduction_op=0,
-                                    int reduction_src_type=-1, int reduction_acc_type=-1,
-                                    np.ndarray candidate_blocks=None, bint prune_chunks=False,
-                                    bint identity_map=False,
-                                    np.ndarray arg_indices=None):
-        cdef menudet_prefilter_state state
-        cdef menudet_prefilter_worker *worker
-        cdef blosc2_prefilter_params parameters
-        cdef blosc2_cparams *cparams = self.array.sc.storage.cparams
-        cdef NDArray value
-        cdef int i, tid, rc
-        cdef int32_t decoded_bytes, encoded_bytes, block_bytes
-        cdef size_t decoder_contexts = 0, input_buffer_allocations = 0, input_chunk_fetches = 0
-        cdef size_t placeholder_bytes = 0
-        cdef size_t processed_chunks = 0
-        cdef int64_t chunk, blocks_per_chunk = 0, block_cursor
-        cdef int64_t begin = 0, end = self.array.sc.nchunks
-        cdef bint disposable_sink = numpy_out is not None or reduction_out is not None
-        cdef bint has_candidate
-        cdef b2_fp_env sum_environment
-        cdef np.ndarray moments_partials = None
-        cdef double moments_state[4]
-        cdef int64_t moments_origin, moments_remaining, moments_chunk_blocks
-        if chunk_range is not None:
-            begin, end = chunk_range
-        memset(&state, 0, sizeof(state))
-        memset(&parameters, 0, sizeof(parameters))
-        state.artifact = kernel._handle
-        state.is_core = kernel._is_core
-        state.ndim = kernel._native_rank()
-        if diagonal is not None:
-            state.diagonal_enabled = True
-            state.diagonal = diagonal
-        state.ninputs = len(inputs)
-        state.size = (next(iter(inputs.values())).size if inputs
-                      else (numpy_out.size if numpy_out is not None else self.array.shape[0]))
-        state.chunk_items = self.array.chunkshape[0]
-        state.block_items = self.array.blockshape[0]
-        state.grid_ndim = self.array.ndim
-        if inputs and state.grid_ndim > 1:
-            # The eligibility gate admits only flat C-order chunk/block runs. Their
-            # physical blocks are contiguous logical spans; flatten scheduling
-            # without changing the artifact's (context-free) semantics.
-            state.size = self.size
-            state.chunk_items = int(np.prod(self.chunks))
-            state.block_items = int(np.prod(self.blocks))
-            state.grid_ndim = 1
-        if state.grid_ndim > 1:
-            state.size = 1
-            state.chunk_items = 1
-            state.block_items = 1
-            for i in range(state.grid_ndim):
-                state.shape[i] = self.array.shape[i]
-                state.chunkshape[i] = self.array.chunkshape[i]
-                state.blockshape[i] = self.array.blockshape[i]
-                state.chunkgrid[i] = (state.shape[i] + state.chunkshape[i] - 1) // state.chunkshape[i]
-                state.blockgrid[i] = (state.chunkshape[i] + state.blockshape[i] - 1) // state.blockshape[i]
-                state.size *= state.shape[i]
-                state.chunk_items *= state.blockgrid[i] * state.blockshape[i]
-                state.block_items *= state.blockshape[i]
-        state.fp_supported = 1
-        if numpy_out is not None:
-            state.numpy_output = <uint8_t *>numpy_out.data
-        if reduction_out is not None:
-            state.reduction_op = reduction_op
-            state.reduction_src_type = reduction_src_type
-            state.reduction_acc_type = reduction_acc_type
-            state.reduction_acc_itemsize = reduction_out.dtype.itemsize
-            if reduction_op == B2_REDUCE_MOMENTS:
-                state.reduction_acc_itemsize *= 4
-                memset(moments_state, 0, sizeof(moments_state))
-                moments_partials = np.empty((state.chunk_items // state.block_items) * 4, dtype=np.float64)
-                state.reduction_output = <uint8_t *>moments_partials.data
-            else:
-                state.reduction_output = <uint8_t *>reduction_out.data
-        state.identity_map = identity_map
-        state.arg_indices = <int64_t *>arg_indices.data if arg_indices is not None else NULL
-        if candidate_blocks is not None:
-            state.candidate_blocks = <const uint8_t *>candidate_blocks.data
-            state.candidate_blocks_len = candidate_blocks.size
-            blocks_per_chunk = state.chunk_items // state.block_items
-        # All names and source arrays stay owned by kernel/inputs until the
-        # synchronous compression workers have joined and the context is freed.
-        for i, (name, source) in enumerate(inputs.items()):
-            if type(source) is np.ndarray:
-                state.numpy_inputs[i] = <const uint8_t *>(<np.ndarray>source).data
-            else:
-                value = source
-                state.inputs[i] = value.array
-            state.signature[i].name = kernel._native_name(i)
-            # Mapping order may differ from the artifact's signature order.
-            encoded_name = name.encode("utf-8")
-            for j in range(state.ninputs):
-                if encoded_name == <bytes>kernel._native_name(j):
-                    state.signature[i].name = kernel._native_name(j)
-                    state.signature[i].dtype = kernel._native_dtype(j)
-                    state.signature[i].itemsize = kernel._native_width(j)
-                    break
-        data = (np.empty(self.array.sc.chunksize, dtype=np.uint8)
-                if driver_input is None else driver_input)
-        # One block offset plus one zero-run marker per byte stream. Small
-        # chunks can take Blosc2's memcpy shortcut, so retain at least 128 bytes.
-        placeholder_capacity = BLOSC2_MAX_OVERHEAD + max(
-            128, ((self.array.sc.chunksize + self.array.sc.blocksize - 1)
-                  // self.array.sc.blocksize) * (4 + 4 * self.array.sc.typesize))
-        chunk_buffer = (np.empty(placeholder_capacity, dtype=np.uint8)
-                        if disposable_sink else None)
-        state.nworkers = cparams.nthreads
-        # One compact allocation holds worker records and only the bindings
-        # actually used by this signature, rather than 128 slots per worker.
-        state.workers = <menudet_prefilter_worker *>calloc(state.nworkers,
-            sizeof(menudet_prefilter_worker) + state.ninputs * (sizeof(b2_artifact_buffer) + sizeof(void *)))
-        if state.workers == NULL:
-            raise MemoryError()
-        parameters.user_data = &state
-        # Only external sinks discard the compressed placeholder. Retained
-        # Blosc2 output, including clevel=0, uses the full-write contract below.
-        parameters.output_is_disposable = disposable_sink
-        cparams.prefilter = menudet_menudet_prefilter
-        cparams.preparams = &parameters
-        try:
-            # Active workers allocate their private scratch on first use.
-            for tid in range(state.nworkers):
-                worker = &state.workers[tid]
-                worker.bindings = <b2_artifact_buffer *>(state.workers + state.nworkers) + tid * state.ninputs
-                worker.decoders = <blosc2_context **>(<b2_artifact_buffer *>(state.workers + state.nworkers)
-                    + state.nworkers * state.ninputs) + tid * state.ninputs
-                worker.fp_supported = 1
-                for i in range(state.ninputs):
-                    worker.bindings[i] = state.signature[i]
-            if self.array.sc.cctx != NULL:
-                blosc2_free_ctx(self.array.sc.cctx)
-            self.array.sc.cctx = blosc2_create_cctx(cparams[0])
-            if self.array.sc.cctx == NULL:
-                raise MemoryError("Cannot create Menudet prefilter compression context")
-            if blosc2_set_prefilter_full_write(self.array.sc.cctx, True) < 0:
-                raise RuntimeError("Cannot enable Menudet prefilter full-write output")
-            try:
-                # Reuse the native context and scratch over a full range,
-                # selected compressed chunks, or a NumPy worker's chunk queue.
-                for chunk in (range(begin, end) if chunk_indices is None else chunk_indices):
-                    if chunk < begin or chunk >= end:
-                        raise ValueError("Dynamic prefilter chunk is outside the output domain")
-                    if prune_chunks and state.candidate_blocks != NULL:
-                        has_candidate = False
-                        for block_cursor in range(chunk * blocks_per_chunk, (chunk + 1) * blocks_per_chunk):
-                            if block_cursor < state.candidate_blocks_len and state.candidate_blocks[block_cursor]:
-                                has_candidate = True
-                                break
-                        if not has_candidate:
-                            continue
-                    # Fetch/validate each compressed input chunk once. The
-                    # synchronous update joins all workers before these shared
-                    # read-only pointers advance to the next chunk.
-                    for i in range(state.ninputs):
-                        if state.numpy_inputs[i] != NULL:
-                            continue
-                        if state.chunk_owned[i]:
-                            free(state.chunks[i])
-                        state.chunks[i] = NULL
-                        state.chunk_owned[i] = False
-                        state.chunk_bytes[i] = blosc2_schunk_get_chunk(state.inputs[i].sc, chunk,
-                            &state.chunks[i], &state.chunk_owned[i])
-                        input_chunk_fetches += 1
-                        if state.chunk_bytes[i] < 0:
-                            state.status = -5
-                            state.error.native_status = state.chunk_bytes[i]
-                            strcpy(state.error.message, "Menudet prefilter could not read an input chunk")
-                            raise_artifact_error(state.status, &state.error)
-                        rc = blosc2_cbuffer_sizes(state.chunks[i], &decoded_bytes, &encoded_bytes, &block_bytes)
-                        if rc < 0 or block_bytes != state.inputs[i].sc.blocksize:
-                            state.status = -5
-                            state.error.native_status = rc
-                            strcpy(state.error.message, "Menudet prefilter input block layout mismatch")
-                            raise_artifact_error(state.status, &state.error)
-                    if disposable_sink:
-                        # Always releases the GIL, including single-threaded
-                        # contexts driven by independent coarse workers.
-                        placeholder_bytes += self.schunk._prefilter_data(chunk, data, chunk_buffer)
-                    else:
-                        self.schunk.update_data(chunk, data, copy=False)
-                    processed_chunks += 1
-                    # Disposable sinks capture callback failures locally
-                    # rather than propagating them through Blosc2.
-                    for tid in range(state.nworkers):
-                        if state.workers[tid].status:
-                            menudet_prefilter_merge(&state)
-                            raise_artifact_error(state.status, &state.error)
-                    if reduction_op == B2_REDUCE_MOMENTS:
-                        if b2_fp_hold(&sum_environment):
-                            raise RuntimeError("Cannot isolate moments merge floating environment")
-                        rc = 0
-                        with nogil:
-                            moments_origin = chunk * state.chunk_items
-                            moments_remaining = min(state.chunk_items, state.size - moments_origin)
-                            if moments_remaining > 0:
-                                moments_chunk_blocks = (moments_remaining + state.block_items - 1) // state.block_items
-                                rc = b2_moments_merge_chunk(
-                                    moments_state,
-                                    <const double *>moments_partials.data,
-                                    moments_chunk_blocks,
-                                )
-                        state.workers[0].fp_flags |= b2_pairwise_flags()
-                        if b2_fp_restore(&sum_environment):
-                            raise RuntimeError("Cannot restore moments merge floating environment")
-                        if rc:
-                            raise RuntimeError("Native moments merge failed")
-            except Exception:
-                menudet_prefilter_merge(&state)
-                if state.status:
-                    raise_artifact_error(state.status, &state.error)
-                raise
-            menudet_prefilter_merge(&state)
-            if state.status:
-                raise_artifact_error(state.status, &state.error)
-            if reduction_op == B2_REDUCE_MOMENTS:
-                memcpy(reduction_out.data, moments_state, sizeof(moments_state))
-        finally:
-            if self.array.sc.cctx != NULL:
-                blosc2_free_ctx(self.array.sc.cctx)
-            cparams.prefilter = NULL
-            cparams.preparams = NULL
-            self.array.sc.cctx = blosc2_create_cctx(cparams[0])
-            for tid in range(state.nworkers):
-                worker = &state.workers[tid]
-                free(worker.edge_output)
-                for i in range(state.ninputs):
-                    if state.numpy_inputs[i] != NULL:
-                        continue
-                    if worker.decoders[i] != NULL:
-                        decoder_contexts += 1
-                        blosc2_free_ctx(worker.decoders[i])
-                    if worker.bindings[i].data != NULL:
-                        input_buffer_allocations += 1
-                    free(<void *>worker.bindings[i].data)
-            free(state.workers)
-            for i in range(state.ninputs):
-                if state.chunk_owned[i]:
-                    free(state.chunks[i])
-        result = reduction_out if reduction_out is not None else (numpy_out if numpy_out is not None else self)
-        return result, {"route": "menudet-prefilter", "evaluated_blocks": state.evaluated_blocks,
-                          "identity_map_skipped": bool(identity_map),
-                          "summation": None,
-                          "logical_leaf_items": None,
-                          "reduction_buffer_bytes": (
-                              moments_partials.nbytes if reduction_op == B2_REDUCE_MOMENTS else 0
-                          ),
-                          "processed_chunks": processed_chunks,
-                         "output_destination": ("reduction" if reduction_out is not None
-                                                else ("numpy" if numpy_out is not None else "blosc2")),
-                         "discarded_output_bytes": placeholder_bytes,
-                        "fp_flags": state.fp_flags, "fp_supported": bool(state.fp_supported),
-                         "threads": cparams.nthreads,
-                          "native_decoder_contexts": decoder_contexts,
-                         "input_buffer_allocations": input_buffer_allocations,
-                         "input_chunk_fetches": input_chunk_fetches,
-                         "output_zero_fill_bytes": state.output_zero_fill_bytes,
-                          "output_chunk_buffer_bytes": (chunk_buffer.nbytes if disposable_sink
-                                                       else self.array.sc.chunksize),
-                         "input_buffer_bytes": cparams.nthreads * sum(
-                             state.block_items * source.dtype.itemsize for source in inputs.values()
-                             if isinstance(source, NDArray))}
-
     @_handle_locked
     def _set_pref_udf(self, func, inputs_id):
         if self.array.sc.storage.cparams.nthreads > 1:
@@ -9904,23 +6876,15 @@ def empty(shape, chunks, blocks, dtype, **kwargs):
     return ndarray
 
 
-def _repeat_bytes_available():
-    return bool(b2_repeat_available())
-
-
 def _repeat_bytes(shape, chunks, blocks, bytes pattern):
     cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, np.dtype("uint8"), {})
     cdef b2nd_array_t *array
-    _check_rc(b2_repeat_bytes(ctx.ptr, &array, pattern, len(pattern)), "Could not repeat byte pattern")
+    _check_rc(b2nd_repeat_bytes(ctx.ptr, &array, pattern, len(pattern)), "Could not repeat byte pattern")
     return blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
                           _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
 
 
-def _generator_available():
-    return bool(b2_generator_available())
-
-
-def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagonal, **kwargs):
+def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagonal, bint flat=False, **kwargs):
     cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, dtype, kwargs)
     cdef b2nd_array_t *array = NULL
     cdef int64_t k
@@ -9931,10 +6895,10 @@ def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagon
         offset = &k
     if _nogil_enter(not blosc2.IS_WASM and not blosc2.ucodecs_registry and not blosc2.ufilters_registry):
         with nogil:
-            rc = b2_generate(ctx.ptr, &array, handle._handle, handle._is_core, offset)
+            rc = b2_generate(ctx.ptr, &array, handle._handle, offset, flat)
         _nogil_exit()
     else:
-        rc = b2_generate(ctx.ptr, &array, handle._handle, handle._is_core, offset)
+        rc = b2_generate(ctx.ptr, &array, handle._handle, offset, flat)
     _check_rc(rc, "Could not materialize generator")
     result = blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
                             _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
@@ -9942,29 +6906,19 @@ def _generate(shape, chunks, blocks, dtype, MenudetArtifactHandle handle, diagon
     return result
 
 
-def _affine_available():
-    return bool(b2_affine_available())
-
-
-def _integer_affine_available():
-    return bool(b2_integer_affine_available())
-
-
-def _extended_eye_available():
-    return bool(b2_extended_eye_available())
-
-
-def _affine(shape, chunks, blocks, dtype, start, step, *, diagonal=False, **kwargs):
+def _affine(shape, chunks, blocks, dtype, start, step, *, diagonal=False, bytes value=None, **kwargs):
     cdef _B2ndContext ctx = create_b2nd_context(shape, chunks, blocks, dtype, kwargs)
     if ctx.ptr == NULL:
         raise RuntimeError("Error while creating the context")
     cdef b2nd_array_t *array
-    if diagonal:
-        _check_rc(b2_eye(ctx.ptr, &array, start), "Could not create diagonal")
+    if value is not None:
+        _check_rc(b2nd_diagonal(ctx.ptr, &array, start, <const char *>value, len(value)), "Could not create diagonal")
+    elif diagonal:
+        _check_rc(b2nd_eye(ctx.ptr, &array, start), "Could not create diagonal")
     elif dtype.kind in "biu":
-        _check_rc(b2_integer_affine(ctx.ptr, &array, start, step), "Could not create integer ramp")
+        _check_rc(b2nd_integer_affine(ctx.ptr, &array, start, step), "Could not create integer ramp")
     else:
-        _check_rc(b2_affine(ctx.ptr, &array, start, step), "Could not create ramp")
+        _check_rc(b2nd_affine(ctx.ptr, &array, start, step), "Could not create ramp")
     result = blosc2.NDArray(_schunk=PyCapsule_New(array.sc, <char *> "blosc2_schunk*", NULL),
                             _array=PyCapsule_New(array, <char *> "b2nd_array_t*", NULL))
     result._schunk.mode = kwargs.get("mode", "a")
@@ -10173,89 +7127,31 @@ def squeeze(arr1: NDArray, axis_mask: list[bool]) -> blosc2.NDArray:
 
 def set_matmul_block_backend(mode):
     if mode == "auto":
-        b2_set_matmul_backend(B2_MATMUL_BACKEND_AUTO)
+        b2nd_set_matmul_backend(B2_MATMUL_BACKEND_AUTO)
     elif mode == "naive":
-        b2_set_matmul_backend(B2_MATMUL_BACKEND_NAIVE)
+        b2nd_set_matmul_backend(B2_MATMUL_BACKEND_NAIVE)
     elif mode == "accelerate":
-        b2_set_matmul_backend(B2_MATMUL_BACKEND_ACCELERATE)
+        b2nd_set_matmul_backend(B2_MATMUL_BACKEND_ACCELERATE)
     elif mode == "cblas":
-        b2_set_matmul_backend(B2_MATMUL_BACKEND_CBLAS)
+        b2nd_set_matmul_backend(B2_MATMUL_BACKEND_CBLAS)
     else:
         raise ValueError("mode must be 'auto', 'naive', 'accelerate', or 'cblas'")
 
 
 def get_matmul_block_backend():
-    return b2_get_matmul_backend_name().decode("utf-8")
+    return b2nd_get_matmul_backend_name().decode("utf-8")
 
 
 def get_selected_matmul_block_backend():
-    return b2_get_selected_matmul_backend_name().decode("utf-8")
+    return b2nd_get_selected_matmul_backend_name().decode("utf-8")
 
 
 def get_loaded_matmul_cblas_library():
-    cdef const char *path = b2_get_loaded_cblas_path()
+    cdef const char *path = b2nd_get_loaded_cblas_path()
     if path == NULL:
         return None
     return path.decode("utf-8")
 
 
 def menudet_artifact_options_available():
-    return bool(b2_artifact_options_available())
-
-
-def menudet_prefilter_inputs_eligible(inputs, allow_numpy=False, output=None, output_dtype=None):
-    """Metadata-only gate for bounded flat C-order chunk/block Menudet prefilters."""
-    cdef NDArray value
-    if not b2_artifact_descriptor_available() or blosc2.IS_WASM or len(inputs) > 128:
-        return False
-    if not inputs and not isinstance(output, NDArray):
-        return False
-    # Blizz needs a complete input block and cannot run a prefilter.
-    if isinstance(output, NDArray) and (<NDArray>output).array.sc.compcode == blosc2.Codec.BLIZZ.value:
-        return False
-    first = next((source for source in inputs.values() if isinstance(source, NDArray)), None)
-    if first is None and (allow_numpy or not inputs):
-        first = output
-    if not isinstance(first, NDArray) or not first.size:
-        return False
-    if not inputs and first.ndim > 1:
-        return (first.ndim <= 16 and first.schunk.chunksize <= 32 * 1024**2)
-    from .ndarray import chunks_tile_flat
-    if not chunks_tile_flat(first.shape, first.chunks, first.blocks):
-        return False
-    # The scheduling dummy chunk is host scratch, separate from input blocks.
-    # A supplied destination provides the exact output width; otherwise eight
-    # bytes covers every numeric output dtype admitted by the Python gate.
-    output_width = (output.dtype.itemsize if isinstance(output, NDArray)
-                     else (np.dtype(output_dtype).itemsize if output_dtype is not None else 8))
-    # Wide structured/string records use typesize=1 in C-Blosc2. The artifact
-    # callback needs a complete logical item stride, not that byte-wise stride.
-    if output_width > BLOSC_MAX_TYPESIZE:
-        return False
-    if int(np.prod(first.chunks)) * output_width > 32 * 1024**2:
-        return False
-    block_bytes = 0
-    for source in inputs.values():
-        if allow_numpy and type(source) is np.ndarray:
-            if (source.shape != first.shape or source.dtype.kind not in "biuf" or not source.dtype.isnative
-                    or not source.flags.c_contiguous or not source.flags.aligned):
-                return False
-            continue
-        if not isinstance(source, NDArray):
-            return False
-        value = source
-        if source.shape != first.shape or source.chunks != first.chunks or source.blocks != first.blocks:
-            return False
-        # The descriptor ABI carries fixed-width string item sizes as well as
-        # numeric types. Python admission must still prove lane independence or
-        # preserve complete original groups before selecting this executor.
-        if source.dtype.kind not in "biufSU" or not source.dtype.isnative:
-            return False
-        if value.array.sc.storage.urlpath != NULL or value.array.sc.storage.dparams.postfilter != NULL:
-            return False
-        if _reads_need_python(value.array.sc):  # the prefilter decodes inputs on C-Blosc2's threads
-            return False
-        if source.schunk.cparams.use_dict:
-            return False
-        block_bytes += int(np.prod(source.blocks)) * source.dtype.itemsize
-    return block_bytes <= 32 * 1024**2
+    return bool(b2nd_exec_available())

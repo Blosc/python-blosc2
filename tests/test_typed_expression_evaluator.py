@@ -1,4 +1,4 @@
-"""The rollout path may use typed native execution or NumPy, never uniform typing."""
+"""Typed expression and destination contracts."""
 
 import importlib
 
@@ -7,14 +7,6 @@ import pytest
 
 import blosc2
 from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
-
-
-@pytest.fixture(autouse=True)
-def typed_route(monkeypatch):
-    def forbidden(*args, **kwargs):
-        pytest.fail("Ordinary typed expressions reached the uniform-dtype evaluator")
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", forbidden)
 
 
 def test_nonflat_expression_uses_typed_execution():
@@ -104,10 +96,16 @@ def test_typed_large_unsigned_branch():
     np.testing.assert_array_equal(expr.compute()[:], expected)
 
 
-def test_typed_weak_scalar_overflow_preserves_error_contract():
+def test_typed_weak_scalar_overflow_preserves_error_contract(monkeypatch):
     if _NUMPY_VALUE_PROMOTION:
         pytest.skip("NumPy 1 has value-based scalar promotion")
     a = blosc2.asarray(np.arange(4, dtype=np.uint8))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The invalid operand was read before scalar range validation")
+
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", forbidden)
+    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "evaluate_chunk", forbidden)
     with pytest.raises(OverflowError):
         (a + 256)[:]
 
@@ -125,7 +123,7 @@ def test_typed_mixed_width_literal_rejects_before_execution(monkeypatch, native_
     def no_execution(*args, **kwargs):
         pytest.fail("Out-of-range weak literal reached numerical execution")
 
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", no_execution)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", no_execution)
     # The root promotes to int16, but 300 is consumed by the uint8 subtree first.
     with pytest.raises(OverflowError, match=r"300.*uint8"):
         blosc2.lazyexpr("(a + 300) + b", {"a": a, "b": b})[:]
@@ -146,45 +144,29 @@ def test_typed_output_contract(layout):
 
 
 @pytest.mark.parametrize(
-    ("shape", "chunks", "blocks", "direct"),
+    ("shape", "chunks", "blocks"),
     [
-        ((7, 8, 10), (3, 8, 10), (1, 4, 10), True),
-        ((4, 12, 30), (1, 4, 30), (1, 2, 30), True),
-        ((4, 10, 30), (1, 4, 30), (1, 2, 30), False),
-        ((12, 10, 9), (4, 5, 9), (2, 5, 3), False),
+        ((7, 8, 10), (3, 8, 10), (1, 4, 10)),
+        ((4, 12, 30), (1, 4, 30), (1, 2, 30)),
+        ((4, 10, 30), (1, 4, 30), (1, 2, 30)),
+        ((12, 10, 9), (4, 5, 9), (2, 5, 3)),
     ],
 )
-def test_typed_flat_chunk_prefilter(monkeypatch, shape, chunks, blocks, direct):
-    if (
-        blosc2.IS_WASM
-        or _NUMPY_VALUE_PROMOTION
-        or not getattr(blosc2.blosc2_ext, "menudet_prefilter_flat_chunks_available", lambda: False)()
-    ):
+def test_typed_chunk_layouts(shape, chunks, blocks):
+    if blosc2.IS_WASM:
         pytest.skip("Rebuilt native flat-chunk prefilter bindings are required")
     values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
     a = blosc2.asarray(values, chunks=chunks, blocks=blocks)
     b = blosc2.asarray(values + 1, chunks=chunks, blocks=blocks)
-    inputs = {"a": a, "b": b}
-    assert blosc2.blosc2_ext.menudet_prefilter_inputs_eligible(inputs, output_dtype=np.float32) is direct
-    original = blosc2.NDArray._execute_menudet_prefilter
-    calls = []
-
-    def record(self, *args, **kwargs):
-        calls.append(True)
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", record)
     expr = a + b * 2
     expected = values + (values + 1) * 2
     np.testing.assert_array_equal(expr[:], expected)
     np.testing.assert_array_equal(expr.compute()[:], expected)
-    if expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink":
-        assert not calls
-    else:
-        assert bool(calls) is direct
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
 
 
-def test_typed_unsupported_signature_uses_numpy(monkeypatch):
+def test_typed_unsupported_signature_uses_selected_sources(monkeypatch):
     native = importlib.import_module("blosc2.native_graph")
     values = np.arange(24, dtype=np.float64)
     a = blosc2.asarray(values, chunks=(12,), blocks=(4,))
@@ -194,11 +176,11 @@ def test_typed_unsupported_signature_uses_numpy(monkeypatch):
         raise blosc2.MenudetError("Not supported", status="unsupported")
 
     monkeypatch.setattr(native, "lower_native_graph", unsupported)
-    np.testing.assert_array_equal(expr.compute(_require_native=False)[:], values + 1)
+    np.testing.assert_array_equal(expr.compute()[:], values + 1)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Typed compression prefilters are not admitted on WASM yet")
-@pytest.mark.skipif(_NUMPY_VALUE_PROMOTION, reason="NumPy 1 uses the typed NumPy fallback")
 def test_typed_prefilter_failure_is_not_replayed(monkeypatch, native_graph_runtime):
     values = np.arange(24, dtype=np.float64)
     a = blosc2.asarray(values, chunks=(12,), blocks=(4,))
@@ -212,10 +194,10 @@ def test_typed_prefilter_failure_is_not_replayed(monkeypatch, native_graph_runti
     def no_replay(*args, **kwargs):
         pytest.fail("Native execution was replayed through a chunk evaluator")
 
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", failure)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", failure)
     monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "evaluate_chunk", no_replay)
     with pytest.raises(RuntimeError, match="Typed prefilter execution failed"):
-        expr.compute(out=output, _require_native=False)
+        expr.compute(out=output)
     assert output[0] == 123
     np.testing.assert_array_equal(output[1:], -99)
 
@@ -241,11 +223,7 @@ def test_typed_prefilter_failure_is_not_replayed(monkeypatch, native_graph_runti
     ],
 )
 def test_typed_scalar_reduction_prefilter(monkeypatch, dtype, op, explicit_dtype):
-    if (
-        blosc2.IS_WASM
-        or _NUMPY_VALUE_PROMOTION
-        or not getattr(blosc2.blosc2_ext, "menudet_prefilter_reductions_available", lambda: False)()
-    ):
+    if blosc2.IS_WASM:
         pytest.skip("Rebuilt native prefilter reduction bindings are required")
     shape, chunks, blocks = (5, 6, 10), (2, 6, 10), (1, 3, 10)
     rng = np.random.default_rng(7)
@@ -257,15 +235,6 @@ def test_typed_scalar_reduction_prefilter(monkeypatch, dtype, op, explicit_dtype
         nb = rng.random(shape, dtype=np.float64).astype(dtype) + 0.5
     a = blosc2.asarray(na, chunks=chunks, blocks=blocks)
     b = blosc2.asarray(nb, chunks=chunks, blocks=blocks)
-    original = blosc2.NDArray._execute_menudet_prefilter
-    reports = []
-
-    def record(self, *args, **kwargs):
-        result, report = original(self, *args, **kwargs)
-        reports.append(report)
-        return result, report
-
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", record)
     if op.startswith("cmp_"):
         expr, nexpr = a > b, na > nb
         method, kwargs = op.removeprefix("cmp_"), {}
@@ -282,13 +251,8 @@ def test_typed_scalar_reduction_prefilter(monkeypatch, dtype, op, explicit_dtype
         np.testing.assert_allclose(got, expected, rtol=1e-5, atol=1e-5)
     else:
         np.testing.assert_array_equal(got, expected)
-    if getattr(expr, "_native_execution_report", {}).get("route") == "c-blosc2-typed-storage":
-        assert not reports
-        assert expr._native_execution_report["input_materialization_bytes"] == 0
-    else:
-        assert len(reports) == 1
-        assert reports[0]["output_destination"] == "reduction"
-        assert reports[0]["evaluated_blocks"] == 10
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
+    assert expr._native_execution_report["input_materialization_bytes"] == 0
 
 
 @pytest.mark.parametrize(
@@ -303,26 +267,12 @@ def test_typed_scalar_reduction_prefilter(monkeypatch, dtype, op, explicit_dtype
     ],
 )
 def test_typed_boolean_accumulator_uses_logical_reduction(monkeypatch, op, values):
-    calls = []
-    original = blosc2.NDArray._execute_menudet_prefilter
-
-    def record(self, *args, **kwargs):
-        calls.append(kwargs.get("reduction_op"))
-        return original(self, *args, **kwargs)
-
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", record)
     a = blosc2.asarray(values, chunks=(8,), blocks=(2,))
     result = getattr(a, op)(dtype=np.bool_)
     assert isinstance(result, np.ndarray)
     assert result.shape == ()
     assert result.dtype == np.bool_
     assert result == getattr(values, op)(dtype=np.bool_)
-    if (
-        not blosc2.IS_WASM
-        and not _NUMPY_VALUE_PROMOTION
-        and getattr(blosc2.blosc2_ext, "menudet_prefilter_reductions_available", lambda: False)()
-    ):
-        assert not calls
 
 
 @pytest.mark.parametrize("op", ["sum", "prod"])
@@ -337,17 +287,15 @@ def test_typed_empty_boolean_accumulator_identity(op):
 
 @pytest.mark.parametrize("prune_chunks", [False, True])
 def test_typed_candidate_block_prefilter(monkeypatch, prune_chunks):
-    if (
-        blosc2.IS_WASM
-        or _NUMPY_VALUE_PROMOTION
-        or not getattr(blosc2.blosc2_ext, "menudet_prefilter_reductions_available", lambda: False)()
-    ):
+    if blosc2.IS_WASM:
         pytest.skip("Rebuilt native prefilter reduction bindings are required")
     values = np.arange(30, dtype=np.float64)
     a = blosc2.asarray(values, chunks=(12,), blocks=(4,))
     # Three chunks of three blocks (nine physical blocks, eight active in 30 items).
     bitmap = np.array([0, 1, 0, 0, 0, 0, 1, 0, 0], dtype=np.uint8)
-    original = blosc2.NDArray._execute_menudet_prefilter
+    from blosc2.typed_graph import TypedGraphSchedule
+
+    original = TypedGraphSchedule.execute_arrays
     reports = []
 
     def record(self, *args, **kwargs):
@@ -355,16 +303,16 @@ def test_typed_candidate_block_prefilter(monkeypatch, prune_chunks):
         reports.append(report)
         return result, report
 
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", record)
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", record)
     expr = a > -1
     result = expr.compute(_candidate_blocks=bitmap, _prune_chunks=prune_chunks)
     assert len(reports) == 1
-    assert reports[0]["evaluated_blocks"] == 2
+    assert reports[0]["tiles"] == 2
     expected = np.zeros(30, dtype=np.bool_)
     expected[4:8] = True
     expected[24:28] = True
     if prune_chunks:
-        assert reports[0]["input_chunk_fetches"] == 2
+        assert reports[0]["decodes"] == 2
         np.testing.assert_array_equal(
             np.frombuffer(result.schunk.decompress_chunk(0), dtype=np.bool_), expected[:12]
         )

@@ -19,11 +19,9 @@ import blosc2
 from blosc2.graph_plan import NativeGraph
 
 
-def typed_graph_route(compatibility_route, *, storage=False):
-    """Assert the current owner while retaining adapter-only qualification."""
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        return "c-blosc2-typed-storage" if storage else "c-blosc2-typed-resident"
-    return compatibility_route
+def typed_graph_route(*, storage):
+    """Return the public execution route expected for this storage."""
+    return "c-blosc2-typed-storage" if storage else "c-blosc2-typed-resident"
 
 
 def admitted_tasks(requested):
@@ -32,8 +30,7 @@ def admitted_tasks(requested):
     Only Windows serializes the resident and storage job admission; WASM keeps
     the logical job count while running each job inline.
     """
-    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    return 1 if sys.platform == "win32" and typed else requested
+    return 1 if sys.platform == "win32" else requested
 
 
 # Storage reports reuse the same admitted count; the name documents intent.
@@ -102,13 +99,6 @@ else:
 # the thread count bounded.
 _GC_COLLECT_INTERVAL = 500  # collect every N tests
 _test_counter = 0
-
-
-@pytest.fixture
-def legacy_graph_adapter():
-    """Differential references run only in the adapter-on qualification job."""
-    if not getattr(blosc2.blosc2_ext, "menudet_legacy_adapter_available", lambda: False)():
-        pytest.skip("Requires the legacy graph comparison adapter")
 
 
 def pytest_addoption(parser):
@@ -211,25 +201,9 @@ def _http_server_diagnostics(pytestconfig, tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def automatic_native_runtime(native_graph_runtime):
-    """Automatic NumPy-2 native routes are deliberately disabled on NumPy 1."""
-    from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
-
-    if _NUMPY_VALUE_PROMOTION:
-        pytest.skip("NumPy < 2 ordinary expressions use bounded NumPy evaluation")
-
-
-@pytest.fixture(scope="session")
 def native_graph_runtime():
-    """Optional dependency feature; qualification jobs must require its presence."""
-    try:
-        NativeGraph.from_expression("x", {"x": "float32"})
-    except NotImplementedError as error:
-        if os.environ.get("MENUDET_REQUIRE_GRAPH_RUNTIME") or os.environ.get(
-            "MENUDET_REQUIRE_ARRAY_RUNTIME"
-        ):
-            pytest.fail(str(error))
-        pytest.skip("Installed miniexpr dependency does not implement native graph preparation")
+    """Preparing a native expression is required in every Python build."""
+    NativeGraph.from_expression("x", {"x": "float32"})
 
 
 @pytest.fixture

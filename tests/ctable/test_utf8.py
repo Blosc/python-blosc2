@@ -978,6 +978,26 @@ def test_utf8_factorizer_cross_span_codes_are_global():
     assert [uniques[c] for c in c2] == ["c", "a", "d"]
     # "a" keeps the code it was assigned in the first span
     assert c1[1] == c2[1]
+    assert list(uniques) == ["b", "a", "c", "d"]
+    np.testing.assert_array_equal(fact.codes_for_span(1, 4), [1, 0, 2])
+    assert len(fact.codes_for_span(2, 2)) == 0
+    assert list(fact.uniques()) == list(uniques)
+
+
+def test_utf8_factorization_uses_native_reader(monkeypatch):
+    # All-zero strings of different lengths have the same polynomial hash.
+    values = ["\x00", "", "\x00\x00", "é", ""] * 14000
+    arr = blosc2.utf8_array(values)
+    arr.flush()
+
+    def fail_read(*args):
+        pytest.fail("The native grouping reader must read both physical arrays")
+
+    monkeypatch.setattr(blosc2.NDArray, "__getitem__", fail_read)
+    codes, vocab = arr.factorize_span(1, len(values))
+    assert list(vocab) == ["", "\x00", "\x00\x00", "é"]
+    np.testing.assert_array_equal(codes, ([1, 0, 2, 3, 0] * 14000)[1:])
+    assert len(arr.factorize_span(0, 0)[1]) == 0
 
 
 def test_ctable_utf8_groupby_lengths_non_ascii():
@@ -1438,19 +1458,34 @@ def test_utf8_array_ctor_rejects_none_if_not_null():
         blosc2.utf8_array(["a", None])
 
 
-def test_utf8_array_span_max_bytes_reads_only_offsets():
-    arr = blosc2.utf8_array(["a", "café", "日本語"])  # 1, 5 and 9 UTF-8 bytes
-    assert arr._span_max_bytes(0, 3) == 9
-    assert arr._span_max_bytes(0, 2) == 5
-    assert arr._span_max_bytes(0, 0) == 0
-    # Pending (unflushed) rows are measured too.
-    arr.append("x" * 20)
-    assert arr._span_max_bytes(0, 4) == 20
+def test_utf8_cast_does_not_materialize_strings(monkeypatch):
+    values = ["a", "café", "日本語", "🎉", "x\0y"]
+    arr = blosc2.utf8_array(values[:-1])
+    arr.append(values[-1])
+
+    def fail_read(*args):
+        pytest.fail("The UTF8 cast must use the native byte and offset readers")
+
+    monkeypatch.setattr(type(arr), "_read_span", fail_read)
+    assert arr.astype().dtype == np.dtype("U4")
+    np.testing.assert_array_equal(arr.astype(), np.array(values, dtype="U4"))
+    np.testing.assert_array_equal(arr.astype(">U2"), np.array(values, dtype=">U2"))
+    with pytest.raises(ValueError, match="span_rows"):
+        arr.astype(span_rows=0)
 
 
-# ---------------------------------------------------------------------------
-# String expressions over utf8 columns (span-loop driver)
-# ---------------------------------------------------------------------------
+def test_utf8_formula_preserves_unicode_and_padding(monkeypatch):
+    arr = blosc2.utf8_array(["Straße", "🚀", "x\0y"])
+    nums = np.arange(3, dtype=np.int16)
+    with monkeypatch.context() as context:
+        context.setattr(type(arr), "__getitem__", lambda *_: pytest.fail("Unexpected Python string read"))
+        result = blosc2.lazyexpr("where(n > 0, a, 'ok')", {"a": arr, "n": nums}).compute()
+        upper = blosc2.lazyexpr("upper(a)", {"a": arr}).compute()
+    assert list(result[:]) == ["ok", "🚀", "x\0y"]
+    assert list(upper[:2]) == ["STRASSE", "🚀"]
+    with pytest.raises(NameError, match="strip"):
+        blosc2.lazyexpr("strip(a)", {"a": arr}).compute()
+    np.testing.assert_array_equal(blosc2.lazyexpr("sum(n)", {"a": arr, "n": nums}).compute(), [3, 3, 3])
 
 
 def test_ctable_utf8_where_expression_equality():
@@ -1732,11 +1767,19 @@ def test_utf8_array_comparisons_match_numpy(op):
         np.testing.assert_array_equal(got, fn(ref, probe))
 
 
-def test_utf8_array_comparison_against_array_likes():
+def test_utf8_array_comparison_against_array_likes(monkeypatch):
     values = ["a", "bb", "ccc"]
     arr = blosc2.utf8_array(values)
     ref = np.array(values, dtype=arr.dtype)
 
+    def fail_read(*args):
+        pytest.fail("UTF8 comparisons must read offset and byte buffers directly")
+
+    monkeypatch.setattr(type(arr), "__getitem__", fail_read)
+    left = blosc2.utf8_array(["a\x00b", "a\x00c", ""])
+    np.testing.assert_array_equal(left < "a\x00c", [True, False, True])
+    np.testing.assert_array_equal(left == blosc2.utf8_array(["a\x00b"]), [True, False, False])
+    np.testing.assert_array_equal(left != ref[:1], [True, True, True])
     np.testing.assert_array_equal(arr == values, np.ones(3, dtype=bool))
     np.testing.assert_array_equal(arr == ref, np.ones(3, dtype=bool))
     np.testing.assert_array_equal(arr == blosc2.utf8_array(values), np.ones(3, dtype=bool))
@@ -1759,11 +1802,7 @@ def test_utf8_array_comparison_edge_cases():
 
 @pytest.mark.parametrize("keyword", ["eval_kwargs", "ne_args"])
 def test_bare_utf8_expr_uses_span_driver(keyword):
-    """A bare UTF8Array must not evaluate through the NumPy slices_eval path.
-
-    That path returns correct-looking values while never reaching miniexpr,
-    ignoring the span budget, and widening the result to a fixed ``<Un``.
-    """
+    """A bare UTF8Array keeps variable-width outputs and accepts both keyword spellings."""
     values = ["hello", "world", "héllo"]
     arr = blosc2.utf8_array(values)
 
@@ -1801,18 +1840,21 @@ def test_bare_utf8_array_expression_splits_spans(span_rows, budget, monkeypatch)
     values = [f"row-{i}" for i in range(50)]
     arr = blosc2.utf8_array(values)
 
-    spans = []
-    original = _utf8_array.utf8_spans
-    monkeypatch.setattr(
-        _utf8_array,
-        "utf8_spans",
-        lambda a, n, s, b: [spans.append(x) or x for x in original(a, n, s, b)],
-    )
+    calls = []
+    original = blosc2.blosc2_ext._eval_utf8
+
+    def observe(*args, **kwargs):
+        tiles = original(*args, **kwargs)
+        calls.append(tiles)
+        return tiles
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_eval_utf8", observe)
     monkeypatch.setattr(_utf8_array, "UTF8_EXPR_SPAN", span_rows)
     monkeypatch.setattr(_utf8_array, "UTF8_EXPR_BUDGET", budget)
 
     result = blosc2.lazyexpr("'x=' + a", {"a": arr}).compute(strict_miniexpr=True)
-    assert len(spans) > 1, f"expected a split, got {spans}"
+    assert len(calls) == 1
+    assert calls[0] > 1
     assert list(result[:]) == ["x=" + v for v in values]
 
 

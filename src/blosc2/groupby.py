@@ -8,7 +8,7 @@
 """Group-by support for :class:`blosc2.CTable`.
 
 Grouping reads the key columns, aggregation columns, and live-row mask from
-the source table. Eligible counts use the bounded C executor.
+the source table through the C-Blosc2 grouped reduction executor.
 """
 
 from __future__ import annotations
@@ -16,28 +16,26 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
+import warnings
 from collections.abc import Callable, Mapping, Sequence
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any, Literal
 
 import numpy as np
 
 import blosc2
-from blosc2.ctable_nulls import is_nan_sentinel, sentinel_mask
+from blosc2.ctable_nulls import is_nan_sentinel
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
 from blosc2.schema import DictionarySpec, NDArraySpec, SchemaSpec, float64, int64
 from blosc2.schema import bool as b2_bool
 from blosc2.schema import field as b2_field
 from blosc2.schema_compiler import _validate_column_name
 
-_MAX_RESIDENT_GROUP_BYTES = 32 * 1024**2
-
 if TYPE_CHECKING:  # pragma: no cover
     from blosc2.ctable import CTable
 
 
 AggName = Literal["size", "count", "sum", "mean", "min", "max", "argmin", "argmax", "udf"]
-
-_NAN_KEY = ("__blosc2_groupby_nan__",)
 
 
 @dataclasses.dataclass
@@ -47,79 +45,6 @@ class _AggSpec:
     output_col: str
     udf: Callable | None = None
     explicit_dtype: SchemaSpec | None = None
-
-
-@dataclasses.dataclass
-class _AggState:
-    op: AggName
-    value: Any = None
-    count: int = 0
-
-
-@dataclasses.dataclass
-class _CodedKeyChunk:
-    """A key-column chunk factorized to chunk-local integer codes.
-
-    ``codes[i]`` indexes ``uniques``, so null detection, live-row masking, and
-    per-chunk ``np.unique`` all run on int64 codes; for a utf8 column, only the
-    (few) distinct strings are ever decoded.  Produced by
-    :meth:`CTableGroupBy._read_key_chunk` -- for utf8 via
-    ``UTF8Array.factorizer``, whose ``uniques`` are ``StringDType`` sorted
-    ascending, and for a mask-storage column via :func:`_coded_chunk_with_nulls`.
-
-    *null_code* is the code reserved for null rows, or ``-1`` when this chunk's
-    nulls are in band (a sentinel string among the ``uniques``).  When it is set,
-    ``uniques[null_code] is None``, so the null group is displayed and written
-    as a null rather than as whatever value the storage left in those slots.
-    """
-
-    codes: np.ndarray
-    uniques: np.ndarray
-    null_code: int = -1
-
-    def __len__(self) -> int:
-        return len(self.codes)
-
-    def take(self, mask: np.ndarray) -> _CodedKeyChunk:
-        return _CodedKeyChunk(self.codes[mask], self.uniques, self.null_code)
-
-    def code_of(self, value: str) -> int:
-        """Code of *value* in this chunk, or -1 when absent (uniques are sorted)."""
-        i = int(np.searchsorted(self.uniques, value))
-        if i < len(self.uniques) and self.uniques[i] == value:
-            return i
-        return -1
-
-
-def _coded_chunk_with_nulls(chunk, valid: np.ndarray) -> _CodedKeyChunk:
-    """Recode a mask-storage key chunk so its nulls get a code of their own.
-
-    A mask-storage column has no value that *means* null: its null rows hold the
-    column's fill, and genuine rows may hold the same thing, so grouping on the
-    values alone silently merges the two -- every null row landing in the ``0``
-    group of an int key, or the ``""`` group of a string one.  Recoding to
-    chunk-local integers with one reserved code is what a dictionary column gets
-    for free from its ``null_code``; this gives it to the other kinds.
-
-    The reserved code maps to ``None`` in the vocabulary, so with
-    ``dropna=False`` the null group comes out keyed ``None`` -- which a
-    mask-storage output column can write back as a real null, where a sentinel
-    column can only offer its sentinel.
-    """
-    if isinstance(chunk, _CodedKeyChunk):
-        # Already coded by the utf8 factorizer; the null rows only need to be
-        # moved off their fill's code and onto one of their own.
-        codes, uniques = chunk.codes, chunk.uniques
-    else:
-        uniques, inverse = np.unique(chunk[valid], return_inverse=True)
-        codes = np.empty(len(chunk), dtype=np.int64)
-        codes[valid] = inverse
-    null_code = len(uniques)
-    vocab = np.empty(null_code + 1, dtype=object)
-    vocab[:null_code] = list(uniques)
-    vocab[null_code] = None
-    codes = np.where(valid, codes, null_code)
-    return _CodedKeyChunk(codes, vocab, null_code)
 
 
 def _is_column_like(value: Any) -> bool:
@@ -157,6 +82,24 @@ def _op_alias_map() -> dict:
     return _OP_ALIAS_CACHE
 
 
+def group_column(table, name, *, key=False):
+    """Bind the physical values, null channel and labels for a C group request."""
+    info = table._schema.columns_by_name[name]
+    spec = info.spec
+    values = table._cols[name]
+    valid = table._null_mask(name)
+    sentinel = None if getattr(spec, "uses_mask", False) else getattr(spec, "null_value", None)
+    offsets = labels = None
+    if table._is_dictionary_column(info):
+        labels = np.asarray(values._dict_store[:], dtype="U")
+        values, sentinel = values.codes, spec.null_code
+    elif table._is_utf8_column(info):
+        values.flush()
+        values, offsets = values._data, values._offsets
+    skip_nan = key or is_nan_sentinel(sentinel)
+    return values, valid, sentinel, skip_nan, offsets, labels
+
+
 class CTableGroupBy:
     """Deferred group-by operation returned by :meth:`CTable.group_by`.
 
@@ -185,18 +128,10 @@ class CTableGroupBy:
 
         self.table = table
         self.keys = [table._logical_to_physical_name(k) for k in keys]
-        # Tri-state ordering request resolved per execution path by
-        # _resolve_sort(): True forces a key sort, False emits first-appearance
-        # order, None (the default) sorts only when the path can do so cheaply.
         self.sort = sort
         self.dropna = bool(dropna)
         self.engine = engine
         self.chunk_size = chunk_size
-        # Per-key incremental UTF8Factorizer instances, shared across the
-        # chunk loop so the string vocabulary is built once (see
-        # _read_key_chunk).
-        self._utf8_factorizers: dict[str, Any] = {}
-
         for name in self.keys:
             if name in table._computed_cols:
                 raise NotImplementedError("group_by() over computed columns is not supported yet")
@@ -506,1659 +441,56 @@ class CTableGroupBy:
 
     def _execute(self, specs: list[_AggSpec], *, urlpath: str | None = None):
         self._validate_output_names(specs)
-        old_result_urlpath = getattr(self, "_result_urlpath", None)
-        self._result_urlpath = urlpath
-        try:
-            return self._execute_with_result_target(specs)
-        finally:
-            self._result_urlpath = old_result_urlpath
-
-    def _try_fast_paths(self, specs: list[_AggSpec], use_arg_positions: bool):
-        """Dispatch to the available fast paths; return a result CTable or None.
-
-        argmin/argmax can only use the dense single-key path (it tracks row
-        positions); the Cython kernels do not, so they are skipped for them.
-        UDF aggregations always fall through to the generic
-        chunked path below, which is the only one that accumulates raw
-        per-group values instead of a mergeable scalar state.
-
-        The **Cython** paths do too whenever a mask-storage column in play holds
-        a null: each reads nullity out of the values -- a kernel is told a
-        ``skip_nan`` flag, not given a validity array -- and a mask column's
-        values say nothing about which rows are null.  Threading a sidecar
-        through six kernels is a performance follow-up; getting the answer right
-        is not.  The dense single-key path is plain NumPy and already routes its
-        value columns through :meth:`_null_mask`, so a mask *value* column need
-        only hand over its sidecar there; only a mask *key* column has to leave,
-        since its recoded chunk is a :class:`_CodedKeyChunk` rather than the
-        array of dense non-negative ints that path indexes with.
-
-        A mask column with no sidecar has never held a null and stays on every
-        fast path.
-        """
-        if any(s.op == "udf" for s in specs):
-            return None
-        mask_null = self._mask_null_columns(specs)
-        if not use_arg_positions and not mask_null:
-            for attempt in (
-                self._try_native_group,
-                self._try_execute_cython_dense_int_key,
-                self._try_execute_cython_two_int_key_hash,
-                self._try_execute_cython_i32_f64_sum,
-                self._try_execute_cython_float_integral_key_f64_sum,
-            ):
-                fast = attempt(specs)
-                if fast is not None:
-                    return fast
-        # Dense single-key path also covers integral-valued float keys with a
-        # compact non-negative range (e.g. float32 second/id columns), so try it
-        # before the generic float hash path, which is markedly slower.  Unlike
-        # the Cython kernels above, it tracks row positions, so it also serves
-        # argmin/argmax — keeping them off the slow generic hash+merge path.
-        if not any(name in self.keys for name in mask_null):
-            fast = self._try_execute_dense_single_int_key(specs)
-            if fast is not None:
-                return fast
-        if not use_arg_positions and not mask_null:
-            return self._try_execute_cython_float_hash(specs)
-        return None
-
-    def _try_native_group(self, specs):
-        if (
-            len(self.keys) != 1
-            or len(specs) != 1
-            or specs[0].op not in {"size", "sum", "mean"}
-            or self.sort is False
-        ):
-            return None
-        native = getattr(blosc2.blosc2_ext, "_group_counts", None)
-        if native is None:
-            return None
-        name = self.keys[0]
-        keys = self.table._cols[name]
-        if (
-            type(keys) is not blosc2.NDArray
-            or keys.dtype not in (np.dtype("uint8"), np.dtype("uint16"))
-            or getattr(self.table._schema.columns_by_name[name].spec, "null_value", None) is not None
-        ):
-            return None
-        live = self.table._valid_rows
-        if type(live) is not blosc2.NDArray or live.shape != keys.shape or live.dtype != np.dtype("bool"):
-            return None
-        spec = specs[0]
-        if spec.op == "size":
-            grouped = native(keys, live=live)
-        else:
-            values = self.table._cols[spec.input_col]
-            value_spec = self.table._schema.columns_by_name[spec.input_col].spec
-            null = getattr(value_spec, "null_value", None)
-            native = getattr(blosc2.blosc2_ext, "_group_sum_mean", None)
-            if (
-                native is None
-                or type(values) is not blosc2.NDArray
-                or values.dtype != np.dtype("float64")
-                or (null is not None and not is_nan_sentinel(null))
-            ):
-                return None
-            grouped = native(keys, values, live=live, mean=spec.op == "mean", skip_nan=is_nan_sentinel(null))
-        if grouped is None:
-            return None
-        groups, counts = grouped
-        output = specs[0].output_col
-        rows = [
-            {name: int(key), output: int(count) if spec.op == "size" else float(count)}
-            for key, count in zip(groups, counts, strict=True)
-        ]
-        return self._build_result(rows, specs)
-
-    def _execute_with_result_target(self, specs: list[_AggSpec]):
-        use_arg_positions = any(s.op in {"argmin", "argmax"} for s in specs)
-        fast = self._try_fast_paths(specs, use_arg_positions)
-        if fast is not None:
-            return fast
-
-        acc: dict[Any, dict[str, _AggState]] = {}
-        key_values: dict[Any, tuple[Any, ...]] = {}
-
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-        value_cols = sorted({s.input_col for s in specs if s.input_col is not None})
-
-        logical_seen = 0
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            logical_positions = logical_seen + np.cumsum(valid, dtype=np.int64) - 1
-            logical_seen += int(np.count_nonzero(valid))
-            if not np.any(valid):
-                continue
-
-            raw_keys = [self._read_key_chunk(name, start, stop) for name in self.keys]
-            live_mask = valid.copy()
-            if self.dropna:
-                for name, values in zip(self.keys, raw_keys, strict=True):
-                    live_mask &= ~self._null_mask(name, values, is_key=True)
-            if not np.any(live_mask):
-                continue
-
-            keys_live = [
-                values.take(live_mask)
-                if isinstance(values, _CodedKeyChunk)
-                else np.asarray(values)[live_mask]
-                for values in raw_keys
-            ]
-            n_live = len(keys_live[0])
-            if n_live == 0:
-                continue
-
-            unique_keys, inverse = self._factorize_keys(keys_live)
-            value_chunks = {
-                name: np.asarray(self.table._cols[name][start:stop])[live_mask] for name in value_cols
-            }
-            # Gathered by the same live_mask as the values, so a validity flag
-            # stays beside the row it belongs to.
-            valid_chunks = {
-                name: valid_slice[live_mask]
-                for name in value_cols
-                if (valid_slice := self._valid_chunk(name, start, stop)) is not None
-            }
-
-            partials = self._compute_partials(
-                specs, unique_keys, inverse, value_chunks, logical_positions[live_mask], valid_chunks
-            )
-            display_keys = self._display_keys(unique_keys)
-            normalized_keys = self._normalized_keys(display_keys)
-            self._merge_partials(acc, key_values, normalized_keys, display_keys, partials, specs)
-
-        rows = self._final_rows(acc, key_values, specs)
-        return self._build_result(rows, specs)
-
-    def _try_execute_cython_two_int_key_hash(self, specs: list[_AggSpec]):  # noqa: C901
-        """Cython hash path for two integer/dictionary-code keys."""
-        if len(self.keys) != 2:
-            return None
-
-        key_arrays = []
-        key_is_dict = []
-        key_nulls = []
-        skip_key_nulls = []
-        for key_name in self.keys:
-            key_info = self.table._schema.columns_by_name[key_name]
-            if self.table._is_dictionary_column(key_info):
-                key_arrays.append(self.table._cols[key_name].codes)
-                key_is_dict.append(True)
-                key_nulls.append(int(key_info.spec.null_code))
-                skip_key_nulls.append(self.dropna)
-                continue
-            key_dtype = getattr(key_info.spec, "dtype", None)
-            if key_dtype is None or np.dtype(key_dtype).kind not in "biu":
-                return None
-            null_value = getattr(key_info.spec, "null_value", None)
-            if null_value is not None and not self.dropna:
-                return None
-            key_arrays.append(self.table._cols[key_name])
-            key_is_dict.append(False)
-            key_nulls.append(0 if null_value is None else int(null_value))
-            skip_key_nulls.append(self.dropna and null_value is not None)
-
-        value_cols = {s.input_col for s in specs if s.input_col is not None}
-        if len(value_cols) > 1:
-            return None
-        value_col = next(iter(value_cols), None)
-        if value_col is not None and any(s.op in {"sum", "mean", "min", "max"} for s in specs):
-            value_info = self.table._schema.columns_by_name[value_col]
-            value_dtype = getattr(value_info.spec, "dtype", None)
-            if value_dtype is None or np.dtype(value_dtype).kind != "f":
-                return None
-            null_value = getattr(value_info.spec, "null_value", None)
-            if null_value is not None and not is_nan_sentinel(null_value):
-                return None
-
-        try:
-            from blosc2 import groupby_ext
-        except ImportError:
-            return None
-        kernel = getattr(groupby_ext, "groupby_hash_i64x2_f64", None)
-        if kernel is None:
-            return None
-
-        acc: dict[Any, dict[str, _AggState]] = {}
-        key_values: dict[Any, tuple[Any, ...]] = {}
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if not np.any(valid):
-                continue
-            key_chunks = [np.asarray(arr[start:stop], dtype=np.int64) for arr in key_arrays]
-            live = valid.copy()
-            for key_chunk, skip_null, null_value in zip(key_chunks, skip_key_nulls, key_nulls, strict=True):
-                if skip_null:
-                    live &= key_chunk != null_value
-            if not np.any(live):
-                continue
-
-            if value_col is None:
-                values = np.empty(len(valid), dtype=np.float64)
-                values_valid = np.zeros(len(valid), dtype=bool)
-                has_values = False
-            else:
-                raw_values = np.asarray(self.table._cols[value_col][start:stop])
-                values = np.ascontiguousarray(raw_values.astype(np.float64, copy=False))
-                values_valid = np.ascontiguousarray(~self._null_mask(value_col, raw_values, is_key=False))
-                has_values = True
-
-            (
-                out_k0,
-                out_k1,
-                row_counts,
-                value_counts,
-                sums,
-                mins,
-                maxs,
-                has_value,
-            ) = kernel(
-                np.ascontiguousarray(key_chunks[0]),
-                np.ascontiguousarray(key_chunks[1]),
-                values,
-                np.ascontiguousarray(live),
-                values_valid,
-                has_values,
-            )
-
-            for i, (code0, code1) in enumerate(zip(out_k0, out_k1, strict=True)):
-                display = []
-                norm_parts = []
-                for key_pos, code in enumerate((int(code0), int(code1))):
-                    if key_is_dict[key_pos]:
-                        value = self.table._cols[self.keys[key_pos]].decode(code)
-                    else:
-                        value = code
-                    display.append(value)
-                    norm_parts.append(_normalize_key_part(value))
-                norm_key = tuple(norm_parts)
-                states = acc.setdefault(norm_key, {})
-                key_values.setdefault(norm_key, tuple(display))
-                for spec in specs:
-                    state = states.setdefault(spec.output_col, _AggState(spec.op))
-                    if spec.op == "size":
-                        state.value = (0 if state.value is None else state.value) + int(row_counts[i])
-                    elif spec.op == "count":
-                        state.value = (0 if state.value is None else state.value) + int(value_counts[i])
-                    elif spec.op in {"sum", "mean"}:
-                        if has_value[i]:
-                            state.value = (0.0 if state.value is None else state.value) + float(sums[i])
-                            state.count += int(value_counts[i])
-                    elif spec.op == "min":
-                        if has_value[i]:
-                            value = float(mins[i])
-                            if state.count == 0 or value < state.value:
-                                state.value = value
-                            state.count += 1
-                    elif spec.op == "max" and has_value[i]:
-                        value = float(maxs[i])
-                        if state.count == 0 or value > state.value:
-                            state.value = value
-                        state.count += 1
-
-        rows = self._final_rows(acc, key_values, specs)
-        return self._build_result(rows, specs)
-
-    def _try_execute_cython_dense_int_key(self, specs: list[_AggSpec]):  # noqa: C901
-        """Cython fast path for one compact integer/dictionary key and dense aggregations."""
-        if len(self.keys) != 1:
-            return None
-        key_name = self.keys[0]
-        key_info = self.table._schema.columns_by_name[key_name]
-        key_is_dict = self.table._is_dictionary_column(key_info)
-        if key_is_dict:
-            key_arr = self.table._cols[key_name].codes
-            key_dtype = np.dtype(np.int32)
-            skip_key_null = self.dropna
-            key_null = int(key_info.spec.null_code)
-        else:
-            key_arr = self.table._cols[key_name]
-            key_dtype = getattr(key_info.spec, "dtype", None)
-            if key_dtype is None:
-                return None
-            key_dtype = np.dtype(key_dtype)
-            if key_dtype.kind not in "biu":
-                return None
-            key_null_value = getattr(key_info.spec, "null_value", None)
-            skip_key_null = self.dropna and key_null_value is not None
-            key_null = 0 if key_null_value is None else int(key_null_value)
-
-        try:
-            from blosc2 import groupby_ext
-        except ImportError:
-            return None
-
-        descriptors = []
-        for spec in specs:
-            desc: dict[str, Any] = {"spec": spec, "op": spec.op}
-            if spec.op == "size":
-                kernel = getattr(groupby_ext, "groupby_dense_int_size_checked", None)
-                if kernel is None:
-                    return None
-                desc.update({"kernel": kernel, "state_kind": "counts"})
-                descriptors.append(desc)
-                continue
-
-            if spec.input_col is None:
-                return None
-            value_info = self.table._schema.columns_by_name[spec.input_col]
-            value_dtype = getattr(value_info.spec, "dtype", None)
-            if value_dtype is None:
-                return None
-            value_dtype = np.dtype(value_dtype)
-            null_value = getattr(value_info.spec, "null_value", None)
-
-            if spec.op == "count":
-                kernel = getattr(groupby_ext, "groupby_dense_int_count_checked", None)
-                if kernel is None:
-                    return None
-                desc.update({"kernel": kernel, "state_kind": "counts", "value_dtype": value_dtype})
-            elif spec.op in {"sum", "mean", "min", "max"}:
-                if value_dtype.kind == "f":
-                    skip_nan = is_nan_sentinel(null_value)
-                    if null_value is not None and not skip_nan:
-                        return None
-                    suffix = "sum" if spec.op == "sum" else spec.op
-                    kernel = getattr(groupby_ext, f"groupby_dense_int_f64_{suffix}_checked", None)
-                    if kernel is None:
-                        return None
-                    desc.update(
-                        {
-                            "kernel": kernel,
-                            "value_dtype": np.float64,
-                            "value_kind": "f64",
-                            "skip_nan": skip_nan,
-                        }
-                    )
-                elif value_dtype.kind in "biu":
-                    if null_value is not None:
-                        return None
-                    if spec.op == "mean":
-                        kernel = getattr(groupby_ext, "groupby_dense_int_f64_mean_checked", None)
-                        if kernel is None:
-                            return None
-                        desc.update(
-                            {
-                                "kernel": kernel,
-                                "value_dtype": np.float64,
-                                "value_kind": "f64",
-                                "skip_nan": False,
-                            }
-                        )
-                    else:
-                        kernel = getattr(groupby_ext, f"groupby_dense_int_i64_{spec.op}_checked", None)
-                        if kernel is None:
-                            return None
-                        desc.update(
-                            {
-                                "kernel": kernel,
-                                "value_dtype": np.int64,
-                                "value_kind": "i64",
-                                "skip_nan": False,
-                            }
-                        )
-                else:
-                    return None
-                if spec.op in {"sum", "min", "max"}:
-                    desc["state_kind"] = "value_present" if spec.op == "sum" else "extreme"
-                elif spec.op == "mean":
-                    desc["state_kind"] = "mean"
-            else:
-                return None
-            descriptors.append(desc)
-
-        compact_limit = 10_000_000
-        keys_present = np.zeros(0, dtype=bool)
-        states: dict[str, Any] = {}
-        for desc in descriptors:
-            spec = desc["spec"]
-            if desc["state_kind"] == "counts":
-                states[spec.output_col] = np.zeros(0, dtype=np.int64)
-            elif desc["state_kind"] == "mean":
-                states[spec.output_col] = (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int64))
-            elif desc["state_kind"] == "value_present" or desc["state_kind"] == "extreme":
-                dtype = np.float64 if desc["value_kind"] == "f64" else np.int64
-                states[spec.output_col] = (np.zeros(0, dtype=dtype), np.zeros(0, dtype=bool))
-
-        def ensure_size(size: int) -> bool:
-            nonlocal keys_present, states
-            if size > compact_limit:
-                return False
-            if size <= len(keys_present):
-                return True
-            old = len(keys_present)
-            keys_present = np.pad(keys_present, (0, size - old), constant_values=False)
-            for desc in descriptors:
-                spec = desc["spec"]
-                state = states[spec.output_col]
-                if desc["state_kind"] == "counts":
-                    states[spec.output_col] = np.pad(state, (0, size - old), constant_values=0)
-                else:
-                    first, second = state
-                    states[spec.output_col] = (
-                        np.pad(first, (0, size - old), constant_values=0),
-                        np.pad(
-                            second, (0, size - old), constant_values=False if second.dtype == np.bool_ else 0
-                        ),
-                    )
-            return True
-
-        def call_checked(kernel, *args) -> bool:
-            return int(kernel(*args)) == 0
-
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if not np.any(valid):
-                continue
-            keys = np.asarray(key_arr[start:stop], dtype=np.int8 if key_dtype.kind == "b" else key_dtype)
-            keys = np.ascontiguousarray(keys)
-            valid = np.ascontiguousarray(valid)
-            live = valid.copy()
-            if skip_key_null:
-                live &= keys != key_null
-            if not np.any(live):
-                continue
-            live_keys = keys[live]
-            if np.min(live_keys) < 0:
-                return None
-            max_key = int(np.max(live_keys))
-            if not ensure_size(max_key + 1):
-                return None
-
-            for desc in descriptors:
-                spec = desc["spec"]
-                state = states[spec.output_col]
-                if spec.op == "size":
-                    if not call_checked(
-                        desc["kernel"], keys, valid, state, keys_present, skip_key_null, key_null
-                    ):
-                        return None
-                elif spec.op == "count":
-                    values = np.asarray(self.table._cols[spec.input_col][start:stop])
-                    values_valid = np.ascontiguousarray(
-                        ~self._null_mask(spec.input_col, values, is_key=False)
-                    )
-                    if not call_checked(
-                        desc["kernel"],
-                        keys,
-                        valid,
-                        values_valid,
-                        state,
-                        keys_present,
-                        skip_key_null,
-                        key_null,
-                    ):
-                        return None
-                elif spec.op == "sum":
-                    values = np.asarray(
-                        self.table._cols[spec.input_col][start:stop], dtype=desc["value_dtype"]
-                    )
-                    values = np.ascontiguousarray(values)
-                    sums, value_present = state
-                    args = (
-                        keys,
-                        values,
-                        valid,
-                        sums,
-                        value_present,
-                        keys_present,
-                        skip_key_null,
-                        key_null,
-                    )
-                    if desc["value_kind"] == "f64":
-                        args = (*args, desc["skip_nan"])
-                    if not call_checked(desc["kernel"], *args):
-                        return None
-                elif spec.op == "mean":
-                    values = np.asarray(
-                        self.table._cols[spec.input_col][start:stop], dtype=desc["value_dtype"]
-                    )
-                    values = np.ascontiguousarray(values)
-                    sums, counts = state
-                    if not call_checked(
-                        desc["kernel"],
-                        keys,
-                        values,
-                        valid,
-                        sums,
-                        counts,
-                        keys_present,
-                        skip_key_null,
-                        key_null,
-                        desc["skip_nan"],
-                    ):
-                        return None
-                elif spec.op in {"min", "max"}:
-                    values = np.asarray(
-                        self.table._cols[spec.input_col][start:stop], dtype=desc["value_dtype"]
-                    )
-                    values = np.ascontiguousarray(values)
-                    extremes, has_value = state
-                    args = (
-                        keys,
-                        values,
-                        valid,
-                        extremes,
-                        has_value,
-                        keys_present,
-                        skip_key_null,
-                        key_null,
-                    )
-                    if desc["value_kind"] == "f64":
-                        args = (*args, desc["skip_nan"])
-                    if not call_checked(desc["kernel"], *args):
-                        return None
-
-        # For integer keys np.nonzero already yields ascending key order.  When
-        # sorting is requested (sort=True, or sort=None since the dict lexsort is
-        # cheap) dictionary keys are reordered by decoded string; otherwise they
-        # stay in first-appearance (code-assignment) order.
-        group_codes = np.nonzero(keys_present)[0]
-        if key_is_dict and self._resolve_sort(cheap=True):
-            group_codes = self._sort_dict_group_codes(key_name, group_codes)
-
-        key_values = (
-            self.table._cols[key_name].decode_batch(group_codes)
-            if key_is_dict
-            else [_python_scalar(code) for code in group_codes]
+        if self.chunk_size is not None and self.chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        nkeys = len(self.keys)
+        values = dict.fromkeys(s.input_col for s in specs if s.op != "size")
+        indices = {name: i for i, name in enumerate(values, nkeys)}
+        columns = [group_column(self.table, name, key=True) for name in self.keys]
+        columns.extend(group_column(self.table, name) for name in values)
+        groups = blosc2.blosc2_ext._group_reduce_native(
+            columns,
+            nkeys,
+            [(s.op, indices[s.input_col] if s.op != "size" else 0) for s in specs],
+            self.table._valid_rows,
+            self.sort,
+            self.dropna,
+            int(self.chunk_size or 0),
         )
-        rows = []
-        for code, key_value in zip(group_codes, key_values, strict=True):
-            row = {key_name: key_value}
-            for desc in descriptors:
-                spec = desc["spec"]
-                state = states[spec.output_col]
-                if spec.op in {"size", "count"}:
-                    row[spec.output_col] = int(state[code])
-                elif spec.op == "sum":
-                    sums, value_present = state
-                    row[spec.output_col] = (
-                        _python_scalar(sums[code])
-                        if value_present[code]
-                        else _null_output_value(self._result_spec_for_agg(spec))
-                    )
-                elif spec.op == "mean":
-                    sums, counts = state
-                    row[spec.output_col] = (
-                        math.nan if counts[code] == 0 else float(sums[code]) / int(counts[code])
-                    )
-                elif spec.op in {"min", "max"}:
-                    extremes, has_value = state
-                    row[spec.output_col] = (
-                        _python_scalar(extremes[code])
-                        if has_value[code]
-                        else _null_output_value(self._result_spec_for_agg(spec))
-                    )
-            rows.append(row)
-        return self._build_result(rows, specs)
+        result = {}
+        for name, (items, valid) in zip(self.keys, groups[:nkeys], strict=True):
+            info = self.table._schema.columns_by_name[name]
+            if self.table._is_dictionary_column(info):
+                items = self.table._cols[name].decode_batch(items)
+            elif getattr(info.spec, "uses_mask", False):
+                items = _fill_empty(items, valid, None)
+            result[name] = items
+        for spec, (items, valid) in zip(specs, groups[nkeys:], strict=True):
+            if spec.op == "udf":
+                items = self._apply_udf(spec, items, valid, result)
+            elif valid is not None:
+                items = _fill_empty(items, valid, _null_output_value(self._result_spec_for_agg(spec)))
+            result[spec.output_col] = items
+        return self._build_result(result, specs, urlpath)
 
-    def _try_execute_cython_i32_f64_sum(self, specs: list[_AggSpec]):  # noqa: C901
-        """Cython fast path for one int32 key and one non-null float64 sum."""
-        if len(self.keys) != 1 or len(specs) != 1 or specs[0].op != "sum":
-            return None
-        spec = specs[0]
-        if spec.input_col is None:
-            return None
-        key_name = self.keys[0]
-        key_info = self.table._schema.columns_by_name[key_name]
-        value_info = self.table._schema.columns_by_name[spec.input_col]
-        if self.table._is_dictionary_column(key_info):
-            key_arr = self.table._cols[key_name].codes
-            key_is_dict = True
-            key_null = int(key_info.spec.null_code)
-            skip_key_null = self.dropna
-        else:
-            key_arr = self.table._cols[key_name]
-            key_is_dict = False
-            key_dtype = getattr(key_info.spec, "dtype", None)
-            if key_dtype != np.dtype(np.int32):
-                return None
-            key_null_value = getattr(key_info.spec, "null_value", None)
-            skip_key_null = self.dropna and key_null_value is not None
-            key_null = 0 if key_null_value is None else int(key_null_value)
-        value_dtype = getattr(value_info.spec, "dtype", None)
-        if value_dtype != np.dtype(np.float64) or getattr(value_info.spec, "null_value", None) is not None:
-            return None
-        try:
-            from blosc2 import groupby_ext
-        except ImportError:
-            return None
-        kernel = getattr(groupby_ext, "groupby_dense_i32_f64_sum_checked", None)
-        if kernel is None:
-            return None
-
-        compact_limit = 10_000_000
-        sums = np.zeros(0, dtype=np.float64)
-        present = np.zeros(0, dtype=bool)
-
-        def ensure_size(size: int) -> bool:
-            nonlocal sums, present
-            if size > compact_limit:
-                return False
-            if size <= len(sums):
-                return True
-            old = len(sums)
-            sums = np.pad(sums, (0, size - old), constant_values=0)
-            present = np.pad(present, (0, size - old), constant_values=False)
-            return True
-
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if not np.any(valid):
-                continue
-            keys = np.asarray(key_arr[start:stop], dtype=np.int32)
-            values = np.asarray(self.table._cols[spec.input_col][start:stop], dtype=np.float64)
-            status = int(kernel(keys, values, valid, sums, present, skip_key_null, key_null, False))
-            if status == -1:
-                return None
-            if status > 0:
-                if not ensure_size(status):
-                    return None
-                status = int(kernel(keys, values, valid, sums, present, skip_key_null, key_null, False))
-                if status != 0:
-                    return None
-
-        # np.nonzero gives ascending integer-key order; dict keys (which can
-        # reach this path when the broader dense_int_key path declined) are
-        # reordered by decoded string when a cheap sort is requested, matching
-        # the other dense paths.
-        present_codes = np.nonzero(present)[0]
-        if key_is_dict and self._resolve_sort(cheap=True):
-            present_codes = self._sort_dict_group_codes(key_name, present_codes)
-        key_values = (
-            self.table._cols[key_name].decode_batch(present_codes)
-            if key_is_dict
-            else [int(code) for code in present_codes]
-        )
-        rows = [
-            {key_name: key_value, spec.output_col: float(sums[code])}
-            for code, key_value in zip(present_codes, key_values, strict=True)
-        ]
-        return self._build_result(rows, specs)
-
-    def _try_execute_cython_float_hash(self, specs: list[_AggSpec]):  # noqa: C901
-        """Cython hash path for one arbitrary float key.
-
-        This covers float32/float64 keys that are not suitable for dense
-        integral-key indexing.  It currently supports float value columns for
-        value reductions and falls back for unsupported mixed/multi-column cases.
-        """
-        if len(self.keys) != 1:
-            return None
-        key_name = self.keys[0]
-        key_info = self.table._schema.columns_by_name[key_name]
-        if self.table._is_dictionary_column(key_info):
-            return None
-        key_dtype = getattr(key_info.spec, "dtype", None)
-        if key_dtype not in {np.dtype(np.float32), np.dtype(np.float64)}:
-            return None
-
-        value_cols = {s.input_col for s in specs if s.input_col is not None}
-        if len(value_cols) > 1:
-            return None
-        value_col = next(iter(value_cols), None)
-        value_dtype = None
-        nullable_nan_value = False
-        if value_col is not None:
-            value_info = self.table._schema.columns_by_name[value_col]
-            value_dtype = getattr(value_info.spec, "dtype", None)
-            # Count can operate on any fixed-width value column via values_valid,
-            # but other reductions in this hash kernel normalize values to f64.
-            if any(s.op in {"sum", "mean", "min", "max"} for s in specs):
-                if value_dtype is None or np.dtype(value_dtype).kind != "f":
-                    return None
-                null_value = getattr(value_info.spec, "null_value", None)
-                nullable_nan_value = is_nan_sentinel(null_value)
-                if null_value is not None and not nullable_nan_value:
-                    return None
-
-        try:
-            from blosc2 import groupby_ext
-        except ImportError:
-            return None
-        kernel = getattr(groupby_ext, "groupby_hash_f64_f64", None)
-        if kernel is None:
-            return None
-
-        acc: dict[Any, dict[str, _AggState]] = {}
-        key_values: dict[Any, tuple[Any, ...]] = {}
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if not np.any(valid):
-                continue
-            keys = np.ascontiguousarray(np.asarray(self.table._cols[key_name][start:stop], dtype=np.float64))
-            if value_col is None:
-                values = np.empty(len(keys), dtype=np.float64)
-                values_valid = np.zeros(len(keys), dtype=bool)
-                has_values = False
-            else:
-                raw_values = np.asarray(self.table._cols[value_col][start:stop])
-                if any(s.op in {"sum", "mean", "min", "max"} for s in specs):
-                    values = np.ascontiguousarray(raw_values.astype(np.float64, copy=False))
-                else:
-                    values = np.empty(len(keys), dtype=np.float64)
-                values_valid = np.ascontiguousarray(~self._null_mask(value_col, raw_values, is_key=False))
-                has_values = True
-
-            (
-                chunk_keys,
-                row_counts,
-                value_counts,
-                sums,
-                mins,
-                maxs,
-                has_value,
-            ) = kernel(keys, values, np.ascontiguousarray(valid), values_valid, has_values, self.dropna)
-
-            for i, key in enumerate(chunk_keys):
-                key_scalar = np.asarray(key, dtype=key_dtype).item()
-                norm_key = _normalize_key_part(float(key_scalar))
-                states = acc.setdefault(norm_key, {})
-                key_values.setdefault(norm_key, (key_scalar,))
-                for spec in specs:
-                    state = states.setdefault(spec.output_col, _AggState(spec.op))
-                    if spec.op == "size":
-                        state.value = (0 if state.value is None else state.value) + int(row_counts[i])
-                    elif spec.op == "count":
-                        state.value = (0 if state.value is None else state.value) + int(value_counts[i])
-                    elif spec.op == "sum" or spec.op == "mean":
-                        if has_value[i]:
-                            state.value = (0.0 if state.value is None else state.value) + float(sums[i])
-                            state.count += int(value_counts[i])
-                    elif spec.op == "min":
-                        if has_value[i]:
-                            value = float(mins[i])
-                            if state.count == 0 or value < state.value:
-                                state.value = value
-                            state.count += 1
-                    elif spec.op == "max" and has_value[i]:
-                        value = float(maxs[i])
-                        if state.count == 0 or value > state.value:
-                            state.value = value
-                        state.count += 1
-
-        # list(acc) follows the Cython kernel's emission order (hash-bucket
-        # order) -- deterministic for a given table but unspecified.  Key-sorting
-        # it is a Python list.sort over all groups, so it only runs when
-        # requested (sort=True; sort=None leaves it unsorted since this path is
-        # not cheap to sort).
-        ordered_keys = list(acc)
-        if self._resolve_sort(cheap=False):
-            ordered_keys.sort(
-                key=lambda k: tuple(
-                    (1, "") if isinstance(v, float) and math.isnan(v) else (0, v) for v in key_values[k]
-                )
+    def _apply_udf(self, spec, items, offsets, keys):
+        callback = spec.udf.func if isinstance(spec.udf, DSLKernel) else spec.udf
+        results = []
+        for i, (start, end) in enumerate(pairwise(offsets)):
+            try:
+                value = _python_scalar(callback(items[start:end])) if end > start else None
+            except Exception as exc:
+                key = tuple(_python_scalar(keys[name][i]) for name in self.keys)
+                raise RuntimeError(
+                    f"UDF aggregation {spec.output_col!r} raised for group {key!r}: {exc}"
+                ) from exc
+            results.append(value)
+        if spec.explicit_dtype is None:
+            spec.explicit_dtype = self._infer_udf_spec(
+                [v for v in results if v is not None], spec.output_col
             )
-        rows = []
-        for norm_key in ordered_keys:
-            row = dict(zip(self.keys, key_values[norm_key], strict=True))
-            states = acc[norm_key]
-            for spec in specs:
-                state = states[spec.output_col]
-                if spec.op == "mean":
-                    row[spec.output_col] = math.nan if state.count == 0 else state.value / state.count
-                elif spec.op in {"sum", "min", "max"} and state.count == 0:
-                    row[spec.output_col] = _null_output_value(self._result_spec_for_agg(spec))
-                else:
-                    row[spec.output_col] = 0 if state.value is None else state.value
-            rows.append(row)
-        return self._build_result(rows, specs)
-
-    def _try_execute_cython_float_integral_key_f64_sum(self, specs: list[_AggSpec]):  # noqa: C901
-        """Cython fast path for integral float32/float64 keys and one non-null float64 sum."""
-        if len(self.keys) != 1 or len(specs) != 1 or specs[0].op != "sum":
-            return None
-        spec = specs[0]
-        if spec.input_col is None:
-            return None
-        key_name = self.keys[0]
-        key_info = self.table._schema.columns_by_name[key_name]
-        value_info = self.table._schema.columns_by_name[spec.input_col]
-        key_dtype = getattr(key_info.spec, "dtype", None)
-        value_dtype = getattr(value_info.spec, "dtype", None)
-        if key_dtype not in {np.dtype(np.float32), np.dtype(np.float64)} or value_dtype != np.dtype(
-            np.float64
-        ):
-            return None
-        if getattr(value_info.spec, "null_value", None) is not None:
-            return None
-        # The fast path can skip NaNs.  If dropna=False and NaNs are present,
-        # the Cython kernel reports unsupported and we fall back to generic
-        # grouping, which can materialize a NaN group.
-        skip_key_nan = self.dropna
-        try:
-            from blosc2 import groupby_ext
-        except ImportError:
-            return None
-        kernel_name = (
-            "groupby_dense_f32_integral_key_f64_sum_checked"
-            if key_dtype == np.dtype(np.float32)
-            else "groupby_dense_f64_integral_key_f64_sum_checked"
-        )
-        kernel = getattr(groupby_ext, kernel_name, None)
-        if kernel is None:
-            return None
-
-        compact_limit = 10_000_000
-        sums = np.zeros(0, dtype=np.float64)
-        present = np.zeros(0, dtype=bool)
-
-        def ensure_size(size: int) -> bool:
-            nonlocal sums, present
-            if size > compact_limit:
-                return False
-            if size <= len(sums):
-                return True
-            old = len(sums)
-            sums = np.pad(sums, (0, size - old), constant_values=0)
-            present = np.pad(present, (0, size - old), constant_values=False)
-            return True
-
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if not np.any(valid):
-                continue
-            keys = np.asarray(self.table._cols[key_name][start:stop], dtype=key_dtype)
-            values = np.asarray(self.table._cols[spec.input_col][start:stop], dtype=np.float64)
-            status = int(kernel(keys, values, valid, sums, present, skip_key_nan, False))
-            if status == -1:
-                return None
-            if status > 0:
-                if not ensure_size(status):
-                    return None
-                status = int(kernel(keys, values, valid, sums, present, skip_key_nan, False))
-                if status != 0:
-                    return None
-
-        rows = [
-            {key_name: float(code), spec.output_col: float(sums[code])} for code in np.nonzero(present)[0]
-        ]
-        return self._build_result(rows, specs)
-
-    def _try_execute_dense_single_int_key(self, specs: list[_AggSpec]):  # noqa: C901
-        """Fast path for one dense integer/dictionary-code key.
-
-        This avoids per-chunk ``np.unique`` and Python dictionary merging.  It is
-        intentionally conservative: keys must be non-negative and the observed
-        key range must stay reasonably compact.
-        """
-        if len(self.keys) != 1:
-            return None
-        key_name = self.keys[0]
-        key_info = self.table._schema.columns_by_name[key_name]
-        key_is_dict = self.table._is_dictionary_column(key_info)
-        key_dtype = np.dtype(np.int32) if key_is_dict else getattr(key_info.spec, "dtype", None)
-        if key_dtype is None or key_dtype.kind not in "biuf":
-            return None
-        # Float keys are accepted only when their values are integral and fit a
-        # compact non-negative range; per-chunk casting verifies integrality and
-        # bails (falling back to the hash path) on the first fractional value.
-        key_is_integral_float = (not key_is_dict) and key_dtype.kind == "f"
-        extreme_ops = {"min", "max", "argmin", "argmax"}
-        if any(spec.op in extreme_ops and spec.input_col is not None for spec in specs):
-            for spec in specs:
-                if spec.op in extreme_ops and spec.input_col is not None:
-                    dtype = getattr(self.table._schema.columns_by_name[spec.input_col].spec, "dtype", None)
-                    if dtype is None or np.dtype(dtype).kind not in "biufmM":
-                        return None
-        need_positions = any(spec.op in {"argmin", "argmax"} for spec in specs)
-
-        compact_limit = 10_000_000
-        present = np.zeros(0, dtype=bool)
-        states: dict[str, Any] = {}
-        for spec in specs:
-            if spec.op in {"size", "count"}:
-                states[spec.output_col] = np.zeros(0, dtype=np.int64)
-            elif spec.op == "sum":
-                out_dtype = np.int64
-                if spec.input_col is not None:
-                    dtype = np.dtype(self.table._schema.columns_by_name[spec.input_col].spec.dtype)
-                    out_dtype = np.float64 if dtype.kind == "f" else np.int64
-                states[spec.output_col] = (np.zeros(0, dtype=out_dtype), np.zeros(0, dtype=np.int64))
-            elif spec.op == "mean":
-                states[spec.output_col] = (np.zeros(0, dtype=np.float64), np.zeros(0, dtype=np.int64))
-            elif spec.op in {"min", "max"}:
-                assert spec.input_col is not None
-                dtype = np.dtype(self.table._schema.columns_by_name[spec.input_col].spec.dtype)
-                identity = _max_identity(dtype) if spec.op == "min" else _min_identity(dtype)
-                states[spec.output_col] = (np.full(0, identity, dtype=dtype), np.zeros(0, dtype=bool))
-            elif spec.op in {"argmin", "argmax"}:
-                assert spec.input_col is not None
-                dtype = np.dtype(self.table._schema.columns_by_name[spec.input_col].spec.dtype)
-                identity = _max_identity(dtype) if spec.op == "argmin" else _min_identity(dtype)
-                states[spec.output_col] = (
-                    np.full(0, identity, dtype=dtype),  # best value seen per group
-                    np.full(0, -1, dtype=np.int64),  # first row position attaining it
-                    np.zeros(0, dtype=bool),  # group has any non-null value
-                )
-
-        def ensure_size(size: int) -> bool:
-            nonlocal present, states
-            if size > compact_limit:
-                return False
-            if size <= len(present):
-                return True
-            old = len(present)
-            present = np.pad(present, (0, size - old), constant_values=False)
-            for spec in specs:
-                state = states[spec.output_col]
-                if spec.op in {"size", "count"}:
-                    states[spec.output_col] = np.pad(state, (0, size - old), constant_values=0)
-                elif spec.op in {"sum", "mean"}:
-                    sums, counts = state
-                    states[spec.output_col] = (
-                        np.pad(sums, (0, size - old), constant_values=0),
-                        np.pad(counts, (0, size - old), constant_values=0),
-                    )
-                elif spec.op in {"min", "max"}:
-                    values, has = state
-                    dtype = values.dtype
-                    identity = _max_identity(dtype) if spec.op == "min" else _min_identity(dtype)
-                    states[spec.output_col] = (
-                        np.pad(values, (0, size - old), constant_values=identity),
-                        np.pad(has, (0, size - old), constant_values=False),
-                    )
-                elif spec.op in {"argmin", "argmax"}:
-                    values, positions, has = state
-                    dtype = values.dtype
-                    identity = _max_identity(dtype) if spec.op == "argmin" else _min_identity(dtype)
-                    states[spec.output_col] = (
-                        np.pad(values, (0, size - old), constant_values=identity),
-                        np.pad(positions, (0, size - old), constant_values=-1),
-                        np.pad(has, (0, size - old), constant_values=False),
-                    )
-            return True
-
-        phys_len = len(self.table._valid_rows)
-        chunk_size = self._chunk_size()
-        value_cols = sorted({s.input_col for s in specs if s.input_col is not None})
-        logical_seen = 0  # running count of live rows, for argmin/argmax positions
-        for start in range(0, phys_len, chunk_size):
-            stop = min(start + chunk_size, phys_len)
-            valid = np.asarray(self.table._valid_rows[start:stop], dtype=bool)
-            if need_positions:
-                logical_chunk = logical_seen + np.cumsum(valid, dtype=np.int64) - 1
-                logical_seen += int(np.count_nonzero(valid))
-            if not np.any(valid):
-                continue
-            raw_keys = self._read_key_chunk(key_name, start, stop)
-            live_mask = valid.copy()
-            if self.dropna:
-                live_mask &= ~self._null_mask(key_name, raw_keys, is_key=True)
-            if not np.any(live_mask):
-                continue
-            keys = np.asarray(raw_keys[live_mask])
-            if keys.dtype.kind == "b":
-                keys = keys.astype(np.int8, copy=False)
-            elif key_is_integral_float:
-                # Non-finite keys (NaN/inf, e.g. a retained NaN group when
-                # dropna=False) and fractional keys both make the dense integer
-                # mapping invalid; defer to the generic/hash fallback.
-                if not np.all(np.isfinite(keys)):
-                    return None
-                keys_int = keys.astype(np.int64)
-                if not np.array_equal(keys_int, keys):
-                    return None
-                keys = keys_int
-            if len(keys) == 0:
-                continue
-            min_key = int(np.min(keys))
-            if min_key < 0:
-                return None
-            max_key = int(np.max(keys))
-            if not ensure_size(max_key + 1):
-                return None
-            present[keys] = True
-            value_chunks = {
-                name: np.asarray(self.table._cols[name][start:stop])[live_mask] for name in value_cols
-            }
-            # Gathered by the same live_mask as the values, so a validity flag
-            # stays beside the row it belongs to.
-            valid_chunks = {
-                name: valid_slice[live_mask]
-                for name in value_cols
-                if (valid_slice := self._valid_chunk(name, start, stop)) is not None
-            }
-            row_positions = logical_chunk[live_mask] if need_positions else None
-
-            for spec in specs:
-                if spec.op == "size":
-                    states[spec.output_col] += np.bincount(keys, minlength=len(present)).astype(np.int64)
-                    continue
-                assert spec.input_col is not None
-                values = value_chunks[spec.input_col]
-                non_null = ~self._null_mask(
-                    spec.input_col,
-                    values,
-                    is_key=False,
-                    valid=valid_chunks.get(spec.input_col),
-                )
-                if spec.op == "count":
-                    states[spec.output_col] += np.bincount(
-                        keys, weights=non_null.astype(np.int64), minlength=len(present)
-                    ).astype(np.int64)
-                elif spec.op == "sum":
-                    sums, counts = states[spec.output_col]
-                    if values.dtype.kind in "biu":
-                        np.add.at(sums, keys[non_null], values[non_null].astype(np.int64, copy=False))
-                    else:
-                        sums += np.bincount(
-                            keys, weights=np.where(non_null, values, 0), minlength=len(present)
-                        ).astype(sums.dtype, copy=False)
-                    counts += np.bincount(
-                        keys, weights=non_null.astype(np.int64), minlength=len(present)
-                    ).astype(np.int64)
-                elif spec.op == "mean":
-                    sums, counts = states[spec.output_col]
-                    sums += np.bincount(keys, weights=np.where(non_null, values, 0), minlength=len(present))
-                    counts += np.bincount(
-                        keys, weights=non_null.astype(np.int64), minlength=len(present)
-                    ).astype(np.int64)
-                elif spec.op in {"min", "max"}:
-                    values_state, has_state = states[spec.output_col]
-                    if spec.op == "min":
-                        np.minimum.at(values_state, keys[non_null], values[non_null])
-                    else:
-                        np.maximum.at(values_state, keys[non_null], values[non_null])
-                    has_state[keys[non_null]] = True
-                elif spec.op in {"argmin", "argmax"}:
-                    best_state, pos_state, has_state = states[spec.output_col]
-                    nstates = len(present)
-                    k_nn = keys[non_null]
-                    v_nn = values[non_null]
-                    p_nn = row_positions[non_null]
-                    # This chunk's per-group extreme and the first position attaining it.
-                    if spec.op == "argmin":
-                        chunk_best = np.full(
-                            nstates, _max_identity(best_state.dtype), dtype=best_state.dtype
-                        )
-                        np.minimum.at(chunk_best, k_nn, v_nn)
-                    else:
-                        chunk_best = np.full(
-                            nstates, _min_identity(best_state.dtype), dtype=best_state.dtype
-                        )
-                        np.maximum.at(chunk_best, k_nn, v_nn)
-                    chunk_has = np.zeros(nstates, dtype=bool)
-                    chunk_has[k_nn] = True
-                    attains = v_nn == chunk_best[k_nn]
-                    chunk_pos = np.full(nstates, np.iinfo(np.int64).max, dtype=np.int64)
-                    np.minimum.at(chunk_pos, k_nn[attains], p_nn[attains])
-                    # Merge: a strictly better value replaces the position; an equal
-                    # value keeps the earlier (lower) position, so ties keep the first row.
-                    if spec.op == "argmin":
-                        better = chunk_has & (~has_state | (chunk_best < best_state))
-                    else:
-                        better = chunk_has & (~has_state | (chunk_best > best_state))
-                    best_state[better] = chunk_best[better]
-                    pos_state[better] = chunk_pos[better]
-                    has_state |= chunk_has
-
-        # np.nonzero gives ascending integer-key order.  When sorting is
-        # requested (sort=True, or sort=None since the dict lexsort is cheap)
-        # dictionary keys are reordered by decoded string; otherwise they stay in
-        # first-appearance (code-assignment) order.
-        group_codes = np.nonzero(present)[0]
-        if key_is_dict and self._resolve_sort(cheap=True):
-            group_codes = self._sort_dict_group_codes(key_name, group_codes)
-        if key_is_dict:
-            key_values = self.table._cols[key_name].decode_batch(group_codes)
-        elif key_is_integral_float:
-            key_values = [float(code) for code in group_codes]
-        else:
-            key_values = [_python_scalar(code) for code in group_codes]
-        rows = []
-        for code, key_value in zip(group_codes, key_values, strict=True):
-            row = {key_name: key_value}
-            for spec in specs:
-                state = states[spec.output_col]
-                if spec.op == "mean":
-                    sums, counts = state
-                    row[spec.output_col] = (
-                        math.nan if counts[code] == 0 else float(sums[code]) / int(counts[code])
-                    )
-                elif spec.op == "sum":
-                    sums, counts = state
-                    row[spec.output_col] = (
-                        _python_scalar(sums[code])
-                        if counts[code] > 0
-                        else _null_output_value(self._result_spec_for_agg(spec))
-                    )
-                elif spec.op in {"min", "max"}:
-                    values_state, has_state = state
-                    row[spec.output_col] = (
-                        _python_scalar(values_state[code])
-                        if has_state[code]
-                        else _null_output_value(self._result_spec_for_agg(spec))
-                    )
-                elif spec.op in {"argmin", "argmax"}:
-                    _best_state, pos_state, has_state = state
-                    row[spec.output_col] = (
-                        int(pos_state[code])
-                        if has_state[code]
-                        else _null_output_value(self._result_spec_for_agg(spec))
-                    )
-                else:
-                    row[spec.output_col] = _python_scalar(state[code])
-            rows.append(row)
-        return self._build_result(rows, specs)
-
-    def _chunk_size(self) -> int:
-        if self.chunk_size is not None:
-            if self.chunk_size <= 0:
-                raise ValueError("chunk_size must be positive")
-            return int(self.chunk_size)
-        target = 1 << 20
-        chunks = getattr(self.table._valid_rows, "chunks", None)
-        if not chunks:
-            return target
-        base = max(int(chunks[0]), 1)
-        if base >= target:
-            return base
-        # Batching the loop at the raw validity chunk shape can be pathological
-        # (in-memory tables created small and grown by resize keep their tiny
-        # initial chunk shape, e.g. 64 rows), and even 64 Ki-row batches leave
-        # the per-batch Python bookkeeping (group display/merge) visible for
-        # multi-key groupbys.  Scale up to ~1 Mi rows while staying
-        # chunk-aligned; per-column batch memory stays modest (8 MB per int64
-        # column).
-        return base * -(-target // base)
-
-    def _mask_null_columns(self, specs: list[_AggSpec]) -> list[str]:
-        """The key and value columns in play that have a validity sidecar.
-
-        Non-empty means this aggregation has to take the generic chunked path;
-        see :meth:`_try_fast_paths`.  Only mask-storage columns are probed, and
-        only those the schema names -- an absent sidecar is the common case and
-        means the column has never held a null.
-        """
-        names = [*self.keys, *(s.input_col for s in specs if s.input_col is not None)]
-        candidates = set(self.table._null_mask_names)
-        return [
-            name
-            for name in dict.fromkeys(names)
-            if name in candidates and self.table._null_mask(name) is not None
-        ]
-
-    def _valid_chunk(self, name: str, start: int, stop: int) -> np.ndarray | None:
-        """Physical validity for rows ``[start, stop)`` of *name*, or ``None``.
-
-        ``None`` is the answer for every column whose nulls travel in band with
-        its values, and equally for a mask-storage column that has never held a
-        null -- both mean "nothing here to look up on the side".  Groupby reads
-        physical windows throughout, so the sidecar slices straight across.
-        """
-        mask = self.table._null_mask(name)
-        return None if mask is None else np.asarray(mask[start:stop], dtype=bool)
-
-    def _read_key_chunk(self, name: str, start: int, stop: int) -> np.ndarray:
-        chunk = self._read_raw_key_chunk(name, start, stop)
-        valid = self._valid_chunk(name, start, stop)
-        if valid is None:
-            return chunk
-        if getattr(chunk, "dtype", None) is not None and chunk.dtype.kind == "f":
-            # A float *key* keeps NaN-as-missing so dropna stays predictable,
-            # as it does for a sentinel column -- see _null_mask.  Folding it in
-            # here puts NaN keys in the same group as the nulls rather than
-            # leaving _null_mask to re-derive it from recoded values it can no
-            # longer see.
-            valid = valid & ~np.isnan(chunk)
-        return _coded_chunk_with_nulls(chunk, valid)
-
-    def _read_raw_key_chunk(self, name: str, start: int, stop: int) -> np.ndarray:
-        col_info = self.table._schema.columns_by_name[name]
-        if self.table._is_dictionary_column(col_info):
-            return np.asarray(self.table._cols[name].codes[start:stop], dtype=np.int32)
-        if self.table._is_utf8_column(col_info):
-            # Factorize the chunk from its raw offsets/bytes buffers: no row
-            # is decoded, only the distinct values (codes flow through the
-            # rest of the pipeline).  The factorizer is shared across chunks
-            # so values seen before are hash-matched instead of re-sorted.
-            # UTF8Array is sized to the logical row count, not the physical
-            # valid_rows capacity, so a chunk boundary can run past its end;
-            # rows beyond it are never live (the row can't have been written
-            # without this column), so the padding code is never read live.
-            col = self.table._cols[name]
-            fact = self._utf8_factorizers.get(name)
-            if fact is None:
-                fact = self._utf8_factorizers[name] = col.factorizer()
-            n = len(col)
-            codes = fact.codes_for_span(start, min(stop, n)) if start < n else np.empty(0, dtype=np.int64)
-            uniques = fact.uniques()
-            # Rank-normalize so this chunk keeps the np.unique contract the
-            # pipeline expects (uniques ascending, codes = string ranks).
-            order = np.argsort(uniques, kind="stable")
-            rank = np.empty(len(order), dtype=np.int64)
-            rank[order] = np.arange(len(order))
-            codes = rank[codes] if len(order) else codes
-            if stop > n:
-                codes = np.concatenate([codes, np.zeros(stop - max(start, n), dtype=np.int64)])
-            return _CodedKeyChunk(codes, uniques[order])
-        return np.asarray(self.table._cols[name][start:stop])
-
-    def _factorize_keys(
-        self, keys_live: list[np.ndarray]
-    ) -> tuple[np.ndarray | list[np.ndarray], np.ndarray]:
-        if len(keys_live) == 1:
-            arr = keys_live[0]
-            if isinstance(arr, _CodedKeyChunk):
-                # The chunk is already factorized to dense string-rank codes;
-                # dedupe them with an O(n) bincount instead of a sort.  The
-                # np.unique contract — uniques ascending by string — holds
-                # because the codes are ranks into the sorted uniques.
-                present = np.bincount(arr.codes, minlength=len(arr.uniques)) > 0
-                remap = np.cumsum(present) - 1
-                return arr.uniques[present], remap[arr.codes]
-            if arr.dtype.kind in ("U", "S") and arr.dtype.itemsize % 4 == 0 and arr.dtype.itemsize:
-                return _factorize_fixed_width_str(arr)
-            unique, inverse = np.unique(arr, return_inverse=True)
-            return unique, inverse
-
-        # utf8 key chunks pack as their int64 codes (codes are string-rank
-        # within the chunk, so the packed sort order matches the string sort
-        # order); the codes in the deduped rows are mapped back to strings
-        # below, into object fields (StringDType cannot be a structured-array
-        # field).
-        pack_arrs = [arr.codes if isinstance(arr, _CodedKeyChunk) else arr for arr in keys_live]
-        composite = self._composite_int_factorize(pack_arrs)
-        if composite is not None:
-            unique_fields, inverse = composite
-        else:
-            dtype = [(f"k{i}", arr.dtype) for i, arr in enumerate(pack_arrs)]
-            packed = np.empty(len(pack_arrs[0]), dtype=dtype)
-            for i, arr in enumerate(pack_arrs):
-                packed[f"k{i}"] = arr
-            packed_unique, inverse = np.unique(packed, return_inverse=True)
-            unique_fields = [packed_unique[f"k{i}"] for i in range(len(pack_arrs))]
-        out_dtype = [
-            (f"k{i}", object if isinstance(arr, _CodedKeyChunk) else pack_arrs[i].dtype)
-            for i, arr in enumerate(keys_live)
-        ]
-        unique = np.empty(len(unique_fields[0]), dtype=out_dtype)
-        for i, arr in enumerate(keys_live):
-            field = unique_fields[i]
-            unique[f"k{i}"] = arr.uniques[field] if isinstance(arr, _CodedKeyChunk) else field
-        return unique, inverse
-
-    @staticmethod
-    def _composite_int_factorize(
-        pack_arrs: list[np.ndarray],
-    ) -> tuple[list[np.ndarray], np.ndarray] | None:
-        """Dedup rows of all-integer key columns via one combined int64 key.
-
-        ``np.unique`` over a structured dtype compares rows field-by-field
-        through void comparisons and is ~an order of magnitude slower than
-        over a plain int64 array, so when every key column is integral and
-        the product of the per-column value ranges fits int64, combine the
-        columns into a single integer (Horner over the zero-based fields —
-        the combined sort order equals the structured lexicographic order)
-        and dedup that.  Returns ``(per-field unique values, inverse)``, or
-        ``None`` when the keys don't fit this scheme.
-        """
-        if not all(arr.dtype.kind in "biu" for arr in pack_arrs):
-            return None
-        if len(pack_arrs[0]) == 0:
-            return None
-        mins = [int(arr.min()) for arr in pack_arrs]
-        spans = [int(arr.max()) - mn + 1 for arr, mn in zip(pack_arrs, mins, strict=True)]
-        if math.prod(spans) >= 1 << 62:
-            return None
-        combined = np.zeros(len(pack_arrs[0]), dtype=np.int64)
-        for arr, mn, span in zip(pack_arrs, mins, spans, strict=True):
-            if arr.dtype.kind == "u":
-                # Zero-base within the unsigned dtype first: the raw values may
-                # not fit int64, but value - min always fits (span is checked).
-                zero_based = (arr - arr.dtype.type(mn)).astype(np.int64, copy=False)
-            else:
-                zero_based = arr.astype(np.int64, copy=False) - mn
-            combined *= span
-            combined += zero_based
-        unique_c, inverse = np.unique(combined, return_inverse=True)
-        unique_fields: list[np.ndarray] = [None] * len(pack_arrs)  # type: ignore[list-item]
-        rem = unique_c
-        for i in range(len(pack_arrs) - 1, -1, -1):
-            unique_fields[i] = (rem % spans[i] + mins[i]).astype(pack_arrs[i].dtype)
-            rem = rem // spans[i]
-        return unique_fields, inverse
-
-    def _resolve_sort(self, *, cheap: bool) -> bool:
-        """Resolve the tri-state ``self.sort`` request for the current path.
-
-        ``cheap`` is declared by the call site: ``True`` for vectorized/free
-        ordering (``np.nonzero`` ascending or the vectorized
-        :meth:`_sort_dict_group_codes` lexsort), ``False`` for a Python
-        ``list.sort`` over all groups.  ``None`` (auto) sorts only cheap paths.
-        """
-        return _resolve_sort(self.sort, cheap=cheap)
-
-    def _sort_dict_group_codes(self, key_name: str, group_codes: np.ndarray) -> np.ndarray:
-        """Reorder dictionary *group_codes* so groups come out sorted by string.
-
-        Vectorized: the dictionary store holds only the unique category values
-        (cardinality ``D``, not the ``N`` rows), so decompressing it whole into a
-        NumPy array and ``np.lexsort``-ing the present codes is cheap — far
-        cheaper than a Python ``sorted`` with a per-code ``decode`` call.  Null
-        groups (``null_code``) sort first, matching ``_sortable_key_part``'s
-        ordering of ``None`` before real values.
-        """
-        col = self.table._cols[key_name]
-        null_code = int(col._spec.null_code)
-        all_strings = np.asarray(col._dict_store[:])  # D unique values, no nulls
-        is_non_null = group_codes != null_code
-        decoded = np.empty(len(group_codes), dtype=all_strings.dtype if all_strings.size else "<U1")
-        # Null groups keep a placeholder; the primary lexsort key sorts them
-        # first regardless, so their string value is never compared.
-        decoded[is_non_null] = all_strings[group_codes[is_non_null]]
-        decoded[~is_non_null] = ""
-        order = np.lexsort((decoded, is_non_null.astype(np.int8)))
-        return group_codes[order]
-
-    def _display_keys(self, unique_keys: np.ndarray | list[np.ndarray]) -> list[tuple[Any, ...]]:
-        if len(self.keys) == 1:
-            name = self.keys[0]
-            col_info = self.table._schema.columns_by_name[name]
-            unique_arr = np.asarray(unique_keys)
-            if self.table._is_dictionary_column(col_info):
-                decoded = self.table._cols[name].decode_batch(unique_arr)
-                return [(value,) for value in decoded]
-            return [(_python_scalar(value),) for value in unique_arr]
-
-        result = []
-        assert isinstance(unique_keys, np.ndarray)
-        for row in unique_keys:
-            vals = []
-            for i, name in enumerate(self.keys):
-                value = row[f"k{i}"]
-                col_info = self.table._schema.columns_by_name[name]
-                if self.table._is_dictionary_column(col_info):
-                    vals.append(self.table._cols[name].decode(int(value)))
-                else:
-                    vals.append(_python_scalar(value))
-            result.append(tuple(vals))
-        return result
-
-    def _normalized_keys(self, display_keys: list[tuple[Any, ...]]) -> list[Any]:
-        normalized = []
-        for key in display_keys:
-            norm = tuple(_normalize_key_part(v) for v in key)
-            normalized.append(norm[0] if len(norm) == 1 else norm)
-        return normalized
-
-    def _compute_partials(
-        self,
-        specs: list[_AggSpec],
-        unique_keys: np.ndarray | list[np.ndarray],
-        inverse: np.ndarray,
-        value_chunks: dict[str, np.ndarray],
-        row_positions: np.ndarray,
-        valid_chunks: dict[str, np.ndarray] | None = None,
-    ) -> dict[str, Any]:
-        n_groups = len(unique_keys)
-        partials: dict[str, Any] = {}
-        for spec in specs:
-            if spec.op == "size":
-                partials[spec.output_col] = np.bincount(inverse, minlength=n_groups).astype(np.int64)
-                continue
-
-            assert spec.input_col is not None
-            values = value_chunks[spec.input_col]
-            non_null = ~self._null_mask(
-                spec.input_col,
-                values,
-                is_key=False,
-                valid=None if valid_chunks is None else valid_chunks.get(spec.input_col),
-            )
-
-            if spec.op == "count":
-                partials[spec.output_col] = np.bincount(
-                    inverse, weights=non_null.astype(np.int64), minlength=n_groups
-                ).astype(np.int64)
-            elif spec.op in {"sum", "mean"}:
-                counts = np.bincount(inverse, weights=non_null.astype(np.int64), minlength=n_groups).astype(
-                    np.int64
-                )
-                if spec.op == "sum" and values.dtype.kind in "biu":
-                    sums = np.zeros(n_groups, dtype=np.int64)
-                    np.add.at(sums, inverse[non_null], values[non_null].astype(np.int64, copy=False))
-                else:
-                    weights = np.where(non_null, values, 0)
-                    sums = np.bincount(inverse, weights=weights, minlength=n_groups)
-                partials[spec.output_col] = (sums, counts)
-            elif spec.op in {"min", "max"}:
-                partials[spec.output_col] = self._minmax_partials(
-                    spec.op, inverse, values, non_null, n_groups
-                )
-            elif spec.op in {"argmin", "argmax"}:
-                partials[spec.output_col] = self._argminmax_partials(
-                    spec.op, inverse, values, non_null, row_positions, n_groups
-                )
-            elif spec.op == "udf":
-                partials[spec.output_col] = self._udf_value_partials(inverse, values, non_null, n_groups)
-        return partials
-
-    def _udf_value_partials(
-        self, inverse: np.ndarray, values: np.ndarray, non_null: np.ndarray, n_groups: int
-    ) -> list[np.ndarray]:
-        """Split this chunk's non-null values by group, for UDF aggregations.
-
-        Unlike the built-in ops, an arbitrary Python callable cannot be
-        incrementally merged across chunks, so each chunk instead contributes
-        its raw per-group values; :meth:`_merge_partials` collects these into
-        a growing list per group, and :meth:`_final_rows` concatenates and
-        calls the UDF once, after all chunks have been read.
-        """
-        groups = inverse[non_null]
-        vals = values[non_null]
-        order = np.argsort(groups, kind="stable")
-        sorted_groups = groups[order]
-        sorted_vals = vals[order]
-        boundaries = np.searchsorted(sorted_groups, np.arange(n_groups + 1))
-        return [sorted_vals[boundaries[g] : boundaries[g + 1]] for g in range(n_groups)]
-
-    def _minmax_partials(
-        self, op: AggName, inverse: np.ndarray, values: np.ndarray, non_null: np.ndarray, n_groups: int
-    ) -> tuple[np.ndarray, np.ndarray]:
-        if values.dtype.kind in "biufcmM":
-            if op == "min":
-                identity = _max_identity(values.dtype)
-                out = np.full(n_groups, identity, dtype=values.dtype)
-                np.minimum.at(out, inverse[non_null], values[non_null])
-            else:
-                identity = _min_identity(values.dtype)
-                out = np.full(n_groups, identity, dtype=values.dtype)
-                np.maximum.at(out, inverse[non_null], values[non_null])
-        else:
-            out = np.empty(n_groups, dtype=values.dtype)
-            has = np.zeros(n_groups, dtype=bool)
-            for group, value, ok in zip(inverse, values, non_null, strict=True):
-                if not ok:
-                    continue
-                if not has[group] or (value < out[group] if op == "min" else value > out[group]):
-                    out[group] = value
-                    has[group] = True
-            return out, has
-        has_value = np.bincount(inverse, weights=non_null.astype(np.int64), minlength=n_groups) > 0
-        return out, has_value
-
-    def _argminmax_partials(
-        self,
-        op: AggName,
-        inverse: np.ndarray,
-        values: np.ndarray,
-        non_null: np.ndarray,
-        row_positions: np.ndarray,
-        n_groups: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        # Reduce the per-group extreme value with the (vectorized) min/max path,
-        # then pick the *first* row position that attains it — vectorized, instead
-        # of the former per-row Python loop (~30x faster on millions of rows).
-        mm_op = "min" if op == "argmin" else "max"
-        best_values, has_value = self._minmax_partials(mm_op, inverse, values, non_null, n_groups)
-        best_positions = np.full(n_groups, -1, dtype=np.int64)
-        # Rows in a value-bearing group whose value equals their group's extreme.
-        # On ties np.minimum.at keeps the smallest position, matching "first row".
-        attains = non_null & has_value[inverse] & (values == best_values[inverse])
-        if np.any(attains):
-            int_max = np.iinfo(np.int64).max
-            pos_best = np.full(n_groups, int_max, dtype=np.int64)
-            np.minimum.at(pos_best, inverse[attains], np.asarray(row_positions)[attains])
-            best_positions = np.where(pos_best != int_max, pos_best, -1)
-        return best_values, best_positions, has_value
-
-    def _merge_partials(  # noqa: C901
-        self,
-        acc: dict[Any, dict[str, _AggState]],
-        key_values: dict[Any, tuple[Any, ...]],
-        normalized_keys: list[Any],
-        display_keys: list[tuple[Any, ...]],
-        partials: dict[str, Any],
-        specs: list[_AggSpec],
-    ) -> None:
-        for i, norm_key in enumerate(normalized_keys):
-            states = acc.setdefault(norm_key, {})
-            key_values.setdefault(norm_key, display_keys[i])
-            for spec in specs:
-                state = states.setdefault(spec.output_col, _AggState(spec.op))
-                partial = partials[spec.output_col]
-                if spec.op in {"size", "count"}:
-                    state.value = (0 if state.value is None else state.value) + int(partial[i])
-                elif spec.op == "sum":
-                    sums, counts = partial
-                    if counts[i] > 0:
-                        state.value = (0 if state.value is None else state.value) + _python_scalar(sums[i])
-                        state.count += int(counts[i])
-                elif spec.op == "mean":
-                    sums, counts = partial
-                    if counts[i] > 0:
-                        state.value = (0.0 if state.value is None else state.value) + float(sums[i])
-                        state.count += int(counts[i])
-                elif spec.op in {"min", "max"}:
-                    values, has_value = partial
-                    if has_value[i]:
-                        value = _python_scalar(values[i])
-                        if (
-                            state.count == 0
-                            or (spec.op == "min" and value < state.value)
-                            or (spec.op == "max" and value > state.value)
-                        ):
-                            state.value = value
-                        state.count += 1
-                elif spec.op in {"argmin", "argmax"}:
-                    values, positions, has_value = partial
-                    if has_value[i]:
-                        value = _python_scalar(values[i])
-                        if (
-                            state.count == 0
-                            or (spec.op == "argmin" and value < state.value[0])
-                            or (spec.op == "argmax" and value > state.value[0])
-                        ):
-                            state.value = (value, int(positions[i]))
-                        state.count += 1
-                elif spec.op == "udf":
-                    chunk_values = partial[i]
-                    if state.value is None:
-                        state.value = []
-                    if len(chunk_values):
-                        state.value.append(chunk_values)
-
-    def _final_rows(  # noqa: C901
-        self,
-        acc: dict[Any, dict[str, _AggState]],
-        key_values: dict[Any, tuple[Any, ...]],
-        specs: list[_AggSpec],
-    ) -> list[dict[str, Any]]:
-        # This path handles keys that miss the vectorized fast paths (fixed-width
-        # strings, multi-key, exotic dtypes); ordering is a Python list.sort over
-        # all groups, so it only runs when requested.  list(acc) is deterministic
-        # first-appearance order (sort=False, or sort=None since this path is not
-        # cheap to sort).
-        keys = list(acc)
-        if self._resolve_sort(cheap=False):
-            keys.sort(key=lambda k: tuple(_sortable_key_part(v) for v in key_values[k]))
-
-        # Sentinel marking a UDF aggregation group with no real result yet --
-        # either it had zero non-null input values (the UDF was never
-        # called), or the UDF itself returned None to signal a null result.
-        # Both cases are excluded from dtype inference and patched to the
-        # output dtype's null value once it is known, below.
-        _empty_udf_group = object()
-
-        udf_results: dict[str, list] = {spec.output_col: [] for spec in specs if spec.op == "udf"}
-        rows = []
-        for norm_key in keys:
-            row = dict(zip(self.keys, key_values[norm_key], strict=True))
-            states = acc[norm_key]
-            for spec in specs:
-                state = states[spec.output_col]
-                if spec.op == "mean":
-                    row[spec.output_col] = math.nan if state.count == 0 else state.value / state.count
-                elif spec.op == "udf":
-                    chunks = state.value
-                    if not chunks:
-                        # No non-null values for this group/column; matches
-                        # the sum/min/max convention of a null result rather
-                        # than calling the UDF with an empty array.
-                        row[spec.output_col] = _empty_udf_group
-                    else:
-                        group_values = np.concatenate(chunks)
-                        # A compatibility source-authored UDF is a DSLKernel
-                        # instance whose __call__ expects the array-kernel
-                        # calling convention (inputs_tuple, output, offset),
-                        # not this "one array in, one scalar out" aggregation
-                        # convention -- call the wrapped plain function instead.
-                        udf_callable = spec.udf.func if isinstance(spec.udf, DSLKernel) else spec.udf
-                        try:
-                            result = _python_scalar(udf_callable(group_values))
-                        except Exception as exc:
-                            raise RuntimeError(
-                                f"UDF aggregation {spec.output_col!r} raised for group "
-                                f"{key_values[norm_key]!r}: {exc}"
-                            ) from exc
-                        if result is None:
-                            # The UDF itself signaled a null result; treat it
-                            # like an empty group rather than feeding None
-                            # into dtype inference (which would otherwise see
-                            # it as a genuinely inconsistent result type).
-                            row[spec.output_col] = _empty_udf_group
-                        else:
-                            row[spec.output_col] = result
-                            udf_results[spec.output_col].append(result)
-                elif spec.op in {"sum", "min", "max", "argmin", "argmax"} and state.count == 0:
-                    row[spec.output_col] = _null_output_value(self._result_spec_for_agg(spec))
-                elif spec.op in {"argmin", "argmax"}:
-                    row[spec.output_col] = state.value[1]
-                else:
-                    row[spec.output_col] = 0 if state.value is None else state.value
-            rows.append(row)
-        for spec in specs:
-            if spec.op != "udf":
-                continue
-            if spec.explicit_dtype is None:
-                spec.explicit_dtype = self._infer_udf_spec(udf_results[spec.output_col], spec.output_col)
-            null_value = _null_output_value(spec.explicit_dtype)
-            for row in rows:
-                if row[spec.output_col] is _empty_udf_group:
-                    row[spec.output_col] = null_value
-        return rows
+        null = _null_output_value(spec.explicit_dtype)
+        return [v if v is not None else null for v in results]
 
     @staticmethod
     def _infer_udf_spec(results: list, name: str) -> SchemaSpec:
@@ -2208,7 +540,7 @@ class CTableGroupBy:
             f"g.agg({name}=(col, fn, blosc2.string(max_length=32)))."
         )
 
-    def _build_result(self, rows: list[dict[str, Any]], specs: list[_AggSpec]):
+    def _build_result(self, result, specs: list[_AggSpec], urlpath):
         from blosc2.ctable import CTable
 
         columns = self.keys + [spec.output_col for spec in specs]
@@ -2227,10 +559,15 @@ class CTableGroupBy:
             alias = alias_by_name[name]
             fields.append((alias, _python_type_for_spec(schema_specs[name]), b2_field(schema_specs[name])))
         row_type = dataclasses.make_dataclass("CTableGroupByRow", fields)
-        data = {alias_by_name[name]: [row[name] for row in rows] for name in columns}
-        urlpath = getattr(self, "_result_urlpath", None)
+        data = {alias_by_name[name]: result[name] for name in columns}
         kwargs = {"urlpath": str(urlpath), "mode": "w"} if urlpath is not None else {}
-        out = CTable(row_type, new_data=data, expected_size=max(len(rows), 1), validate=False, **kwargs)
+        out = CTable(
+            row_type,
+            new_data=data,
+            expected_size=max(len(data[alias_by_name[self.keys[0]]]), 1),
+            validate=False,
+            **kwargs,
+        )
         for name in columns:
             alias = alias_by_name[name]
             if alias != name:
@@ -2269,7 +606,7 @@ class CTableGroupBy:
         if spec.op == "mean":
             return float64()
         if spec.op == "udf":
-            # _final_rows() always sets this (inferred, unless the user gave
+            # _apply_udf() always sets this (inferred, unless the user gave
             # an explicit dtype) before _build_result() reads it.
             assert spec.explicit_dtype is not None
             return spec.explicit_dtype
@@ -2284,96 +621,6 @@ class CTableGroupBy:
             if dtype is not None and dtype.kind == "f":
                 return float64()
         return copy.deepcopy(input_spec)
-
-    def _null_mask(
-        self, name: str, values: np.ndarray, *, is_key: bool, valid: np.ndarray | None = None
-    ) -> np.ndarray:
-        """True where this chunk of *name* is null, one flag per row.
-
-        *values* is the chunk the caller already read, which is enough for the
-        in-band kinds.  A mask-storage column's nullity is not in its values at
-        all, so it arrives separately: as *valid* for a value column, or already
-        folded into a reserved code for a key column (:meth:`_read_key_chunk`).
-        """
-        col_info = self.table._schema.columns_by_name[name]
-        spec = col_info.spec
-        null_value = getattr(spec, "null_value", None)
-        if valid is not None:
-            # The fill under a null must not be tested as a value: a 0 fill
-            # would look non-null and a NaN one doubly null.  The sidecar is the
-            # whole answer here, and for a *value* column that includes leaving
-            # a genuine NaN alone -- in a mask column NaN is a value.
-            return ~np.asarray(valid, dtype=bool)
-        if isinstance(values, _CodedKeyChunk):
-            if values.null_code >= 0:
-                return values.codes == values.null_code
-            if null_value is None:
-                return np.zeros(len(values), dtype=bool)
-            return values.codes == values.code_of(null_value)
-        if isinstance(spec, DictionarySpec):
-            mask = values == np.int32(spec.null_code)
-            return mask if is_key or getattr(spec, "nullable", False) else np.zeros(len(values), dtype=bool)
-        mask = np.zeros(len(values), dtype=bool)
-        # For keys, treat all NaNs as missing so dropna behaves predictably.
-        # For values, only nullable NaN sentinels are skipped.
-        nan_sentinel = is_nan_sentinel(null_value)
-        if values.dtype.kind == "f" and (is_key or nan_sentinel):
-            mask |= np.isnan(values)
-        if null_value is not None and not nan_sentinel:
-            # A float key column with a non-NaN sentinel gets both tests.
-            mask |= sentinel_mask(values, null_value)
-        return mask
-
-
-_HASH_MIX = np.uint64(0x9E3779B97F4A7C15)
-
-
-def _factorize_fixed_width_str(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Exact ``np.unique(arr, return_inverse=True)`` for fixed-width string
-    keys, ~2x faster.
-
-    Argsorting N strings is the string-key groupby bottleneck (a ``U8`` key
-    compares 32 bytes of UTF-32 per element), so instead: hash each row's raw
-    bytes into one uint64, factorize the *integers*, and recover the string
-    for each group from one representative row.  A vectorized verify pass
-    keeps it exact — on a hash collision (different strings, same hash) fall
-    back to plain ``np.unique``.  Output contract (uniques sorted ascending,
-    inverse indices into them) is identical to ``np.unique``, so callers
-    cannot tell the difference.
-
-    ponytail: per-chunk cost is now the int64 unique-argsort; a cross-chunk
-    vocabulary cache (searchsorted against known hashes) could roughly halve
-    it again if string-key groupby speed ever matters more.
-    """
-    words = arr.view(np.uint32).reshape(len(arr), arr.dtype.itemsize // 4)
-    h = words[:, 0].astype(np.uint64)
-    for i in range(1, words.shape[1]):
-        h = (h * _HASH_MIX) ^ words[:, i]
-    hash_uniques, inverse = np.unique(h, return_inverse=True)
-    representative = np.empty(len(hash_uniques), dtype=np.int64)
-    representative[inverse] = np.arange(len(arr))  # any row of the group will do
-    reps = arr[representative]
-    if not (arr == reps[inverse]).all():
-        return np.unique(arr, return_inverse=True)  # collision: exact fallback
-    # np.unique contract: uniques ascending by *string*, not by hash.
-    order = np.argsort(reps, kind="stable")
-    rank = np.empty(len(order), dtype=inverse.dtype)
-    rank[order] = np.arange(len(order), dtype=inverse.dtype)
-    return reps[order], rank[inverse]
-
-
-def _normalize_key_part(value: Any) -> Any:
-    if isinstance(value, float) and math.isnan(value):
-        return _NAN_KEY
-    return value
-
-
-def _sortable_key_part(value: Any) -> tuple[int, Any]:
-    if value is None:
-        return (0, "")
-    if isinstance(value, float) and math.isnan(value):
-        return (0, "")
-    return (1, value)
 
 
 def _python_scalar(value: Any) -> Any:
@@ -2400,34 +647,13 @@ def _python_type_for_spec(spec: SchemaSpec):
     return getattr(spec, "python_type", object)
 
 
-def _max_identity(dtype: np.dtype):
-    dtype = np.dtype(dtype)
-    if dtype.kind == "b":
-        # bool needs its own case: np.full(n, None, dtype=bool) is *False*, so a
-        # min accumulator seeded with it can never rise above False and every
-        # all-True group reduced to False.  (Storage-independent -- reachable
-        # with any plain bool column on the generic chunked path.)
-        return True
-    if dtype.kind in "iu":
-        return np.iinfo(dtype).max
-    if dtype.kind == "f":
-        return np.inf
-    if dtype.kind in "mM":
-        return np.iinfo(np.int64).max
-    return None
-
-
-def _min_identity(dtype: np.dtype):
-    dtype = np.dtype(dtype)
-    if dtype.kind == "b":
-        return False  # see _max_identity
-    if dtype.kind in "iu":
-        return np.iinfo(dtype).min
-    if dtype.kind == "f":
-        return -np.inf
-    if dtype.kind in "mM":
-        return np.iinfo(np.int64).min
-    return None
+def _fill_empty(data, valid, null):
+    if valid is None or valid.all():
+        return data
+    if null is None:
+        return [value if ok else None for value, ok in zip(data, valid, strict=True)]
+    data[~valid] = null
+    return data
 
 
 def _null_output_value(spec: SchemaSpec):
@@ -2483,10 +709,7 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
     sort : bool or None, default: None
         Output group ordering.  ``True`` always sorts groups by key; ``False``
         never sorts (order is implementation dependent but deterministic for a
-        given input); ``None`` (the default) sorts only when cheap -- the
-        vectorized integer and float kernels sort (``np.argsort``), while the
-        generic Python fallback is left unsorted to avoid an O(G log G) Python
-        sort that can rival the grouping cost on high-cardinality keys.
+        given input); ``None`` (the default) sorts numeric keys.
     dropna : bool, default: True
         If true, skip NaN float keys.  If false, all NaN keys form one group.
 
@@ -2497,10 +720,8 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
 
     Notes
     -----
-    Eligible compressed uint8/uint16 keys and float64 values use a bounded
-    native sum/mean executor. It folds values in logical row order after
-    parallel reads. Small resident inputs and unsupported contracts retain
-    their existing kernels.
+    C-Blosc2 scans columns in logical row order, including across unequal
+    chunk grids. Floating-point keys group signed zeros together.
 
     Examples
     --------
@@ -2516,325 +737,69 @@ def group_reduce(keys, values=None, op: AggName = "size", *, sort: bool | None =
     if op not in {"size", "count", "sum", "mean", "min", "max"}:
         raise ValueError(f"unsupported group_reduce operation {op!r}")
 
-    if (
-        op in {"sum", "mean"}
-        and sort is not False
-        and type(keys) is blosc2.NDArray
-        and keys.ndim == 1
-        and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-        and (keys.urlpath is not None or keys.nbytes > _MAX_RESIDENT_GROUP_BYTES)
-        and type(values) is blosc2.NDArray
-        and values.shape == keys.shape
-        and values.dtype == np.dtype("float64")
-        and (native := getattr(blosc2.blosc2_ext, "_group_sum_mean", None)) is not None
-    ):
-        grouped = native(keys, values, mean=op == "mean")
-        if grouped is not None:
-            return grouped
-
-    if (
-        type(keys) is blosc2.NDArray
-        and keys.ndim == 1
-        and keys.dtype in (np.dtype("uint8"), np.dtype("uint16"))
-        and (keys.urlpath is not None or keys.nbytes > _MAX_RESIDENT_GROUP_BYTES)
-        and (
-            op == "size"
-            or (
-                op == "count"
-                and type(values) is blosc2.NDArray
-                and values.shape == keys.shape
-                and values.dtype in (np.dtype("float32"), np.dtype("float64"))
-            )
-        )
-        and (native := getattr(blosc2.blosc2_ext, "_group_counts", None)) is not None
-    ):
-        grouped = native(keys, None if op == "size" else values)
-        if grouped is not None:
-            return grouped
-
-    keys_arr = np.asarray(keys)
-    if keys_arr.ndim != 1:
-        raise ValueError("keys must be a 1-D array")
-
-    if op == "size":
-        values_arr = None
-    else:
+    keys = _group_array(keys, "keys")
+    columns = [(keys, None, None, keys.dtype.kind in "fO", None, None)]
+    if op != "size":
         if values is None:
             raise ValueError(f"values are required for group_reduce op {op!r}")
-        values_arr = np.asarray(values)
-        if values_arr.ndim != 1:
-            raise ValueError("values must be a 1-D array")
-        if len(values_arr) != len(keys_arr):
+        values = _group_array(values, "values")
+        if values.shape != keys.shape:
             raise ValueError("keys and values must have the same length")
-
-    if len(keys_arr) == 0:
-        return keys_arr.copy(), np.empty(0, dtype=_result_dtype(values_arr, op))
-
-    # The dense integer and float-hash kernels sort via vectorized np.argsort
-    # (cheap); the generic Python fallback sorts via list.sort (expensive).
-    # Resolve the tri-state per path's cost so None auto-sorts only the cheap ones.
-    fast = _try_dense_integer(keys_arr, values_arr, op, sort=_resolve_sort(sort, cheap=True))
-    if fast is not None:
-        return fast
-
-    fast = _try_float_hash(keys_arr, values_arr, op, sort=_resolve_sort(sort, cheap=True), dropna=dropna)
-    if fast is not None:
-        return fast
-
-    return _group_reduce_numpy(
-        keys_arr, values_arr, op, sort=_resolve_sort(sort, cheap=False), dropna=dropna
-    )
-
-
-def _try_dense_integer(keys: np.ndarray, values: np.ndarray | None, op: str, *, sort: bool):  # noqa: C901
-    key_dtype = np.dtype(keys.dtype)
-    if key_dtype.kind == "b":
-        keys = keys.astype(np.int8, copy=False)
-    elif key_dtype.kind not in "iu":
-        return None
-    keys = np.ascontiguousarray(keys)
-    if len(keys) == 0:
-        return None
-    if np.min(keys) < 0:
-        return None
-    max_key = int(np.max(keys))
-    if max_key + 1 > 10_000_000:
-        return None
-
-    try:
-        from blosc2 import groupby_ext
-    except ImportError:
-        return None
-
-    valid = np.ones(len(keys), dtype=bool)
-    keys_present = np.zeros(max_key + 1, dtype=bool)
-
-    if op == "size":
-        kernel = getattr(groupby_ext, "groupby_dense_int_size_checked", None)
-        if kernel is None:
-            return None
-        counts = np.zeros(max_key + 1, dtype=np.int64)
-        kernel(keys, valid, counts, keys_present, False, 0)
-        groups = np.nonzero(keys_present)[0].astype(key_dtype if key_dtype.kind != "b" else np.bool_)
-        result = counts[np.nonzero(keys_present)[0]]
-        return _maybe_sort(groups, result, sort)
-
-    assert values is not None
-    value_dtype = np.dtype(values.dtype)
-    if op == "count":
-        kernel = getattr(groupby_ext, "groupby_dense_int_count_checked", None)
-        if kernel is None:
-            return None
-        counts = np.zeros(max_key + 1, dtype=np.int64)
-        values_valid = _values_valid(values)
-        kernel(keys, valid, np.ascontiguousarray(values_valid), counts, keys_present, False, 0)
-        codes = np.nonzero(keys_present)[0]
-        return _maybe_sort(
-            codes.astype(key_dtype if key_dtype.kind != "b" else np.bool_), counts[codes], sort
-        )
-
-    if op == "mean" or value_dtype.kind == "f":
-        vals = np.ascontiguousarray(values.astype(np.float64, copy=False))
-        skip_nan = value_dtype.kind == "f"
-        if op == "sum":
-            kernel = getattr(groupby_ext, "groupby_dense_int_f64_sum_checked", None)
-            if kernel is None:
-                return None
-            sums = np.zeros(max_key + 1, dtype=np.float64)
-            present = np.zeros(max_key + 1, dtype=bool)
-            kernel(keys, vals, valid, sums, present, keys_present, False, 0, skip_nan)
-            codes = np.nonzero(keys_present)[0]
-            result = sums[codes]
-            result[~present[codes]] = np.nan
-        elif op == "mean":
-            kernel = getattr(groupby_ext, "groupby_dense_int_f64_mean_checked", None)
-            if kernel is None:
-                return None
-            sums = np.zeros(max_key + 1, dtype=np.float64)
-            counts = np.zeros(max_key + 1, dtype=np.int64)
-            kernel(keys, vals, valid, sums, counts, keys_present, False, 0, skip_nan)
-            codes = np.nonzero(keys_present)[0]
-            result = np.full(len(codes), np.nan, dtype=np.float64)
-            ok = counts[codes] > 0
-            result[ok] = sums[codes][ok] / counts[codes][ok]
-        elif op in {"min", "max"}:
-            state = np.zeros(max_key + 1, dtype=np.float64)
-            has_value = np.zeros(max_key + 1, dtype=bool)
-            kernel = getattr(groupby_ext, f"groupby_dense_int_f64_{op}_checked", None)
-            if kernel is None:
-                return None
-            kernel(keys, vals, valid, state, has_value, keys_present, False, 0, skip_nan)
-            codes = np.nonzero(keys_present)[0]
-            result = state[codes]
-            result[~has_value[codes]] = np.nan
-        else:  # pragma: no cover
-            return None
-        return _maybe_sort(codes.astype(key_dtype if key_dtype.kind != "b" else np.bool_), result, sort)
-
-    if value_dtype.kind not in "biu":
-        return None
-    vals_i64 = np.ascontiguousarray(values.astype(np.int64, copy=False))
-    state = np.zeros(max_key + 1, dtype=np.int64)
-    present = np.zeros(max_key + 1, dtype=bool)
-    kernel = getattr(groupby_ext, f"groupby_dense_int_i64_{op}_checked", None)
-    if kernel is None:
-        return None
-    kernel(keys, vals_i64, valid, state, present, keys_present, False, 0)
-    codes = np.nonzero(keys_present)[0]
-    return _maybe_sort(codes.astype(key_dtype if key_dtype.kind != "b" else np.bool_), state[codes], sort)
-
-
-def _try_float_hash(keys: np.ndarray, values: np.ndarray | None, op: str, *, sort: bool, dropna: bool):
-    key_dtype = np.dtype(keys.dtype)
-    if key_dtype.kind != "f":
-        return None
-    if values is not None and np.dtype(values.dtype).kind != "f" and op != "count":
-        return None
-    try:
-        from blosc2 import groupby_ext
-    except ImportError:
-        return None
-
-    keys_f64 = np.ascontiguousarray(keys.astype(np.float64, copy=False))
-    valid = np.ones(len(keys_f64), dtype=bool)
-    if values is None:
-        values_f64 = np.empty(len(keys_f64), dtype=np.float64)
-        values_valid = np.zeros(len(keys_f64), dtype=bool)
-        has_values = False
-    else:
-        values_f64 = np.ascontiguousarray(np.asarray(values, dtype=np.float64))
-        values_valid = np.ascontiguousarray(_values_valid(values))
-        has_values = True
-
-    kernel = getattr(groupby_ext, "groupby_hash_f64_f64", None)
-    if kernel is None:
-        return None
-    groups, row_counts, value_counts, sums, mins, maxs, has_value = kernel(
-        keys_f64, values_f64, valid, values_valid, has_values, dropna
-    )
-    groups = groups.astype(key_dtype, copy=False)
-    if op == "size":
-        result = row_counts
-    elif op == "count":
-        result = value_counts
-    elif op == "sum":
-        result = sums.copy()
-        result[~has_value] = np.nan
-    elif op == "mean":
-        result = np.full(len(groups), np.nan, dtype=np.float64)
-        ok = value_counts > 0
-        result[ok] = sums[ok] / value_counts[ok]
-    elif op == "min":
-        result = mins.copy()
-        result[~has_value] = np.nan
-    elif op == "max":
-        result = maxs.copy()
-        result[~has_value] = np.nan
-    else:  # pragma: no cover
-        return None
-    return _maybe_sort(groups, result, sort)
-
-
-def _group_reduce_numpy(  # noqa: C901
-    keys: np.ndarray, values: np.ndarray | None, op: str, *, sort: bool, dropna: bool
-):
-    acc: dict[object, list] = {}
-    display: dict[object, object] = {}
-    for i, key in enumerate(keys):
-        key_item = _python_scalar(key)
-        if isinstance(key_item, float) and math.isnan(key_item):
-            if dropna:
-                continue
-            norm_key = _NAN_KEY
+        if op == "sum" and values.dtype.kind not in "biufcO":
+            raise TypeError(f"Cannot compute {op} of {values.dtype} values")
+        if op == "mean" and values.dtype.kind == "c":
+            warnings.warn(
+                "Casting complex values to real discards the imaginary part",
+                np.exceptions.ComplexWarning,
+                stacklevel=2,
+            )
+        if (op == "mean" and values.dtype.kind not in "biufc") or (op == "sum" and values.dtype.kind == "O"):
+            raw = _NumericValues(values)
         else:
-            norm_key = key_item
-        display.setdefault(norm_key, key_item)
-        state = acc.setdefault(norm_key, [0, 0, 0.0, None, None])
-        state[0] += 1
-        if values is None:
-            continue
-        value = _python_scalar(values[i])
-        if isinstance(value, float) and math.isnan(value):
-            continue
-        state[1] += 1
-        if op in {"sum", "mean"}:
-            state[2] += value
-        elif op == "min" and (state[3] is None or value < state[3]):
-            state[3] = value
-        elif op == "max" and (state[4] is None or value > state[4]):
-            state[4] = value
-
-    order = list(acc)
-    if sort:
-        order.sort(key=lambda k: _group_reduce_sort_key(display[k]))
-    groups = np.asarray([display[k] for k in order], dtype=keys.dtype)
-    result = []
-    for k in order:
-        rows, count, total, min_value, max_value = acc[k]
-        if op == "size":
-            result.append(rows)
-        elif op == "count":
-            result.append(count)
-        elif op == "sum":
-            result.append(total if count else _null_value_for(values))
-        elif op == "mean":
-            result.append(math.nan if count == 0 else total / count)
-        elif op == "min":
-            result.append(min_value if count else _null_value_for(values))
-        elif op == "max":
-            result.append(max_value if count else _null_value_for(values))
-    return groups, np.asarray(result, dtype=_result_dtype(values, op))
+            raw = values
+        columns.append((raw, None, None, raw.dtype.kind in "fO", None, None))
+    order = False if sort is None and keys.dtype.kind in "US" else sort
+    (groups, _), (result, valid) = blosc2.blosc2_ext._group_reduce_native(
+        columns, 1, [(op, int(op != "size"))], None, order, dropna, 0
+    )
+    if op in ("size", "count"):
+        return groups, result
+    dtype = _result_dtype(keys, values, op)
+    if dtype.kind in "fO":
+        result = _fill_empty(result, valid, math.nan)
+    return groups, result.astype(dtype, copy=False)
 
 
-def _group_reduce_sort_key(value: Any) -> tuple[int, Any]:
-    """Sort group_reduce keys with None first and NaN groups last."""
-    if value is None:
-        return (0, "")
-    if isinstance(value, float) and math.isnan(value):
-        return (2, "")
-    return (1, value)
+class _NumericValues:
+    """Convert object and text inputs on demand for the legacy numeric casts."""
+
+    dtype = np.dtype("f8")
+    ndim = 1
+
+    def __init__(self, values):
+        self.values = values
+        self.shape = values.shape
+
+    def __getitem__(self, item):
+        return np.asarray(self.values[item], dtype=self.dtype)
 
 
-def _resolve_sort(sort: bool | None, *, cheap: bool) -> bool:
-    """Resolve a tri-state ``sort`` request for a given execution path.
-
-    ``sort`` is ``True`` (always sort), ``False`` (never sort), or ``None``
-    (auto: sort only when this path can do so cheaply).  ``cheap`` is declared
-    by the call site: ``True`` for vectorized/free ordering (``np.nonzero``
-    ascending or a vectorized lexsort/argsort), ``False`` for a Python
-    ``list.sort`` over all groups.
-    """
-    if sort is None:
-        return cheap
-    return sort
+def _group_array(data, name):
+    if not isinstance(data, (blosc2.NDArray, blosc2.NDField, np.ndarray)):
+        data = np.asarray(data)
+    if data.ndim != 1:
+        raise ValueError(f"{name} must be a 1-D array")
+    return data.astype("O") if data.dtype.kind == "T" else data
 
 
-def _maybe_sort(groups: np.ndarray, result: np.ndarray, sort: bool):
-    if sort and len(groups):
-        order = np.argsort(groups, kind="stable")
-        return groups[order], result[order]
-    return groups, result
-
-
-def _values_valid(values: np.ndarray) -> np.ndarray:
-    values = np.asarray(values)
-    if values.dtype.kind == "f":
-        return ~np.isnan(values)
-    return np.ones(len(values), dtype=bool)
-
-
-def _result_dtype(values: np.ndarray | None, op: str):
-    if op in {"size", "count"}:
-        return np.int64
-    if op == "mean" or values is None:
-        return np.float64
+def _result_dtype(keys, values, op):
+    if op == "mean":
+        return np.dtype("f8")
     dtype = np.dtype(values.dtype)
     if op == "sum" and dtype.kind in "biu":
-        return np.int64
+        return np.dtype("i8")
+    if keys.shape[0] and keys.dtype.kind in "biuf" and dtype.kind == "f":
+        return np.dtype("f8")
+    if keys.shape[0] and keys.dtype.kind in "biu" and dtype.kind in "biu":
+        return np.dtype("i8")
     return dtype
-
-
-def _null_value_for(values: np.ndarray | None):
-    if values is not None and np.dtype(values.dtype).kind in "iu":
-        return 0
-    return math.nan

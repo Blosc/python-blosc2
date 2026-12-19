@@ -1259,16 +1259,12 @@ def test_concurrent_span_reads_have_independent_contexts():
         list(pool.map(read_span, spans))
 
 
-def test_coalesce_spans_merges_within_a_block():
-    """Spans closer than one block must merge: reading them apart re-reads the block."""
-    coalesce = blosc2.indexing._coalesce_spans
-    spans = [(0, 100), (200, 300), (50_000, 50_100)]
-    assert coalesce(spans, 1024) == [(0, 300), (50_000, 50_100)]
-    assert coalesce(spans, 0) == spans  # unknown block size → leave alone
-    assert coalesce([(0, 10)], 1024) == [(0, 10)]
-    # merged spans stay disjoint and ordered, so gathered positions stay unique
-    merged = coalesce([(0, 100), (10, 400), (401, 402)], 1024)
-    assert merged == [(0, 402)]
+def test_bucket_segments_cover_each_candidate_once():
+    mask = np.array([[0, 1], [1, 0], [1, 1]], dtype=bool)
+    ids = blosc2.blosc2_ext._candidate_segments(mask, 5, 3, 11)
+    np.testing.assert_array_equal(ids, [1, 2, 3])
+    with pytest.raises(ValueError, match="geometry"):
+        blosc2.blosc2_ext._candidate_segments(mask, 5, 3, 10)
 
 
 def test_bucket_gate_counts_blocks_not_buckets():

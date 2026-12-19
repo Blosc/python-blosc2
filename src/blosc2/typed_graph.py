@@ -20,7 +20,6 @@ from .menudet_kernel import MenudetError, menudet_execution_environment
 from .typed_exec import (
     TYPED_RESIDENT_DTYPES,
     TypedGraphNotAdmitted,
-    _make_typed_graph_adapter_cls,
     lower_typed_graph,
     prepare_typed_plan,
 )
@@ -108,16 +107,13 @@ def typed_graph_policy(jit, require_jit):
     environment = menudet_execution_environment()
     compiler = environment.pop("compiler", None)
     fp = environment.pop("fp", "strict")
-    # Match Menudet execution snapshots: environment overrides compute options.
+    # A recognized environment override wins. An explicit backend still works
+    # when the environment contains a misspelled value.
     math_backend = environment.pop("math", None) or policy["math_backend"]
-    if fp not in {"strict", "contract", "fast", "relaxed"} or math_backend not in {
-        None,
-        "auto",
-        "scalar",
-        "system",
-        "sleef",
-        "accelerate",
-    }:
+    backends = ("auto", "scalar", "system", "sleef", "accelerate")
+    if math_backend is not None and math_backend not in backends and policy["math_backend"]:
+        math_backend = policy["math_backend"]
+    if fp not in {"strict", "contract", "fast", "relaxed"} or math_backend not in (None, *backends):
         raise NotImplementedError("Unsupported typed graph FP or math policy")
     # Compiler selection is a preparation policy, not an unsupported FP override.
     if compiler is not None:
@@ -226,9 +222,9 @@ def _clean_graph_nodes(nodes):
 
 
 def _expression_graph_document(expression, dtypes, optimization):
-    from .native_graph import _graph_document
+    from .native_graph import GraphAdapter, _graph_document
 
-    adapter = _make_typed_graph_adapter_cls()({}, input_dtypes=dtypes)
+    adapter = GraphAdapter({}, input_dtypes=dtypes)
     root = adapter.visit(ast.parse(expression, mode="eval").body)
     adapter.nodes = _clean_graph_nodes(adapter.nodes)
     return _graph_document(adapter, root, optimization)
@@ -450,8 +446,6 @@ class TypedGraphHandle:
     def __init__(
         self, expression, input_dtypes, *, jit, require_jit, optimization="moderate", allow_where=True
     ):
-        if not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            raise NotImplementedError("Build with the C-Blosc2 typed executor")
         if optimization not in {"moderate", "aggressive"}:
             raise ValueError("Unsupported graph optimization policy")
         policy, execution, compiler, math_backend = typed_graph_policy(jit, require_jit)
@@ -575,66 +569,17 @@ class TypedGraphHandle:
         )
 
     def resident_artifact(self):
-        return None
+        if self._reducer is not None:
+            return None
+        return self._plan.borrow_map(self._names)
 
     def reduction_artifact(self):
-        # Reuse the native map rather than round-tripping through a recipe and
-        # compiling it again. The adapter pins the native plan, not this Python
-        # wrapper, so caching it cannot create an ownership cycle.
-        if hasattr(self, "_cached_reduction_artifact"):
-            return self._cached_reduction_artifact
-        if self.reduction_info() is None or not hasattr(self._plan, "borrow_map"):
+        # The borrowed kernel retains the native plan, never the Python graph.
+        if self._reducer is None:
             return None
-        artifact = self._plan.borrow_map(self._names)
-        if artifact is not None and self._plan.info()["identity"] and len(self._names) == 1:
-            artifact._identity_input = self._names[0]
-        self._cached_reduction_artifact = artifact
-        return artifact
-
-    def _prefilter_artifact(self):
-        if hasattr(self, "_cached_prefilter_artifact"):
-            return self._cached_prefilter_artifact
-        info = self.info()
-        if info["stages"] != 1 or getattr(blosc2_ext, "MenudetArtifactHandle", None) is None:
-            self._cached_prefilter_artifact = None
-            return None
-        doc = self._base_document()
-        if doc.get("format") != "menudet-graph-1" or doc["output"]["dtype"] != "auto":
-            self._cached_prefilter_artifact = None
-            return None
-        if self._reducer is not None:
-            root_node = doc["nodes"][doc["root"]]
-            if root_node.get("where") is not None or len(root_node.get("args", ())) != 1:
-                self._cached_prefilter_artifact = None
-                return None
-            map_root = root_node["args"][0]
-            map_dtype = info["map_dtype"]
-        else:
-            map_root = doc["root"]
-            map_dtype = info["inferred_dtype"]
-        from .menudet_kernel import MenudetError, MenudetKernel
-        from .native_graph import _graph_manifest_to_recipe
-
-        manifest = _canonical_map_artifact(
-            {**doc, "root": map_root},
-            map_dtype,
-            self._math_backend,
-            getattr(self, "_integer_powers", False) or doc.get("optimization") == "aggressive",
-            getattr(self, "_fp_mode", 1),
-            getattr(self, "_math_accuracy", 0),
-        )
-        recipe, input_types = _graph_manifest_to_recipe(manifest)
-        try:
-            handle = MenudetKernel.from_recipe(
-                recipe, input_types, jit=info["has_jit"], _retain_recipe=False
-            )._handle
-        except (NotImplementedError, MenudetError, TypeError, ValueError):
-            self._cached_prefilter_artifact = None
-            return None
-        if doc["nodes"][map_root]["op"] == "input":
-            handle._identity_input = doc["nodes"][map_root]["name"]
-        self._cached_prefilter_artifact = handle
-        return handle
+        if not hasattr(self, "_cached_reduction_artifact"):
+            self._cached_reduction_artifact = self._plan.borrow_map(self._names)
+        return self._cached_reduction_artifact
 
     def _base_document(self):
         if self._document is not None:
@@ -764,6 +709,8 @@ class TypedGraphSchedule:
         }
 
     def execute_arrays(self, inputs, raise_mask=0, *, out=None, workers=1, **budgets):
+        if self._plan_info["stages"] > 1:
+            return self.execute_sources(inputs, raise_mask, out=out, workers=workers, **budgets)
         if type(workers) is not int or workers < 1:
             raise ValueError("workers must be a positive integer")
         if set(inputs) != set(self._names):
@@ -864,6 +811,25 @@ class TypedGraphSchedule:
             raise ValueError("Generic source/sink callbacks require workers=1")
         if set(inputs) != set(self._names):
             raise ValueError("Typed graph input names do not match the schedule")
+        if self._plan_info["stages"] > 1:
+            if sink is not None or isinstance(out, blosc2_ext.NDArray):
+                raise NotImplementedError("Staged execution requires resident output")
+            from .ndarray import NDArray
+
+            if any(type(v) is NDArray for v in inputs.values()):
+                result = blosc2_ext._execute_selected_schedule(
+                    self, inputs, {}, out=out, source_options={"raise_mask": raise_mask, **budgets}
+                )
+                if result is None:
+                    raise NotImplementedError("Staged input requires a native reader")
+                output, report = result
+                report["decodes"] = sum(report["source_chunk_decodes"].values())
+                if report["decodes"]:
+                    report["reader_bytes"] = sum(
+                        v.size * v.dtype.itemsize for v in inputs.values() if type(v) is NDArray
+                    )
+                    report["maximum_reader_items"] = self.info()["tile_items"]
+                return output, report
         result, report = self._native.execute_sources(
             tuple(inputs[name] for name in self._names),
             raise_mask,

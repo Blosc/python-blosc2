@@ -27,7 +27,6 @@ import numpy as np
 import pytest
 
 import blosc2
-from blosc2.utils import _toggle_miniexpr
 
 TIMEOUT = 30  # seconds
 # typed-getitem is large enough for the parallel native graph map, whose workers decode inputs.
@@ -67,34 +66,29 @@ def _break_first_chunk(array):
 
 
 def _run_op(op, x1, x2, cparams, messages):
-    """Run `op` through its prefilter (miniexpr enabled) and return its result as a NumPy value;
+    """Run `op` through the native runtime and return its result as a NumPy value;
     append the messages of the warnings it emits to `messages`."""
-    old = blosc2.utils.try_miniexpr
-    _toggle_miniexpr(True)
-    try:
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            try:
-                if op == "matmul":
-                    return blosc2.matmul(x1, x2, chunks=x1.chunks, blocks=x1.blocks, cparams=cparams)[:]
-                if op == "typed-getitem":
-                    old_nthreads = blosc2.set_nthreads(cparams.nthreads)
-                    try:
-                        return (x1 + x2)[:]
-                    finally:
-                        blosc2.set_nthreads(old_nthreads)
-                if op.endswith("expr"):
-                    return (x1 + x2).compute(cparams=cparams)[:]
-                return (x1 + x2).sum(cparams=cparams)
-            finally:
-                # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64
-                messages.extend(
-                    f"{w.category.__name__}: {w.message}"
-                    for w in caught
-                    if "encountered in matmul" not in str(w.message)
-                )
-    finally:
-        _toggle_miniexpr(old)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        try:
+            if op == "matmul":
+                return blosc2.matmul(x1, x2, chunks=x1.chunks, blocks=x1.blocks, cparams=cparams)[:]
+            if op == "typed-getitem":
+                old_nthreads = blosc2.set_nthreads(cparams.nthreads)
+                try:
+                    return (x1 + x2)[:]
+                finally:
+                    blosc2.set_nthreads(old_nthreads)
+            if op.endswith("expr"):
+                return (x1 + x2).compute(cparams=cparams)[:]
+            return (x1 + x2).sum(cparams=cparams)
+        finally:
+            # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64
+            messages.extend(
+                f"{w.category.__name__}: {w.message}"
+                for w in caught
+                if "encountered in matmul" not in str(w.message)
+            )
 
 
 def _operands(op, **kwargs):

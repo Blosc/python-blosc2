@@ -7,7 +7,7 @@ import blosc2
 import blosc2.native_graph as native
 from blosc2.graph_plan import NativeGraph
 
-pytestmark = pytest.mark.usefixtures("automatic_native_runtime")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 @pytest.mark.parametrize("compressed", [False, True])
@@ -18,8 +18,6 @@ def test_reduction_construction_without_execution(native_graph_runtime, monkeypa
     import importlib
 
     lazy = importlib.import_module("blosc2.lazyexpr")
-    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
-        pytest.skip("Requires typed metadata discovery")
     values = np.arange(12, dtype=np.float32).reshape(3, 4)
     array = blosc2.asarray(values) if compressed else values
 
@@ -66,8 +64,6 @@ def test_sum_metadata_accumulator_promotion(native_graph_runtime, monkeypatch, d
     import importlib
 
     lazy = importlib.import_module("blosc2.lazyexpr")
-    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
-        pytest.skip("Requires typed metadata discovery")
     values = blosc2.asarray(np.arange(7).astype(dtype))
 
     def forbidden(*args, **kwargs):
@@ -80,12 +76,8 @@ def test_sum_metadata_accumulator_promotion(native_graph_runtime, monkeypatch, d
 
 
 def test_reduction_metadata_broadcast_alias_and_cache(native_graph_runtime):
-    import importlib
     import weakref
 
-    lazy = importlib.import_module("blosc2.lazyexpr")
-    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
-        pytest.skip("Requires typed metadata discovery")
     x = np.arange(6, dtype=np.float64).reshape(2, 3)
     y = np.ones((1, 3))
     expr = blosc2.lazyexpr("min(x + alias + y)", {"x": x, "alias": x, "y": y})
@@ -103,8 +95,6 @@ def test_reduction_metadata_source_spans(native_graph_runtime, source):
     import importlib
 
     lazy = importlib.import_module("blosc2.lazyexpr")
-    if not hasattr(blosc2.blosc2_ext, "_b2nd_expression_metadata"):
-        pytest.skip("Requires typed metadata discovery")
     values = np.arange(6, dtype=np.float64)
     assert lazy._simple_reduction_metadata(source, {"x": values}) is not None
     expr = blosc2.lazyexpr(source, {"x": values})
@@ -124,20 +114,15 @@ def test_native_expression_ingestion_bypasses_adapter(native_graph_runtime, monk
     def forbidden(*args, **kwargs):
         pytest.fail("Eligible native text expression constructed Python graph nodes")
 
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        # The typed frontend intentionally reuses GraphAdapter for lowering,
-        # but must never instantiate the legacy native JSON/text adapter.
-        class ForbidLegacy:
-            def __new__(cls, *args, **kwargs):
-                forbidden()
+    class ForbidLegacy:
+        def __new__(cls, *args, **kwargs):
+            forbidden()
 
-            @classmethod
-            def from_expression(cls, *args, **kwargs):
-                forbidden()
+        @classmethod
+        def from_expression(cls, *args, **kwargs):
+            forbidden()
 
-        monkeypatch.setattr(blosc2.graph_plan, "NativeGraphHandle", ForbidLegacy)
-    else:
-        monkeypatch.setattr(native.GraphAdapter, "visit", forbidden)
+    monkeypatch.setattr(blosc2.blosc2_ext, "NativeGraphHandle", ForbidLegacy)
     plan, arrays, reduction = native.lower_native_graph(expr, jit=True)
     assert plan._frontend == "native-expression"
     assert not reduction

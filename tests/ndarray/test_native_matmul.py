@@ -3,6 +3,7 @@ import pytest
 
 import blosc2
 import blosc2.linalg as linalg
+from blosc2.utils import npvecdot
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -16,11 +17,6 @@ def test_native_matmul_public_routes(dtype, shapes, monkeypatch):
     left = blosc2.asarray(a, chunks=tuple(min(n, 19) for n in a.shape))
     right = blosc2.asarray(b, chunks=tuple(min(n, 23) for n in b.shape))
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("Python matmul execution entered")
-
-    monkeypatch.setattr(linalg, "_matmul_chunked", forbidden)
-    monkeypatch.setattr(linalg, "_matmul_prefilter", forbidden)
     for x, y in [(left, right), (a, right), (left, b), (a, b)]:
         result = blosc2.matmul(x, y, cparams={"nthreads": 4})
         np.testing.assert_array_equal(result[()], expected)
@@ -59,12 +55,7 @@ def test_native_matmul_error_does_not_replay(monkeypatch):
     def failed(*args, **kwargs):
         raise RuntimeError("native execution failed after writing")
 
-    def forbidden(*args, **kwargs):
-        raise AssertionError("replayed Python computation")
-
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", failed)
-    monkeypatch.setattr(linalg, "_matmul_prefilter", forbidden)
-    monkeypatch.setattr(linalg, "_matmul_chunked", forbidden)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_contract_views", failed)
     with pytest.raises(RuntimeError, match="native execution failed"):
         blosc2.matmul(a, a)
 
@@ -80,10 +71,10 @@ def test_native_matmul_nonfinite(dtype):
 def test_native_matmul_declines_unsupported_sources():
     out = blosc2.zeros((3, 3), dtype=np.float64)
     a = np.ones((3, 6), dtype=np.float64)[:, ::2]
-    assert blosc2.blosc2_ext._matmul_float(a, a, out)["route"] == "native-gemm"
+    assert blosc2.blosc2_ext._contract_views(a, a, out)["route"] == "native-gemm"
     np.testing.assert_array_equal(out[:], np.full((3, 3), 3.0))
     a = blosc2.ones((3, 3), dtype=np.float32)
-    assert blosc2.blosc2_ext._matmul_float(a, a, out) is None
+    assert blosc2.blosc2_ext._contract_views(a, a, out) is None
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -102,7 +93,7 @@ def test_native_matmul_shared_frame_reads():
     np.testing.assert_array_equal(result[:], a @ a)
 
 
-def test_native_matmul_declines_custom_proxy_without_ndim():
+def test_native_matmul_custom_proxy_without_ndim():
     class Source:
         shape = (3, 3)
         dtype = np.dtype("float64")
@@ -131,7 +122,6 @@ def test_native_matmul_resident_views(dtype, layout, monkeypatch):
     else:
         a = np.broadcast_to(a[:1], (19, 23))
     expected = a @ b
-    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python matmul"))
     result = blosc2.matmul(a, b)
     assert result._native_execution_report["route"] == "native-gemm"
     np.testing.assert_array_equal(result[:], expected)
@@ -154,7 +144,6 @@ def test_native_matmul_batch_broadcast(dtype, kind, monkeypatch, tmp_path):
         blosc2.asarray(a, chunks=tuple(max(1, min(n, 3)) for n in a.shape)),
         blosc2.asarray(b, chunks=tuple(max(1, min(n, 4)) for n in b.shape)),
     ]
-    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python batch loop"))
     for left, right in ((a, b), tuple(arrays), (a, arrays[1]), (arrays[0], b)):
         result = blosc2.matmul(
             left, right, cparams={"nthreads": 4}, urlpath=tmp_path / "product.b2nd", mode="w"
@@ -173,8 +162,8 @@ def test_native_vecdot_views_and_broadcast(dtype, axis, monkeypatch):
     shape = (2, 3, 19) if axis == -1 else (2, 19, 3)
     a = rng.integers(-4, 5, shape).astype(dtype)
     b = rng.integers(-4, 5, shape[1:]).astype(dtype)
-    expected = linalg.npvecdot(a, b, axis=axis)
-    original = blosc2.blosc2_ext._matmul_float
+    expected = npvecdot(a, b, axis=axis)
+    original = blosc2.blosc2_ext._contract_views
     calls = []
 
     def recorded(*args, **kwargs):
@@ -182,7 +171,7 @@ def test_native_vecdot_views_and_broadcast(dtype, axis, monkeypatch):
         calls.append(result)
         return result
 
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", recorded)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_contract_views", recorded)
     for left, right in (
         (a, b),
         (a[::-1], b),
@@ -191,12 +180,12 @@ def test_native_vecdot_views_and_broadcast(dtype, axis, monkeypatch):
         (a, blosc2.asarray(b)),
     ):
         result = blosc2.vecdot(left, right, axis=axis)
-        oracle = linalg.npvecdot(left if isinstance(left, np.ndarray) else left[:], b, axis=axis)
+        oracle = npvecdot(left if isinstance(left, np.ndarray) else left[:], b, axis=axis)
         np.testing.assert_array_equal(result if isinstance(result, np.ndarray) else result[()], oracle)
         assert calls[-1]["route"] == "native-vecdot"
     assert len(calls) == 5
     assert isinstance(blosc2.vecdot(a, b, axis=axis), np.ndarray)
-    assert type(blosc2.vecdot(a.ravel(), a.ravel())) is type(linalg.npvecdot(a.ravel(), a.ravel()))
+    assert type(blosc2.vecdot(a.ravel(), a.ravel())) is type(npvecdot(a.ravel(), a.ravel()))
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -233,7 +222,7 @@ def test_native_matmul_validates_owning_allocation():
 def test_numpy_vecdot_axis_contract(dtype, axis):
     a = np.arange(60, dtype=dtype).reshape(3, 4, 5)
     b = a[0] if axis == -1 else a
-    expected = linalg.npvecdot(a, b, axis=axis)
+    expected = npvecdot(a, b, axis=axis)
     actual = blosc2.vecdot(a, b, axis=axis)
     assert type(actual) is type(expected)
     np.testing.assert_array_equal(actual, expected)
@@ -243,7 +232,7 @@ def test_numpy_vecdot_axis_contract(dtype, axis):
 def test_numpy_vecdot_invalid_axis(axis):
     a = np.ones((3, 4))
     with pytest.raises((TypeError, ValueError)) as expected:
-        linalg.npvecdot(a, a, axis=axis)
+        npvecdot(a, a, axis=axis)
     with pytest.raises(type(expected.value)):
         blosc2.vecdot(a, a, axis=axis)
 
@@ -252,25 +241,26 @@ def test_numpy_vecdot_invalid_axis(axis):
 def test_native_dot_avoids_resident_operand_copies(dtype):
     a = np.arange(100003, dtype=dtype) % 13
     out = np.empty((), dtype=dtype)
-    report = blosc2.blosc2_ext._matmul_float(a, a, out, vector_axis=-1)
+    report = blosc2.blosc2_ext._contract_views(a, a, out, vector_axis=-1)
     assert report["gathered_bytes"] == report["decodes"] == 0
     assert report["kernel_calls"] == 1
     assert report["scratch_bytes"] < 1024
-    np.testing.assert_allclose(out, linalg.npvecdot(a, a), rtol=2e-6)
+    np.testing.assert_allclose(out, npvecdot(a, a), rtol=2e-6)
 
 
-def test_native_unknown_owner_declines_without_copy():
+def test_native_unknown_owner_uses_gather():
     a = np.from_dlpack(np.ones((3, 4), dtype="float64"))
     b = np.ones((4, 5), dtype="float64")
     out = blosc2.zeros((3, 5), dtype="float64")
-    assert blosc2.blosc2_ext._matmul_float(a, b, out) is None
-    np.testing.assert_array_equal(out[:], 0)
+    report = blosc2.blosc2_ext._contract_views(a, b, out)
+    assert report["gathered_bytes"] > 0
+    np.testing.assert_array_equal(out[:], a @ b)
     np.testing.assert_array_equal(blosc2.matmul(a, b)[:], a @ b)
 
 
 def test_native_views_decline_rank_above_binding_capacity():
     a = np.ones((1,) * 15 + (2, 2))
-    assert blosc2.blosc2_ext._matmul_float(a, a, np.empty_like(a)) is None
+    assert blosc2.blosc2_ext._contract_views(a, a, np.empty_like(a)) is None
 
 
 @pytest.mark.parametrize("operation", ["matmul", "tensordot", "vecdot"])
@@ -304,7 +294,6 @@ def test_native_resident_gemv_reads_inputs_directly(dtype, vector_left, monkeypa
     matrix = rng.integers(-4, 5, (513, 517)).astype(dtype)
     vector = rng.integers(-4, 5, 517).astype(dtype)
     a, b = (vector, matrix.T) if vector_left else (np.asfortranarray(matrix), vector)
-    monkeypatch.setattr(linalg, "_matmul_chunked", lambda *a, **k: pytest.fail("Python matmul"))
     result = blosc2.matmul(a, b, chunks=(256,), blocks=(64,), cparams={"nthreads": 4})
     np.testing.assert_array_equal(result[:], a @ b)
     report = result._native_execution_report
@@ -338,3 +327,44 @@ def test_row_band_gemv_and_gemm(contiguous, tmp_path):
         if report["backend"] != "naive":
             assert report["gathered_bytes"] == 0
             assert report["decodes"] > 0
+
+
+@pytest.mark.parametrize(
+    ("dtype", "other"), [("f2", "i1"), ("f4", ">f8"), ("c8", "f4"), (">c16", "c8"), ("i2", "u1"), ("?", "?")]
+)
+def test_mixed_contractions(dtype, other):
+    rng = np.random.default_rng(312)
+
+    def sample(shape, kind):
+        vals = rng.integers(-2, 3, shape)
+        if "c" in kind:
+            vals = vals + 1j * rng.integers(-3, 4, shape)
+        return vals.astype(kind)
+
+    a, b = sample((2, 3, 7), dtype), sample((7, 3, 5), other)
+    x = blosc2.asarray(a, chunks=(1, 3, 4), blocks=(1, 2, 3))
+    y = blosc2.asarray(b, chunks=(3, 2, 5))
+    axes = ([1, -1], [1, 0])
+    result = blosc2.tensordot(x, y, axes=axes, chunks=(1, 4))
+    assert result._native_execution_report["route"] == "native-tensordot"
+    np.testing.assert_array_equal(result[:], np.tensordot(a, b, axes=axes))
+    v = b[:, :, 0].T[::-1]
+    result = blosc2.vecdot(x, v)
+    assert result._native_execution_report["route"] == "native-vecdot"
+    np.testing.assert_array_equal(result[:], npvecdot(a, v))
+
+
+def test_matmul_read_error_not_retried():
+    class Source:
+        shape = (5, 6)
+        dtype = np.dtype("float64")
+        reads = 0
+
+        def __getitem__(self, item):
+            self.reads += 1
+            raise OSError("reader stopped")
+
+    source = Source()
+    with pytest.raises(OSError, match="reader stopped"):
+        blosc2.matmul(source, np.ones((6, 4)))
+    assert source.reads == 1

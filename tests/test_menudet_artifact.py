@@ -9,7 +9,6 @@ boundary values live in compact dtype/operator scenarios; engine/length checks
 are independent. Rejected features do not multiply across unused JIT/size axes.
 """
 
-import ast
 import json
 import os
 import subprocess
@@ -396,16 +395,12 @@ def test_import_is_native_only(native_artifacts, monkeypatch):
         pytest.fail("Python source/JSON preparation was invoked")
 
     with monkeypatch.context() as context:
-        if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            import importlib
+        import importlib
 
-            dsl_kernel_mod = importlib.import_module("blosc2.dsl_kernel")
-            recipe_mod = importlib.import_module("blosc2.menudet_recipe")
-            context.setattr(dsl_kernel_mod.SourceKernel, "from_source", forbidden)
-            context.setattr(recipe_mod, "recipe_manifest", forbidden)
-        else:
-            context.setattr(ast, "parse", forbidden)
-            context.setattr(json, "loads", forbidden)
+        dsl_kernel_mod = importlib.import_module("blosc2.dsl_kernel")
+        recipe_mod = importlib.import_module("blosc2.menudet_recipe")
+        context.setattr(dsl_kernel_mod.SourceKernel, "from_source", forbidden)
+        context.setattr(recipe_mod, "recipe_manifest", forbidden)
         kernel = blosc2.MenudetKernel.from_json(artifact, jit=False)
         result = kernel.evaluate({"x": np.array([0.0, 1.0, 2.0, 3.0])})
     np.testing.assert_array_equal(result, [-1, 1, 3, 5])
@@ -480,16 +475,9 @@ def test_import_missing_native_support(monkeypatch):
         blosc2.MenudetKernel.from_json("{}")
 
 
-def test_optional_adapter_availability():
-    from blosc2 import blosc2_ext
-
-    available = getattr(blosc2_ext, "menudet_artifact_available", lambda: False)()
-    if available:
-        with pytest.raises(blosc2.MenudetError, match="invalid_artifact"):
-            blosc2.MenudetKernel.from_json("{}", jit=False)
-    else:
-        with pytest.raises(NotImplementedError, match="artifact support"):
-            blosc2.MenudetKernel.from_json("{}", jit=False)
+def test_invalid_artifact():
+    with pytest.raises(blosc2.MenudetError, match="invalid_artifact"):
+        blosc2.MenudetKernel.from_json("{}", jit=False)
 
 
 # Execution engines and sizes are independent of the numeric scenario matrix.

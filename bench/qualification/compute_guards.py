@@ -394,6 +394,122 @@ def nd_random_prefilter_cases():
             yield f"{name}_{np.dtype(dtype).name}", draw, expected
 
 
+def cutover_cases():
+    """Public cases beyond the original selection, scan and real GEMM guards."""
+    import numpy as np
+
+    import blosc2
+
+    rng = np.random.default_rng(42)
+    x = rng.normal(size=(512, 513))
+    a = blosc2.asarray(x, chunks=(61, 127), blocks=(11, 64))
+    scale = np.arange(513, dtype=np.float64)[::-1]
+    expr = blosc2.lazyexpr("x * scale + 1", {"x": a, "scale": scale})
+    item = (slice(3, None, 2), slice(3, 500, 7))
+    yield "strided_broadcast", partial(expr.__getitem__, item), (x * scale + 1)[item]
+    mask = x >= 0
+    for op in ("min", "max"):
+        yield (
+            f"masked_{op}",
+            partial(getattr(a, op), where=mask, initial=0.25),
+            getattr(x, op)(where=mask, initial=0.25),
+        )
+    yield "permutation", partial(blosc2.permute_dims, a, (1, 0)), x.T
+    yield "diagonal", partial(blosc2.diagonal, a), np.diagonal(x)
+
+    w = rng.normal(size=(91, 131)) + 1j * rng.normal(size=(91, 131))
+    matrix = blosc2.asarray(w, chunks=(17, 47), blocks=(8, 24))
+    rhs = x[:131, :83]
+    yield "mixed_matmul", partial(blosc2.matmul, matrix, rhs), w @ rhs
+    yield "conjugate_vecdot", partial(blosc2.vecdot, matrix, w), (w.conj() * w).sum(axis=-1)
+    cube = x.reshape(32, 16, 513)
+    tensor = blosc2.asarray(cube, chunks=(8, 7, 137))
+    weights = rng.normal(size=(16, 5, 32))
+    axes = ([1, 0], [0, 2])
+    yield (
+        "multi_axis_dot",
+        partial(blosc2.tensordot, tensor, weights, axes=axes),
+        np.tensordot(cube, weights, axes=axes),
+    )
+    labels = rng.choice(["east", "west", "north", "south"], size=32768)
+    sample = x.ravel()[: len(labels)]
+    keys, values = blosc2.asarray(labels), blosc2.asarray(sample)
+    expected = [sample[labels == k].mean() for k in np.unique(labels)]
+    yield "text_groups", lambda: blosc2.group_reduce(keys, values, op="mean", sort=True)[1], expected
+
+    size, chunk = 131072, 4096
+    streams = np.random.SeedSequence(11).spawn(1)[0].spawn(size // chunk)
+    expected = np.concatenate([np.random.default_rng(s).poisson(1.75, chunk) for s in streams])
+    yield (
+        "poisson",
+        lambda: blosc2.random.default_rng(11).poisson(1.75, shape=size, chunks=(chunk,)),
+        expected,
+    )
+
+
+def reduction_cases():
+    """Keep vectorized moments and integer reduction fast paths under the same guard."""
+    import numpy as np
+
+    import blosc2
+
+    n = 1_000_003
+    data = np.arange(n, dtype="int32")
+    other = np.arange(1, n + 1, dtype="uint32")
+    real = np.linspace(-1, 1, n)
+    original = blosc2.nthreads
+    try:
+        for workers in sorted({1, min(12, blosc2.ncores)}):
+            blosc2.set_nthreads(workers)
+            for name, x, y, ops in (
+                ("mixed", data, other, ("sum", "min", "max", "var")),
+                ("real", real, real, ("mean", "std")),
+            ):
+                inputs = {"x": x, "y": y}
+                if workers > 1:
+                    inputs = {
+                        k: blosc2.asarray(v, chunks=(335611,), blocks=(18141,)) for k, v in inputs.items()
+                    }
+                expr = blosc2.lazyexpr("x + y", inputs)
+                expected = x + y
+                for op in ops:
+                    yield f"{name}_{op}_{workers}t", getattr(expr, op), getattr(expected, op)()
+    finally:
+        blosc2.set_nthreads(original)
+
+
+def historical_reduction_cases(*, moments):
+    """Recheck the resident integer paths that motivated the compute migration."""
+    import numpy as np
+
+    import blosc2
+
+    original = blosc2.nthreads
+    try:
+        workers = min(12, blosc2.ncores)
+        blosc2.set_nthreads(workers)
+        n = 8_000_000
+        x = np.arange(n, dtype="int32")
+        for dtype in ("int32", "uint32"):
+            y = np.arange(1, n + 1, dtype=dtype)
+            expr = blosc2.lazyexpr("x + y", {"x": x, "y": y})
+            reference = x + y
+            for operation in ("var", "std") if moments else ("min", "max"):
+                yield f"{dtype}_{operation}_8m", getattr(expr, operation), getattr(reference, operation)()
+        if moments:
+            return
+        del x, y, expr, reference
+        n = 100_000_000
+        expr = blosc2.lazyexpr(
+            "x + y", {"x": np.arange(n, dtype="int32"), "y": np.arange(1, n + 1, dtype="uint32")}
+        )
+        for threads in sorted({1, workers}):
+            blosc2.set_nthreads(threads)
+            yield f"mixed_sum_100m_{threads}t", expr.sum, n * n
+    finally:
+        blosc2.set_nthreads(original)
+
+
 def sample(complex_only=False):
     import numpy as np
 
@@ -470,10 +586,17 @@ def compare(environments, output, options=()):
     for name in blocks[0]["baseline"]:
         ratios = [row["candidate"][name] / row["baseline"][name] for row in blocks]
         upper = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(4000))[3800]
+        baseline = statistics.median(row["baseline"][name] for row in blocks)
+        deltas = [row["candidate"][name] - row["baseline"][name] for row in blocks]
+        delta = sorted(statistics.median(rng.choices(deltas, k=len(deltas))) for _ in range(4000))[3800]
         results[name] = {
+            "baseline_ns": baseline,
+            "candidate_ns": statistics.median(row["candidate"][name] for row in blocks),
             "median_ratio": statistics.median(ratios),
             "upper_95": upper,
             "within_5_percent": upper <= 1.05,
+            "upper_95_delta_ns": delta,
+            "within_budget": delta <= 25000 if baseline < 1000000 else upper <= 1.05,
         }
     output.write_text(json.dumps({"blocks_ns": blocks, "cases": results}, indent=2))
     print(json.dumps(results, indent=2))
@@ -485,6 +608,15 @@ if __name__ == "__main__":
 
         with np.errstate(invalid="ignore"):
             print(json.dumps(measure(new_kernel_cases(), rtol=1e-12)))
+    elif sys.argv[1:] == ["--sample", "--reductions"]:
+        print(json.dumps(measure(reduction_cases(), rtol=1e-12)))
+    elif sys.argv[1:] in (["--sample", "--integer-throughput"], ["--sample", "--integer-moments"]):
+        moments = sys.argv[-1] == "--integer-moments"
+        print(
+            json.dumps(measure(historical_reduction_cases(moments=moments), rtol=1e-12 if moments else None))
+        )
+    elif sys.argv[1:] == ["--sample", "--cutover"]:
+        print(json.dumps(measure(cutover_cases(), rtol=1e-10)))
     elif sys.argv[1:] == ["--sample", "--array-specialized"]:
         print(json.dumps(measure(array_specialized_cases())))
     elif sys.argv[1:] == ["--sample", "--selected-specialized"]:

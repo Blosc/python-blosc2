@@ -55,42 +55,20 @@ calls = {
     "get_1d_span_numpy": lambda: flat.get_1d_span_numpy(span, 0, 0, span.size),
 }
 
-# Native graph and Menudet routes, where this build and NumPy support them
+from blosc2.graph_plan import NativeGraph
+
 values = np.arange(2**20, dtype=np.float64)
-try:
-    from blosc2.graph_plan import NativeGraph
-    from blosc2.storage_readers import ReaderState, StorageReader
-
-    if not blosc2_ext.native_graph_sources_available():
-        raise NotImplementedError
-    compressed = blosc2.asarray(values, chunks=(2**18,), blocks=(2**14,))
-    schedule = NativeGraph.from_expression("x + 1", {"x": "float64"}).specialize(
-        {"x": (values.dtype, values.shape)}, tile_items=2**14
-    )
-
-    def graph_with_native_spans():
-        reader = StorageReader(compressed, values.shape)
-        reader.start = 0
-        schedule.execute_sources({"x": compressed}, {"x": ReaderState(reader)}, native_spans=True)
-
-    calls["graph with native spans"] = graph_with_native_spans
-except Exception:
-    pass
-try:
-    from blosc2.native_graph import prepare_resident
-
-    if not blosc2_ext.menudet_resident_prefilter_available():
-        raise NotImplementedError
-    with blosc2.jit_options(jit=False, jit_backend="cc", math_backend="system"):
-        resident = prepare_resident("x*x - 1", {"x": values}, jit=False, optimization="aggressive")[2]
-    executor = resident.kernel._handle.resident_prefilter(
-        values.shape, workers=2, block_items=2**14, chunk_items=2**18, graph=resident.plan._handle
-    )
-    calls["resident prefilter"] = lambda: executor.evaluate({"x": values})
-except Exception:
-    pass
+compressed = blosc2.asarray(values, chunks=(2**18,), blocks=(2**14,))
+stored_output = blosc2.empty_like(compressed)
+schedule = NativeGraph.from_expression("x*x - 1", {"x": "float64"}, jit=False).specialize(
+    {"x": (values.dtype, values.shape)}, tile_items=2**14
+)
+calls["resident graph"] = lambda: schedule.execute({"x": values}, workers=2)
+calls["compressed graph"] = lambda: schedule.execute_arrays({"x": compressed}, workers=2, max_worker_scratch=64 * 1024**2)
+calls["stored graph"] = lambda: schedule.execute_arrays({"x": compressed}, out=stored_output, workers=2, max_worker_scratch=64 * 1024**2)
 problems = []
 for name, call in calls.items():
+    call()  # Surface binding failures before timing the worker thread.
     stop = threading.Event()
 
     def loop():

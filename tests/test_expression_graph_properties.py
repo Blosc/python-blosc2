@@ -37,8 +37,20 @@ def test_numpy_cast_corner_values_errors_and_warnings(source_dtype, target_dtype
         expr = blosc2.lazyexpr(text, {"x": source}, evaluation="safe")
         result = expr[:]
     assert expr.dtype == expected.dtype
+    assert expr._native_execution_report["route"] == "native-cast"
     np.testing.assert_array_equal(result, expected)
     assert {item.category for item in actual_warnings} == {item.category for item in expected_warnings}
+
+
+def test_selected_cast_stages_diagnostics_before_output():
+    source = np.array([3.5, 1.25, 4.5, np.nan])
+    expr = blosc2.lazyexpr("x.astype('int32')", {"x": source}, evaluation="safe")
+    out = np.full(4, -1, dtype="i4")
+    with np.errstate(invalid="raise"):
+        np.testing.assert_array_equal(expr[-2::-1], [4, 1, 3])
+        with pytest.raises(FloatingPointError, match="invalid value"):
+            expr.compute(out=out)
+    np.testing.assert_array_equal(out, -1)
 
 
 def test_value_dependent_numpy_promotion_defers_scalar_metadata(monkeypatch):

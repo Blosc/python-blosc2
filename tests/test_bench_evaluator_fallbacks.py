@@ -30,4 +30,3 @@ def test_fallback_probe_reports_correctness_routes_and_memory(monkeypatch, capsy
         assert data["median_ms"] >= 0
         assert data["tracked_peak_bytes"] > 0
         assert "numpy_evaluations" in data["dispatch_calls"]
-        assert data["dispatch_calls"]["uniform_prefilters"] == 0

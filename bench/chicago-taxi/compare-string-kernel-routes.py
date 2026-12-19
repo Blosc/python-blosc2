@@ -5,12 +5,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #######################################################################
 
-"""Compare the public string kernel with its serial/general and internal legacy arms.
-
-This is a same-data diagnostic control, not a cross-engine benchmark. The legacy
-arm explicitly bypasses the Menudet compatibility adapter and is not supported
-authoring. Use --skip-serial to keep a full-table run bounded to two arms.
-"""
+"""Compare prepared string kernels with LazyUDF on identical data and output grids."""
 
 import argparse
 import hashlib
@@ -30,7 +25,7 @@ BENCH = Path(__file__).with_name("string-ops.py")
 
 
 @SourceKernel
-def legacy_label(company, ptype):
+def lazyudf_label(company, ptype):
     """Internal old-execution control; not a public authoring example."""
     pay = ptype.lower()
     c = company.lower()
@@ -58,11 +53,10 @@ def main():
     storage = {"chunks": a.chunks, "blocks": a.blocks, **cp}
     parallel = kernel.lazy({"company": a, "ptype": b}, partitions=a.blocks)
     serial = kernel.lazy({"company": a, "ptype": b}, partitions=a.chunks)
-    legacy = blosc2.lazyudf(legacy_label, (a, b))
-    legacy._legacy_source_recipe = True
+    lazyudf = blosc2.lazyudf(lazyudf_label, (a, b))
     calls = {
-        "prefilter": lambda: parallel.compute(**storage),
-        "legacy": lambda: legacy.compute(**storage),
+        "block-groups": lambda: parallel.compute(**storage),
+        "lazyudf": lambda: lazyudf.compute(**storage),
     }
     if not args.skip_serial:
         calls["serial"] = lambda: serial.compute(**storage)
@@ -87,7 +81,7 @@ def main():
             samples[name].append({"wall_s": time.perf_counter() - wall, "cpu_s": time.process_time() - cpu})
             del result
 
-    for name, call in calls.items():
+    for call in calls.values():
         result = call()
         assert bench["digest"](result, a.size) == identity
         del result
@@ -96,10 +90,7 @@ def main():
         "rows": a.size,
         "company_dtype": str(a.dtype),
         "payment_dtype": str(b.dtype),
-        "control_note": (
-            "Legacy explicitly sets the internal _legacy_source_recipe flag; serial uses the public artifact "
-            "with chunk-sized logical groups."
-        ),
+        "control_note": "The serial comparison uses chunk-sized logical groups.",
         "public_source_sha256": hashlib.sha256(kernel.source.encode()).hexdigest(),
         "python": platform.python_version(),
         "platform": platform.platform(),

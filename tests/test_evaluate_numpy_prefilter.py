@@ -1,10 +1,9 @@
-"""NumPy output uses bounded prefilter scratch rather than a full stored result."""
+"""NumPy output and native execution failure contracts."""
 
 import numpy as np
 import pytest
 
 import blosc2
-from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
 from conftest import orthogonal_cases
 
 
@@ -25,19 +24,10 @@ def test_numpy_prefilter_output(dtype, mode, monkeypatch):
     expected = values + values
     expression = "x + (y - 1)"
     lazy = blosc2.lazyexpr(expression, inputs)
-    calls = []
-    buffers = []
-    original = blosc2.SChunk._prefilter_data
-
-    def prefilter(self, nchunk, data, chunk_data):
-        calls.append((nchunk, id(chunk_data), chunk_data.size))
-        buffers.append(chunk_data)
-        return original(self, nchunk, data, chunk_data)
 
     def no_stored_chunks(*args, **kwargs):
         pytest.fail("NumPy results must not store intermediate result chunks")
 
-    monkeypatch.setattr(blosc2.SChunk, "_prefilter_data", prefilter)
     monkeypatch.setattr(blosc2.SChunk, "update_data", no_stored_chunks)
     if mode == "getitem":
         result = lazy[:]
@@ -57,23 +47,6 @@ def test_numpy_prefilter_output(dtype, mode, monkeypatch):
         if mode == "strided-out":
             np.testing.assert_array_equal(storage[1::2], -99)
     np.testing.assert_array_equal(result, expected)
-    if _NUMPY_VALUE_PROMOTION or blosc2.IS_WASM:
-        assert calls == []
-        return
-    if dtype != "complex128" and getattr(
-        blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False
-    )():
-        assert calls == []
-        return
-    if dtype == "complex128" or mode == "strided-out":
-        assert calls == []
-    else:
-        assert [call[0] for call in calls] == [0, 1, 2] * (2 if mode == "evaluate" else 1)
-        assert len({call[1] for call in calls[:3]}) == 1
-        assert not np.shares_memory(result, buffers[0])
-        expected_scratch = blosc2.MAX_OVERHEAD + max(128, 4 * (4 + 4 * np.dtype(dtype).itemsize))
-        assert calls[0][2] == expected_scratch
-    return
 
 
 @pytest.mark.parametrize("force_wasm", [False, True])
@@ -87,18 +60,12 @@ def test_complex_expression_reduction_dispatch(monkeypatch, force_wasm):
     x = blosc2.asarray(values, chunks=(128,), blocks=(32,))
     expression = blosc2.lazyexpr("x * 2", {"x": x})
 
-    original = module._get_result
-    calls = []
-
     def fallback(*args, **kwargs):
-        # WASM's scalar reduction prefilter is disabled for all dtypes in
-        # reduce_slices; complex arithmetic must still work via chunked evaluation.
-        calls.append(True)
-        return original(*args, **kwargs)
+        pytest.fail("A complex map and sum reached Python chunk evaluation")
 
-    monkeypatch.setattr(module, "_get_result", fallback)
+    monkeypatch.setattr(module, "chunked_eval", fallback)
     np.testing.assert_allclose(expression.sum(), (values * 2).sum())
-    assert calls
+    assert expression._native_execution_report["route"].startswith("c-blosc2-typed")
 
 
 def test_numpy_prefilter_non_aligned_blocks_fall_back():
@@ -111,7 +78,7 @@ def test_numpy_prefilter_non_aligned_blocks_fall_back():
 
 
 @pytest.mark.parametrize("reduction", [False, True])
-def test_prefilter_execution_error_is_not_replayed(monkeypatch, reduction, automatic_native_runtime):
+def test_prefilter_execution_error_is_not_replayed(monkeypatch, reduction, native_graph_runtime):
     import importlib
 
     if reduction and blosc2.IS_WASM:
@@ -134,10 +101,8 @@ def test_prefilter_execution_error_is_not_replayed(monkeypatch, reduction, autom
     def no_replay(*args, **kwargs):
         pytest.fail("Native execution errors must not be replayed through NumPy")
 
-    monkeypatch.setattr(blosc2.SChunk, "_prefilter_data", execution_error)
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)():
-        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", execution_error)
-    monkeypatch.setattr(module, "_get_result", no_replay)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", execution_error)
+    monkeypatch.setattr(module, "chunked_eval", no_replay)
     operation = (
         expression.sum if reduction else lambda: blosc2.evaluate("x + 1", local_dict=inputs, out=output)
     )
@@ -158,7 +123,7 @@ def test_numpy_prefilter_multidimensional_output_falls_back():
     np.testing.assert_array_equal(result, values + 1)
 
 
-def test_evaluate_without_options_uses_resident_plan(monkeypatch, automatic_native_runtime):
+def test_evaluate_without_options_uses_resident_plan(monkeypatch, native_graph_runtime):
     import importlib
 
     module = importlib.import_module("blosc2.lazyexpr")

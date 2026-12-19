@@ -1,21 +1,12 @@
 Random Functions
 ----------------
-Chunk-parallel, NumPy-quality random :ref:`NDArray <NDArray>` constructors. Each chunk
-gets its own independent :class:`~numpy.random.SeedSequence`-spawned stream and is
-generated concurrently in a thread pool, so generation itself parallelizes (not just
-compression).
-
-Eligible ``random``, ``uniform``, ``integers``, ``normal`` and
-``standard_normal`` draws use the C-Blosc2 PCG64 writer. Native integer draws
-support signed and unsigned 32- and 64-bit dtypes. Scalar distribution
-parameters must be finite for native execution. Float32 standard-normal
-draws retain NumPy execution when there are fewer chunks than compression
-workers. Eligible ``random`` draws generate directly inside compression
-blocks in any supported dimension, including padded blocks and partial edge
-chunks. Padding consumes no random values. N-D prefilters share a 64 MiB
-limit between their two chunk buffers. Unsupported prefilter configurations
-and the other native samplers use independent chunk generation with bounded
-packing buffers. Other configurations use compatibility chunk draws.
+C-Blosc2 generates and compresses the samples for :class:`~blosc2.NDArray`
+constructors. Each call reserves one :class:`numpy.random.SeedSequence`
+child. Each chunk gets an independent PCG64 stream derived from that child.
+Edge padding consumes no random numbers. Eligible ``random`` calls generate
+samples directly in compression blocks. The other samplers use a bounded pool
+of chunk buffers. Large chunks and registered storage callbacks use one
+synchronous chunk at a time.
 
 ``examples/ndarray/random-constructor.py`` is a runnable walkthrough: basic draws,
 reproducibility semantics, passing ``blosc2`` storage arguments through, a
@@ -49,9 +40,14 @@ consistently across the module:
   Supply ``cparams={"clevel": 1}`` to compress the samples. Explicit storage
   settings and a changed global compression level take precedence. Other
   distributions use the usual compression defaults.
-- Results are reproducible for a given ``(seed, call order, shape, chunks)``; changing
-  the chunk layout changes the values, since chunks map one-to-one to independent
-  ``SeedSequence`` streams.
+- The established seeded examples for ``random``, ``uniform``, ``integers``,
+  ``normal`` and ``standard_normal`` retain their exact PCG64 sequences.
+  For all distributions, the same build, seed, call order, shape and chunk
+  grid give repeatable samples across worker counts. Changing the grid changes
+  stream assignment. Floating-point kernels can round differently across
+  platforms. For correlated multivariate normals, the native covariance
+  factorization can give different seeded vectors from NumPy with the same
+  distribution.
 - :meth:`~Generator.gamma` and :meth:`~Generator.standard_gamma` rename numpy's
   distribution-shape parameter (itself called ``shape``) to ``shape_param``, and make it
   positional-only, to avoid colliding with the array-shape ``shape`` keyword.
@@ -65,9 +61,8 @@ consistently across the module:
   output shape is ``shape + (k,)``, and that trailing dimension is always kept whole
   within a chunk.
 - :meth:`~Generator.permutation`, :meth:`~Generator.permuted`, and
-  :meth:`~Generator.shuffle` are **not** chunk-parallel: whole-array shuffling is
-  inherently sequential, so these load the full array into memory and shuffle it
-  single-threaded rather than generating chunks independently. :meth:`~Generator.shuffle`
+  :meth:`~Generator.shuffle` use a single native stream and a full-sized scratch
+  buffer to permute records across chunk boundaries. :meth:`~Generator.shuffle`
   additionally requires its argument to already be a :class:`~blosc2.NDArray`, since it
   mutates it in place and returns ``None``, matching numpy.
 

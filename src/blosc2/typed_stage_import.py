@@ -81,24 +81,15 @@ def _check_reachable(nodes, root):
         _fail("Unreachable graph node")
 
 
-def _graph(document, policy, overrides=None):
-    _envelope(document, False)
-    if document["format"] != "menudet-graph-1":
-        _fail("Nested staged documents are unsupported")
-    records, root = document["nodes"], document["root"]
-    if (
-        type(records) is not list
-        or not 0 < len(records) <= 256
-        or type(root) is not int
-        or not 0 <= root < len(records)
-    ):
-        _fail("Invalid graph bounds")
+def _validate_nodes(records):
     for index, node in enumerate(records):
         if (
             type(node) is not dict
             or type(node.get("id")) is not int
             or node["id"] != index
             or type(node.get("include_initial", False)) is not bool
+            or type(node.get("binary16_scan", False)) is not bool
+            or type(node.get("array_statistics", False)) is not bool
         ):
             _fail("Invalid graph node ID")
         op = node.get("op")
@@ -131,8 +122,27 @@ def _graph(document, policy, overrides=None):
             }
             else set()
         )
+        if op in {"cumulative_sum", "cumulative_prod"}:
+            extra.add("binary16_scan")
+        if op in {"mean", "var", "std"}:
+            extra.add("array_statistics")
         if set(node) - common - extra:
             _fail("Unexpected graph node field")
+
+
+def _graph(document, policy, overrides=None):
+    _envelope(document, False)
+    if document["format"] != "menudet-graph-1":
+        _fail("Nested staged documents are unsupported")
+    records, root = document["nodes"], document["root"]
+    if (
+        type(records) is not list
+        or not 0 < len(records) <= 256
+        or type(root) is not int
+        or not 0 <= root < len(records)
+    ):
+        _fail("Invalid graph bounds")
+    _validate_nodes(records)
     nodes, names, dtypes = typed_nodes_from_records(records, overrides)
     _check_reachable(nodes, root)
     staged = _needs_stages(nodes, root)
@@ -205,6 +215,8 @@ def _graph(document, policy, overrides=None):
         }
         if root_record["op"] in {"cumulative_sum", "cumulative_prod"}:
             reduction["include_initial"] = bool(root_record.get("include_initial", False))
+            if root_record.get("binary16_scan"):
+                reduction["binary16_scan"] = True
     return plan, names, dtypes, reduction, original_inferred
 
 
@@ -353,8 +365,6 @@ def _staged(document, policy):
 
 def prepare_typed_document(data, handle_type, *, jit, require_jit, allow_where=True):
     """Validate an envelope once, then retain native typed ownership/metadata."""
-    if not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        raise NotImplementedError("Build with the C-Blosc2 typed executor")
     if not 0 < len(data) <= 1024**2:
         _fail("Invalid graph document size")
     configured, execution, compiler, math_backend = typed_graph_policy(jit, require_jit)

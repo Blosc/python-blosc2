@@ -245,7 +245,9 @@ def resident(args, dtype, rng):
     x = data.standard_normal(2048).astype(dtype)
     target = np.empty(a.shape[0], dtype=dtype)
     for matrix, layout in ((a, "C"), (np.asfortranarray(a), "F")):
-        tiled = partial(blosc2.blosc2_ext._matmul_float, matrix, x, target, output_shape=(len(target), 1))
+        ext = blosc2.blosc2_ext
+        run = ext._contract_views if hasattr(ext, "_contract_views") else ext._matmul_float
+        tiled = partial(run, matrix, x, target, output_shape=(len(target), 1))
         calls = {
             "tiled": tiled,
             "whole": whole_gemv(library, matrix, x, target),

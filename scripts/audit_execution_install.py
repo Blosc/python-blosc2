@@ -13,10 +13,20 @@ from pathlib import Path
 def audit(prefix, results, numerical, wasm=False):
     results.mkdir(parents=True, exist_ok=True)
     header = next(prefix.rglob("b2nd_exec.h"))
-    companion = list(prefix.rglob("b2nd_exec_kernel.h"))
-    assert bool(companion) == numerical, companion
-    public = set(re.findall(r"BLOSC_EXPORT\s+\w+\s+(b2nd_\w+)\s*\(", header.read_text()))
-    assert len(public) == 15, sorted(public)
+    headers = [header]
+    for name in ("b2nd_exec_kernel.h", "b2nd_matmul.h"):
+        companion = header.with_name(name)
+        assert companion.is_file() == numerical, companion
+        if numerical:
+            headers.append(companion)
+    public = set()
+    for path in headers:
+        declarations = re.findall(r"^BLOSC_EXPORT .+", path.read_text(), re.MULTILINE)
+        names = {name for line in declarations for name in re.findall(r"\b(b2nd_\w+)\s*\(", line)}
+        assert names, path
+        assert len(names) == len(declarations), path
+        public.update(names)
+    assert {"b2nd_exec_available", "b2nd_eval", "b2nd_execute"} <= public
     libraries = [
         p
         for p in prefix.rglob("*")

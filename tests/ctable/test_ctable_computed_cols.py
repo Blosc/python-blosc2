@@ -164,10 +164,6 @@ def test_safe_computed_column_graph_tracks_append_and_delete():
     np.testing.assert_array_equal(expr[:], [5, 10, 17])
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "menudet_descriptor_available", lambda: False)(),
-    reason="Installed runtime has no draft descriptor ABI",
-)
 @pytest.mark.parametrize(
     "mutation", ["hostile", "kernel_replacement", "artifact_replacement", "bindings", "dtype", "row_shape"]
 )
@@ -208,10 +204,6 @@ def test_safe_menudet_column_checks_cached_kernel_before_dtype(monkeypatch, muta
         expr.compute()
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "menudet_descriptor_available", lambda: False)(),
-    reason="Installed runtime has no draft descriptor ABI",
-)
 def test_safe_menudet_column_reuses_validated_native_handle(monkeypatch):
     from test_menudet_lazy import kernel
 
@@ -227,10 +219,6 @@ def test_safe_menudet_column_reuses_validated_native_handle(monkeypatch):
     np.testing.assert_array_equal(expr[:], [3, 4, 5])
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "menudet_descriptor_available", lambda: False)(),
-    reason="Installed runtime has no draft descriptor ABI",
-)
 def test_safe_menudet_column_metadata_does_not_evaluate_rows(monkeypatch):
     from test_menudet_lazy import kernel
 
@@ -666,6 +654,19 @@ def test_materialize_computed_column_physical_rows():
     np.testing.assert_allclose(t._cols["total_stored"][live_pos], all_expected[live_pos])
 
 
+def test_computed_column_projects_rows_before_execution(monkeypatch):
+    t = _make_invoice_table(100)
+    t.add_computed_column("total", lambda cols: cols["price"] * cols["qty"])
+    t.delete(1)
+    with monkeypatch.context() as guard:
+        guard.setattr(blosc2.LazyExpr, "__getitem__", lambda *a: pytest.fail("whole expression read"))
+        np.testing.assert_array_equal(t["total"][[98, 1, 0, 98]], [10000, 9, 1, 10000])
+        np.testing.assert_array_equal(t["total"][::-98], [10000, 1])
+        t.materialize_computed_column("total", new_name="stored")
+        t.refresh_generated_column("stored")
+    np.testing.assert_array_equal(t["stored"][[98, 1, 0, 98]], [10000, 9, 1, 10000])
+
+
 def test_materialize_computed_column_dtype_override():
     t = _make_invoice_table(4)
     t.add_computed_column("total", lambda cols: cols["price"] * cols["qty"])
@@ -847,7 +848,7 @@ def test_computed_columns_property():
 
 
 def test_computed_column_to_arrow():
-    pa = pytest.importorskip("pyarrow")
+    pytest.importorskip("pyarrow")
     t = _make_invoice_table(5)
     t.add_computed_column("total", lambda cols: cols["price"] * cols["qty"])
     at = t.to_arrow()

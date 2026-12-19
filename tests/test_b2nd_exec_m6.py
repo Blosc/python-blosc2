@@ -6,13 +6,7 @@ import numpy as np
 import pytest
 
 import blosc2
-from blosc2 import blosc2_ext
 from blosc2.graph_plan import NativeGraph
-
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="Build with the C-Blosc2 typed executor",
-)
 
 
 class _MetadataSource:
@@ -161,11 +155,6 @@ def test_generic_source_nd_broadcast_reduction_and_preflight_failures(monkeypatc
 
     # Resident masks read participating source lanes only.
     masked_src = _MetadataSource((8,), "float64")
-    if getattr(blosc2.blosc2_ext, "menudet_legacy_adapter_available", lambda: True)():
-        plan = NativeGraph.from_expression("sum(x, where=m)", {"x": "float64", "m": "bool"})
-        with pytest.raises(TypeError, match="NumPy or Blosc2"):
-            plan.evaluate_sources({"x": masked_src, "m": blosc2.asarray(np.ones(8, dtype=bool))})
-        assert masked_src.calls == 0
     typed_masked = NativeGraph.from_expression(
         "sum(x, where=m)", {"x": "float64", "m": "bool"}, jit=False, _executor="c-blosc2"
     )
@@ -173,13 +162,8 @@ def test_generic_source_nd_broadcast_reduction_and_preflight_failures(monkeypatc
     assert typed_masked.evaluate_sources({"x": masked_src, "m": mask}) == 12
     np.testing.assert_array_equal(np.concatenate(masked_src.seen_indices), np.arange(8)[mask])
     masked_src = _MetadataSource((8,), "float64")
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_masked_sources_available", lambda: False)():
-        assert typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)}) == 12
-        np.testing.assert_array_equal(np.concatenate(masked_src.seen_indices), np.arange(8)[mask])
-    else:
-        with pytest.raises(NotImplementedError, match="masked"):
-            typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)})
-        assert masked_src.calls == 0
+    assert typed_masked.evaluate_sources({"x": masked_src, "m": blosc2.asarray(mask)}) == 12
+    np.testing.assert_array_equal(np.concatenate(masked_src.seen_indices), np.arange(8)[mask])
 
 
 @pytest.mark.parametrize("scalar", [False, True])
@@ -223,6 +207,12 @@ def test_persisted_logical_partitions_rechunk_invariance(tmp_path, scalar):
     assert sub_a.tobytes() == sub_b.tobytes()
     expected_groups = 2 if not scalar else 4
     assert lazy_a._source_execution_report["evaluated_groups"] == expected_groups
+
+    item = (slice(None, None, -2), slice(None, None, 2))
+    stored = lazy_a.compute(item=item, chunks=(1, 2), blocks=(1, 1), urlpath=tmp_path / "out.b2nd")
+    np.testing.assert_array_equal(stored[:], out_a[item])
+    assert lazy_a._source_execution_report["route"] == "c-blosc2-logical-partitions"
+    assert lazy_a._source_execution_report["written_bytes"] == stored.nbytes
 
     # Persist via cframe & disk save/open; rechunk without altering logical group semantics.
     reopened_cf = blosc2.from_cframe(lazy_a.to_cframe())
@@ -381,7 +371,7 @@ def test_lazy_partition_bytedelta_admission_and_postfilter_fallback(binding):
         np.testing.assert_array_equal(lazy._cblosc2_partition_values((slice(None),)), expected)
     np.testing.assert_array_equal(lazy[:], expected)
     route = getattr(lazy, "_source_execution_report", {}).get("route")
-    assert (route == "c-blosc2-logical-partitions") is (binding == "bytedelta")
+    assert route == "c-blosc2-logical-partitions"
     if binding == "postfilter":
         assert postfilter_calls
 

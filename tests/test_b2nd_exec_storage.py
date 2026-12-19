@@ -9,11 +9,6 @@ from blosc2.graph_plan import NativeGraph
 from blosc2.menudet_kernel import MenudetError
 from conftest import admitted_storage_tasks
 
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires opt-in C-Blosc2 typed executor",
-)
-
 
 def storage_inputs():
     x = np.arange(35, dtype=np.float64).reshape(5, 7) + 10
@@ -41,13 +36,9 @@ def test_storage_read_only_destination(tmp_path):
     np.testing.assert_array_equal(blosc2.open(path, mode="r")[:], values)
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_storage_same_plan_different_layouts_and_no_python_reads(monkeypatch):
     inputs = storage_inputs()
-    adapter = NativeGraph.from_expression(
-        "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="adapter"
-    )
-    expected = adapter.evaluate_sources(inputs, tile_items=8)
+    expected = np.min(inputs["x"][:] + inputs["y"][:])
     typed = NativeGraph.from_expression(
         "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
     )

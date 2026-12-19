@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_native_first
-from conftest import admitted_tasks, typed_graph_route
+from conftest import admitted_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -84,12 +84,8 @@ def test_parallel_truth_late_fp_status_is_not_short_circuited(op, dtype, backend
     ],
 )
 def test_parallel_compressed_truth(op, dtype, backend, root_expression, monkeypatch):
-    import blosc2.native_graph as native
     from blosc2.storage_readers import StorageReader
 
-    if not getattr(blosc2.blosc2_ext, "native_graph_sources_available", lambda: False)():
-        pytest.skip("Installed extension does not implement graph storage readers")
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 4 * 128 * 1024)
     monkeypatch.setenv("ME_DSL_JIT_COMPILER", backend)
     values = (np.arange(4 * 128 * 1024 + 7) % 3).astype(dtype)
     x = blosc2.asarray(values, chunks=(128 * 1024,), blocks=(8192,))
@@ -108,7 +104,7 @@ def test_parallel_compressed_truth(op, dtype, backend, root_expression, monkeypa
         assert result.dtype == np.dtype("bool")
         assert bool(result) == bool(getattr(np, op)(values))
         report = expr._native_execution_report
-        assert report["route"] == typed_graph_route("parallel-prefilter-reduction", storage=True)
+        assert report["route"] == "c-blosc2-typed-storage"
         assert report["threads"] == admitted_tasks(2)
         assert report["reduction_buffer_bytes"] <= 1024 * 1024
         assert report["input_materialization_bytes"] == 0
@@ -176,12 +172,8 @@ def test_parallel_truth_comparison_maps(op, dtype):
 
 @pytest.mark.parametrize("op", ["any", "all"])
 def test_parallel_compressed_truth_preserves_late_status(op, monkeypatch):
-    import blosc2.native_graph as native
 
-    if not getattr(blosc2.blosc2_ext, "native_graph_sources_available", lambda: False)():
-        pytest.skip("Installed extension does not implement graph storage readers")
     size = 4 * 128 * 1024
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", size)
     values = np.full(size, 1 if op == "any" else 0, dtype="float64")
     factor = np.ones_like(values)
     values[size // 2] = np.inf
@@ -202,6 +194,6 @@ def test_parallel_compressed_truth_preserves_late_status(op, monkeypatch):
         assert flags & 1
         assert report["reduction_buffer_bytes"] <= 1024 * 1024
         assert report["input_materialization_bytes"] == 0
-        assert report["route"] == typed_graph_route("parallel-prefilter-reduction", storage=True)
+        assert report["route"] == "c-blosc2-typed-storage"
     finally:
         blosc2.set_nthreads(previous)

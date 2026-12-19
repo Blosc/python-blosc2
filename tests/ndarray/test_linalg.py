@@ -13,11 +13,10 @@ import numpy as np
 import pytest
 
 import blosc2
-import blosc2.linalg as blosc2_linalg
 import blosc2.utils as utils_mod
 from blosc2 import blosc2_ext
 from blosc2.lazyexpr import linalg_funcs
-from blosc2.utils import _toggle_miniexpr, npvecdot
+from blosc2.utils import npvecdot
 
 # Conditionally import torch for proxy tests
 try:
@@ -73,32 +72,6 @@ def test_matmul(ashape, achunks, ablocks, bshape, bchunks, bblocks, dtype):
         np.testing.assert_allclose(b2_res[()], np_res, rtol=1e-6)
 
 
-def test_toggle_miniexpr_updates_linalg_runtime_flag():
-    old_flag = utils_mod.try_miniexpr
-    try:
-        _toggle_miniexpr(False)
-        assert utils_mod.try_miniexpr is False
-        assert blosc2_linalg.try_miniexpr is False
-
-        _toggle_miniexpr(True)
-        assert utils_mod.try_miniexpr is True
-        assert blosc2_linalg.try_miniexpr is True
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def _set_pref_matmul_call_recorder(monkeypatch):
-    calls = []
-    original = blosc2.NDArray._set_pref_matmul
-
-    def wrapped_set_pref_matmul(self, inputs, fp_accuracy):
-        calls.append((self.shape, inputs["x1"].shape, inputs["x2"].shape, self.dtype))
-        return original(self, inputs, fp_accuracy)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_matmul", wrapped_set_pref_matmul)
-    return calls
-
-
 def test_matmul_backend_selection_modes():
     original_mode = blosc2_ext.get_matmul_block_backend()
     try:
@@ -142,77 +115,51 @@ def test_get_matmul_library_for_naive(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_matmul_uses_fast_path_for_supported_2d(monkeypatch, dtype):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(400, 400), dtype=dtype, chunks=(200, 200), blocks=(100, 100))
-        b = blosc2.full(shape=(400, 400), fill_value=2, dtype=dtype, chunks=(200, 200), blocks=(100, 100))
+    a = blosc2.ones(shape=(400, 400), dtype=dtype, chunks=(200, 200), blocks=(100, 100))
+    b = blosc2.full(shape=(400, 400), fill_value=2, dtype=dtype, chunks=(200, 200), blocks=(100, 100))
 
-        with warnings.catch_warnings():
-            # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64.
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(200, 200), blocks=(100, 100))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        # NumPy + Accelerate can emit spurious matmul RuntimeWarnings on macOS arm64.
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(200, 200), blocks=(100, 100))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        assert c._native_execution_report["route"] == "native-gemm"
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_matmul_fast_path_many_inner_blocks(monkeypatch, dtype):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(256, 384), dtype=dtype, chunks=(128, 192), blocks=(64, 64))
-        b = blosc2.full(shape=(384, 256), fill_value=2, dtype=dtype, chunks=(192, 128), blocks=(64, 64))
+    a = blosc2.ones(shape=(256, 384), dtype=dtype, chunks=(128, 192), blocks=(64, 64))
+    b = blosc2.full(shape=(384, 256), fill_value=2, dtype=dtype, chunks=(192, 128), blocks=(64, 64))
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(128, 128), blocks=(64, 64))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(128, 128), blocks=(64, 64))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        assert c._native_execution_report["route"] == "native-gemm"
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
-def test_matmul_integer_bypasses_float_prefilter(monkeypatch):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.int64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.int64, chunks=(100, 100), blocks=(50, 50))
+def test_matmul_native_integer(monkeypatch):
+    a = blosc2.ones(shape=(200, 200), dtype=np.int64, chunks=(100, 100), blocks=(50, 50))
+    b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.int64, chunks=(100, 100), blocks=(50, 50))
 
-        c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
+    c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
 
-        assert calls == []
-        np.testing.assert_allclose(c[:], np.matmul(a[:], b[:]), rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], np.matmul(a[:], b[:]), rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", ["int8", "uint64"])
 def test_native_integer_batched_matmul(dtype, tmp_path, monkeypatch):
-    if not getattr(blosc2_ext, "_matmul_integer_available", lambda: False)():
-        pytest.skip("Requires the C integer contraction")
     rng = np.random.default_rng(42)
     left = rng.integers(30, 120, (2, 1, 5, 135), dtype=dtype)
     right = rng.integers(30, 120, (1, 3, 135, 7), dtype=dtype)
     a = blosc2.asarray(left, chunks=(1, 1, 3, 33), urlpath=tmp_path / "left.b2nd")
     b = blosc2.asarray(right, chunks=(1, 2, 29, 4))
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Integer matrix product used the Python chunk loop")
-
-    monkeypatch.setattr(blosc2_linalg, "_matmul_chunked", forbidden)
     path = tmp_path / "product.b2nd"
     result = a @ b
     np.testing.assert_array_equal(result[:], left @ right)
@@ -223,283 +170,75 @@ def test_native_integer_batched_matmul(dtype, tmp_path, monkeypatch):
     np.testing.assert_array_equal(a[:], left)
 
 
-def test_integer_contractions_reuse_native_routes(monkeypatch, automatic_native_runtime):
-    if not getattr(blosc2_ext, "_matmul_integer_available", lambda: False)():
-        pytest.skip("Requires the C integer contraction")
+def test_integer_contractions_reuse_native_routes():
     left = np.arange(60, dtype=np.int8).reshape(5, 12)
     right = np.arange(84, dtype=np.int8).reshape(12, 7)
     a, b = blosc2.asarray(left), blosc2.asarray(right)
-    calls = []
-    native_matmul = blosc2_ext._matmul_integer
-
-    def matmul(*args):
-        calls.append(1)
-        return native_matmul(*args)
-
-    monkeypatch.setattr(blosc2_ext, "_matmul_integer", matmul)
-    np.testing.assert_array_equal(blosc2.tensordot(a, b, axes=1)[:], left @ right)
-    assert calls == [1]
-    original_sum = blosc2.LazyExpr.sum
-    routes = []
-
-    def sum_expr(expr, *args, **kwargs):
-        result = original_sum(expr, *args, **kwargs)
-        routes.append(expr._native_execution_report["route"])
-        return result
-
-    monkeypatch.setattr(blosc2.LazyExpr, "sum", sum_expr)
-    np.testing.assert_array_equal(blosc2.vecdot(a, a)[:], np.sum(left * left, axis=1, dtype="int8"))
-    assert routes == ["c-blosc2-typed-storage-sink"]
+    product = blosc2.tensordot(a, b, axes=1)
+    assert product._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_array_equal(product[:], left @ right)
+    dots = blosc2.vecdot(a, a)
+    assert dots._native_execution_report["route"] == "native-vecdot"
+    np.testing.assert_array_equal(dots[:], np.sum(left * left, axis=1, dtype="int8"))
 
 
-def test_matmul_falls_back_for_nd_inputs(monkeypatch):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(2, 40, 40), dtype=np.float64, chunks=(1, 20, 20), blocks=(1, 10, 10))
-        b = blosc2.full(
-            shape=(2, 40, 40), fill_value=2, dtype=np.float64, chunks=(1, 20, 20), blocks=(1, 10, 10)
-        )
+def test_native_matmul_with_nd_inputs(monkeypatch):
+    a = blosc2.ones(shape=(2, 40, 40), dtype=np.float64, chunks=(1, 20, 20), blocks=(1, 10, 10))
+    b = blosc2.full(
+        shape=(2, 40, 40), fill_value=2, dtype=np.float64, chunks=(1, 20, 20), blocks=(1, 10, 10)
+    )
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(1, 20, 20), blocks=(1, 10, 10))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(1, 20, 20), blocks=(1, 10, 10))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_matmul_falls_back_for_misaligned_blocks(monkeypatch, dtype):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(400, 400), dtype=dtype, chunks=(200, 200), blocks=(120, 100))
-        b = blosc2.full(shape=(400, 400), fill_value=2, dtype=dtype, chunks=(200, 200), blocks=(100, 100))
+def test_native_matmul_with_misaligned_blocks(monkeypatch, dtype):
+    a = blosc2.ones(shape=(400, 400), dtype=dtype, chunks=(200, 200), blocks=(120, 100))
+    b = blosc2.full(shape=(400, 400), fill_value=2, dtype=dtype, chunks=(200, 200), blocks=(100, 100))
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(200, 200), blocks=(120, 100))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(200, 200), blocks=(120, 100))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
-def test_matmul_falls_back_for_dtype_mismatch(monkeypatch):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float32, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
+def test_native_matmul_with_dtype_mismatch(monkeypatch):
+    a = blosc2.ones(shape=(200, 200), dtype=np.float32, chunks=(100, 100), blocks=(50, 50))
+    b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def test_matmul_limits_blas_threads_for_cblas(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    old_flag = utils_mod.try_miniexpr
-    calls = []
-
-    class FakeThreadpoolLimits:
-        def __init__(self, *, limits, user_api):
-            calls.append(("init", limits, user_api))
-
-        def __enter__(self):
-            calls.append("enter")
-            return self
-
-        def __exit__(self, exc_type, exc, tb):
-            calls.append(("exit", exc_type))
-            return False
-
-    monkeypatch.setattr(blosc2_linalg, "threadpool_limits", FakeThreadpoolLimits)
-    monkeypatch.setattr(blosc2_linalg.sys, "platform", "linux")
-    monkeypatch.setattr(blosc2.blosc2_ext, "get_selected_matmul_block_backend", lambda: "cblas")
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = np.matmul(a[:], b[:])
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-        assert calls == [("init", 1, "blas"), "enter", ("exit", None)]
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def test_matmul_keeps_blas_threads_over_limit(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    old_flag = utils_mod.try_miniexpr
-
-    def unexpected_threadpool_limits(*args, **kwargs):
-        raise AssertionError("threadpool_limits should not be used above the CBLAS block threshold")
-
-    monkeypatch.setattr(blosc2_linalg, "threadpool_limits", unexpected_threadpool_limits)
-    monkeypatch.setattr(blosc2.blosc2_ext, "get_selected_matmul_block_backend", lambda: "cblas")
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(400, 400), dtype=np.float64, chunks=(400, 400), blocks=(200, 200))
-        b = blosc2.full(
-            shape=(400, 400), fill_value=2, dtype=np.float64, chunks=(400, 400), blocks=(200, 200)
-        )
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(400, 400), blocks=(200, 200))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = np.matmul(a[:], b[:])
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def test_matmul_keeps_blas_threads_on_darwin(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    old_flag = utils_mod.try_miniexpr
-
-    def unexpected_threadpool_limits(*args, **kwargs):
-        raise AssertionError("threadpool_limits should not be used on darwin")
-
-    monkeypatch.setattr(blosc2_linalg, "threadpool_limits", unexpected_threadpool_limits)
-    monkeypatch.setattr(blosc2_linalg.sys, "platform", "darwin")
-    monkeypatch.setattr(blosc2.blosc2_ext, "get_selected_matmul_block_backend", lambda: "cblas")
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = np.matmul(a[:], b[:])
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def test_matmul_keeps_blas_threads_non_cblas(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    old_flag = utils_mod.try_miniexpr
-
-    def unexpected_threadpool_limits(*args, **kwargs):
-        raise AssertionError("threadpool_limits should not be used for non-cblas backends")
-
-    monkeypatch.setattr(blosc2_linalg, "threadpool_limits", unexpected_threadpool_limits)
-    monkeypatch.setattr(blosc2.blosc2_ext, "get_selected_matmul_block_backend", lambda: "naive")
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = np.matmul(a[:], b[:])
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-def test_matmul_keeps_blas_threads_no_tpctl(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    """Without threadpoolctl installed, the BLAS thread limit is left alone."""
-    old_flag = utils_mod.try_miniexpr
-    monkeypatch.setattr(blosc2_linalg, "threadpool_limits", None)
-    monkeypatch.setattr(blosc2.blosc2_ext, "get_selected_matmul_block_backend", lambda: "cblas")
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            expected = np.matmul(a[:], b[:])
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
 @pytest.mark.parametrize("dtype", [np.complex64, np.complex128])
-def test_matmul_complex_falls_back_to_chunked(monkeypatch, dtype):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.asarray(np.ones((100, 100), dtype=dtype))
-        b = blosc2.asarray(np.full((100, 100), 2 + 0j, dtype=dtype))
+def test_native_matmul_complex(monkeypatch, dtype):
+    a = blosc2.asarray(np.ones((100, 100), dtype=dtype))
+    b = blosc2.asarray(np.full((100, 100), 2 + 0j, dtype=dtype))
 
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            c = blosc2.matmul(a, b, chunks=(50, 50), blocks=(25, 25))
-            expected = np.matmul(a[:], b[:])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        c = blosc2.matmul(a, b, chunks=(50, 50), blocks=(25, 25))
+        expected = np.matmul(a[:], b[:])
 
-        assert calls == []
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
 
 
-def test_matmul_fast_path_failure_falls_back(monkeypatch):
-    monkeypatch.setattr(blosc2.blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
-    old_flag = utils_mod.try_miniexpr
-
-    def failing_set_pref_matmul(self, inputs, fp_accuracy):
-        raise RuntimeError("boom")
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_matmul", failing_set_pref_matmul)
-    try:
-        _toggle_miniexpr(True)
-        a = blosc2.ones(shape=(200, 200), dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-        b = blosc2.full(shape=(200, 200), fill_value=2, dtype=np.float64, chunks=(100, 100), blocks=(50, 50))
-
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
-            with pytest.warns(RuntimeWarning, match="falling back to chunked path"):
-                c = blosc2.matmul(a, b, chunks=(100, 100), blocks=(50, 50))
-            expected = np.matmul(a[:], b[:])
-
-        np.testing.assert_allclose(c[:], expected, rtol=1e-6, atol=1e-6)
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-# The matmul prefilter runs on C-Blosc2's threads when nthreads > 1 (none on WASM)
-PREFILTER_NTHREADS = [1, pytest.param(4, marks=pytest.mark.skipif(blosc2.IS_WASM, reason="no threads"))]
+MATMUL_NTHREADS = [1, pytest.param(4, marks=pytest.mark.skipif(blosc2.IS_WASM, reason="no threads"))]
 
 
 def _int_valued_operands(dtype, nthreads, shape=(200, 200)):
@@ -513,7 +252,6 @@ def _int_valued_operands(dtype, nthreads, shape=(200, 200)):
     return a, b, x1, x2, cparams
 
 
-# float16 and longdouble are kind "f" too, but the prefilter has float32/float64 kernels only
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -524,61 +262,13 @@ def _int_valued_operands(dtype, nthreads, shape=(200, 200)):
         ),
     ],
 )
-def test_matmul_fast_path_skips_float_dtypes_without_kernel(monkeypatch, dtype):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a, b, x1, x2, _ = _int_valued_operands(dtype, nthreads=1)
-        c = blosc2.matmul(x1, x2, chunks=(200, 200), blocks=(50, 50))
+def test_matmul_extended_float(monkeypatch, dtype):
+    a, b, x1, x2, _ = _int_valued_operands(dtype, nthreads=1)
+    c = blosc2.matmul(x1, x2, chunks=(200, 200), blocks=(50, 50))
 
-        assert calls == []
-        assert c.dtype == dtype
-        np.testing.assert_array_equal(c[:], np.matmul(a, b))
-    finally:
-        _toggle_miniexpr(old_flag)
-
-
-@pytest.mark.parametrize(
-    ("dtype1", "dtype2", "out_dtype"),
-    [
-        (np.complex128, np.complex128, np.complex128),
-        (np.bool_, np.bool_, np.bool_),
-        (np.int16, np.int16, np.int16),
-        (np.float16, np.float16, np.float16),
-        ([("x", "<f8")], [("x", "<f8")], [("x", "<f8")]),
-        (np.float32, np.float32, np.float64),
-        (np.float32, np.float64, np.float64),
-        # non-native byte order on any host
-        (np.dtype(np.float64).newbyteorder(),) * 3,
-    ],
-)
-def test_set_pref_matmul_rejects_dtypes_without_kernel(dtype1, dtype2, out_dtype):
-    # The prefilter runs without the GIL and cannot raise, so the dtypes are checked when it is set
-    x1 = blosc2.zeros((100, 100), dtype=dtype1, chunks=(100, 100), blocks=(50, 50))
-    x2 = blosc2.zeros((100, 100), dtype=dtype2, chunks=(100, 100), blocks=(50, 50))
-    out = blosc2.zeros((100, 100), dtype=out_dtype, chunks=(100, 100), blocks=(50, 50))
-    with pytest.raises(TypeError, match="fast matmul path"):
-        out._set_pref_matmul({"x1": x1, "x2": x2}, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
-    assert not out.schunk._has_prefilter
-
-
-@pytest.mark.parametrize("nthreads", PREFILTER_NTHREADS)
-@pytest.mark.parametrize("dtype", [np.float32, np.float64, np.int32, np.int64])
-def test_matmul_prefilter_supported_dtypes(dtype, nthreads):
-    # blosc2.matmul() only sends floats to the prefilter; the int kernels are driven directly
-    a, b, x1, x2, cparams = _int_valued_operands(dtype, nthreads)
-    out = blosc2.zeros((200, 200), dtype=dtype, chunks=(200, 200), blocks=(50, 50), cparams=cparams)
-    out._set_pref_matmul({"x1": x1, "x2": x2}, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
-    try:
-        data = np.empty(out.schunk.chunksize, dtype=np.uint8)
-        for nchunk in range(out.schunk.nchunks):
-            out.schunk.update_data(nchunk, data, copy=False)
-    finally:
-        out.schunk.remove_prefilter("miniexpr")
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
-        np.testing.assert_array_equal(out[:], np.matmul(a, b))
+    assert c._native_execution_report["route"] == "native-gemm"
+    assert c.dtype == dtype
+    np.testing.assert_array_equal(c[:], np.matmul(a, b))
 
 
 def _small_int_operands(mkn, dtype):
@@ -602,27 +292,20 @@ def _small_int_operands(mkn, dtype):
     ],
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("nthreads", PREFILTER_NTHREADS)
+@pytest.mark.parametrize("nthreads", MATMUL_NTHREADS)
 def test_matmul_fast_path_multichunk(monkeypatch, mkn, achunks, bchunks, dtype, nthreads):
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a, b = _small_int_operands(mkn, dtype)
-        cparams = blosc2.CParams(nthreads=nthreads)
-        x1 = blosc2.asarray(a, chunks=achunks, blocks=(50, 50), cparams=cparams)
-        x2 = blosc2.asarray(b, chunks=bchunks, blocks=(50, 50), cparams=cparams)
+    a, b = _small_int_operands(mkn, dtype)
+    cparams = blosc2.CParams(nthreads=nthreads)
+    x1 = blosc2.asarray(a, chunks=achunks, blocks=(50, 50), cparams=cparams)
+    x2 = blosc2.asarray(b, chunks=bchunks, blocks=(50, 50), cparams=cparams)
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
-            c = blosc2.matmul(x1, x2, chunks=(achunks[0], bchunks[1]), blocks=(50, 50), cparams=cparams)
-            expected = a @ b
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
+        c = blosc2.matmul(x1, x2, chunks=(achunks[0], bchunks[1]), blocks=(50, 50), cparams=cparams)
+        expected = a @ b
 
-        assert calls == []
-        assert c._native_execution_report["route"] == "native-gemm"
-        np.testing.assert_array_equal(c[:], expected)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_array_equal(c[:], expected)
 
 
 def _nan_padded(data, chunks, cparams):
@@ -644,29 +327,22 @@ def _nan_padded(data, chunks, cparams):
     ],
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("nthreads", PREFILTER_NTHREADS)
+@pytest.mark.parametrize("nthreads", MATMUL_NTHREADS)
 def test_matmul_fast_path_ignores_padding(monkeypatch, mkn, chunks, dtype, nthreads):
     # The prefilter multiplies whole blocks, so along K it also reads the chunks' padding,
     # which need not hold zeros (full() fills it as well)
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a, b = _small_int_operands(mkn, dtype)
-        cparams = blosc2.CParams(nthreads=nthreads)
-        x1 = _nan_padded(a, chunks, cparams)
-        x2 = _nan_padded(b, chunks, cparams)
+    a, b = _small_int_operands(mkn, dtype)
+    cparams = blosc2.CParams(nthreads=nthreads)
+    x1 = _nan_padded(a, chunks, cparams)
+    x2 = _nan_padded(b, chunks, cparams)
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
-            c = blosc2.matmul(x1, x2, chunks=chunks, blocks=(50, 50), cparams=cparams)
-            expected = a @ b
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
+        c = blosc2.matmul(x1, x2, chunks=chunks, blocks=(50, 50), cparams=cparams)
+        expected = a @ b
 
-        assert calls == []
-        assert c._native_execution_report["route"] == "native-gemm"
-        np.testing.assert_array_equal(c[:], expected)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_array_equal(c[:], expected)
 
 
 @pytest.mark.parametrize(
@@ -677,26 +353,18 @@ def test_matmul_fast_path_ignores_padding(monkeypatch, mkn, chunks, dtype, nthre
         ((100, 100), (50, 100), (100, 100)),  # A and B chunk K differently
     ],
 )
-def test_matmul_fast_path_needs_shared_chunk_grid(monkeypatch, achunks, bchunks, outchunks):
-    # The prefilter maps output chunks onto A's and B's chunks one to one; other layouts
-    # gave wrong results, errors or crashes there, so they must take the chunked path
-    old_flag = utils_mod.try_miniexpr
-    calls = _set_pref_matmul_call_recorder(monkeypatch)
-    try:
-        _toggle_miniexpr(True)
-        a, b = _small_int_operands((200, 200, 200), np.float64)
-        x1 = blosc2.asarray(a, chunks=achunks, blocks=(50, 50))
-        x2 = blosc2.asarray(b, chunks=bchunks, blocks=(50, 50))
+def test_matmul_independent_chunk_grids(monkeypatch, achunks, bchunks, outchunks):
+    a, b = _small_int_operands((200, 200, 200), np.float64)
+    x1 = blosc2.asarray(a, chunks=achunks, blocks=(50, 50))
+    x2 = blosc2.asarray(b, chunks=bchunks, blocks=(50, 50))
 
-        with warnings.catch_warnings():
-            warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
-            c = blosc2.matmul(x1, x2, chunks=outchunks, blocks=(50, 50))
-            expected = a @ b
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*encountered in matmul", category=RuntimeWarning)
+        c = blosc2.matmul(x1, x2, chunks=outchunks, blocks=(50, 50))
+        expected = a @ b
 
-        assert calls == []
-        np.testing.assert_array_equal(c[:], expected)
-    finally:
-        _toggle_miniexpr(old_flag)
+    assert c._native_execution_report["route"] == "native-gemm"
+    np.testing.assert_array_equal(c[:], expected)
 
 
 @pytest.mark.parametrize(
@@ -1503,13 +1171,13 @@ def test_linalgproxy(xp, dtype):
         num_args = len(argspec.args)
         # handle numpy 1.26
         if name == "permute_dims":
-            npfunc = blosc2.linalg.nptranspose
+            npfunc = utils_mod.nptranspose
         elif name == "concat" and not hasattr(np, "concat"):
             npfunc = np.concatenate
         elif name == "matrix_transpose":
-            npfunc = blosc2.linalg.nptranspose
+            npfunc = utils_mod.nptranspose
         elif name == "vecdot":
-            npfunc = blosc2.linalg.npvecdot
+            npfunc = npvecdot
         else:
             npfunc = getattr(np, name)
         if num_args > 2 or name in ("outer", "matmul"):
@@ -1529,6 +1197,24 @@ def test_linalgproxy(xp, dtype):
             foreign_matrix = np.asarray(foreign_matrix)
             res = npfunc(foreign_matrix, 0) if name == "expand_dims" else npfunc(foreign_matrix)
         np.testing.assert_array_equal(res, lexpr[()])
+
+
+def test_stored_layouts_read_irregular_fields(tmp_path):
+    data = np.zeros(63, dtype=[("x", ">i4"), ("y", "i2")])
+    data["x"] = np.arange(63)
+    owner = blosc2.asarray(data, chunks=(19,), blocks=(6,))
+    a = blosc2.reshape(owner.fields["x"], (7, 9), chunks=(3, 4), blocks=(2, 2))
+    expected = data["x"].reshape(7, 9)
+    for source in (a, expected):
+        transposed = blosc2.permute_dims(source, chunks=(5, 2))
+        assert transposed._native_execution_report["route"] == "native-view"
+        np.testing.assert_array_equal(transposed[:], expected.T)
+        np.testing.assert_array_equal(blosc2.diagonal(source, -2)[:], expected.diagonal(-2))
+    path = tmp_path / "layout.b2nd"
+    saved = blosc2.asarray(expected, urlpath=path)
+    with pytest.raises(ValueError, match="aliases"):
+        blosc2.permute_dims(saved, urlpath=path, mode="w")
+    np.testing.assert_array_equal(blosc2.open(path)[:], expected)
 
 
 def test_matmul_broadcast_batch_chunks():
@@ -1560,21 +1246,6 @@ def test_matmul_frame_backed_operands(storage, tmp_path):
     np.testing.assert_allclose(blosc2.matmul(a, b)[:], x @ y, rtol=1e-5)
 
 
-@pytest.mark.parametrize("storage", ["contiguous", "disk"])
-def test_set_pref_matmul_rejects_frame_backed_operands(storage, tmp_path):
-    # The prefilter itself refuses frames too, rather than leaving that to matmul's Python checks
-    x = np.ones((64, 64), dtype=np.float32)
-    if storage == "contiguous":
-        a = blosc2.asarray(x, contiguous=True)
-    else:
-        a = blosc2.asarray(x, urlpath=str(tmp_path / "x.b2nd"), mode="w")
-    b = blosc2.asarray(x)
-    out = blosc2.zeros((64, 64), dtype=np.float32)
-    for inputs in ({"x1": a, "x2": b}, {"x1": b, "x2": a}):
-        with pytest.raises(ValueError, match="frame-backed"):
-            out._set_pref_matmul(inputs, fp_accuracy=blosc2.FPAccuracy.DEFAULT)
-
-
 def test_bf16_blizz_gemv(tmp_path):
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
     rng = np.random.default_rng(42)
@@ -1599,7 +1270,7 @@ def test_bf16_blizz_gemv(tmp_path):
     reference = np.empty(a.shape[0], dtype="f4")
     fused = np.empty_like(reference)
     for result, use_fusion in ((reference, False), (fused, True)):
-        report = blosc2.blosc2_ext._matmul_float(
+        report = blosc2.blosc2_ext._contract_views(
             aa, x, result, output_shape=(len(a), 1), bf16_fused=use_fusion
         )
         assert (report["fused_blocks"] > 0) == use_fusion
@@ -1609,7 +1280,7 @@ def test_bf16_blizz_gemv(tmp_path):
         outputs = []
         for matrix, fuse in ((raw, False), (aa, False), (aa, True)):
             output = np.empty_like(reference)
-            assert blosc2_ext._matmul_float(
+            assert blosc2_ext._contract_views(
                 matrix, vector, output, output_shape=(len(a), 1), bf16_fused=fuse
             )
             outputs.append(output.view("u4"))
@@ -1620,7 +1291,7 @@ def test_bf16_blizz_gemv(tmp_path):
         a, chunks=aa.chunks, blocks=aa.blocks, cparams={"codec": blosc2.Codec.BLIZZ, "clevel": 6}
     )
     buffered = np.empty_like(reference)
-    report = blosc2_ext._matmul_float(high, x, buffered, output_shape=(len(a), 1), bf16_fused=True)
+    report = blosc2_ext._contract_views(high, x, buffered, output_shape=(len(a), 1), bf16_fused=True)
     assert not report["fused_blocks"]
     assert report["buffered_blocks"]
     np.testing.assert_array_equal(buffered.view("u4"), reference.view("u4"))
@@ -1645,7 +1316,7 @@ def test_bf16_blizz_gemv(tmp_path):
     mixed = np.concatenate((a[:128], wide, np.zeros_like(wide)))
     bands = blosc2.asarray(mixed, chunks=(128, 128), blocks=(8, 128), cparams={"codec": blosc2.Codec.BLIZZ})
     y = np.empty(len(mixed), dtype="f4")
-    report = blosc2_ext._matmul_float(bands, x, y, output_shape=(len(y), 1), bf16_fused=True)
+    report = blosc2_ext._contract_views(bands, x, y, output_shape=(len(y), 1), bf16_fused=True)
     assert report["fused_blocks"]
     assert report["raw_blocks"]
     assert report["special_blocks"]
@@ -1657,7 +1328,7 @@ def test_bf16_blizz_gemv(tmp_path):
     cancel = np.concatenate((half, -half)).reshape(1, -1)
     ones = np.ones(cancel.shape[1], dtype=dtype)
     out32 = np.empty(1, dtype="f4")
-    assert blosc2_ext._matmul_float(cancel, ones, out32, output_shape=(1, 1))
+    assert blosc2_ext._contract_views(cancel, ones, out32, output_shape=(1, 1))
     terms = cancel.astype("f8") * ones.astype("f8")
     assert abs(out32[0] - terms.sum()) <= np.finfo("f4").eps * cancel.size * np.abs(terms).sum()
 
@@ -1686,7 +1357,7 @@ def test_bf16_contractions(tmp_path):
     stored = blosc2.asarray(w, chunks=(16, 72), blocks=(4, 72), cparams=cp)
     for fused in (True, False):
         dst = np.empty((33, 7), dtype="f4")
-        report = blosc2_ext._matmul_float(stored, rhs, dst, bf16_fused=fused)
+        report = blosc2_ext._contract_views(stored, rhs, dst, bf16_fused=fused)
         assert bool(report["fused_blocks"]) == fused
         np.testing.assert_array_equal(dst, w.astype("f4") @ rhs.astype("f4"))
     for axis, other in [(-1, values((1, 4, 5, 65))), (-2, values((1, 4, 5, 1)))]:
@@ -1713,9 +1384,8 @@ def test_bf16_contractions(tmp_path):
         blosc2.tensordot(aa, aa, axes=([1, 1], [1, 1]))
 
 
-def test_bf16_single_rounding_fallback(monkeypatch):
+def test_bf16_single_rounding():
     dtype = np.bfloat16 if hasattr(np, "bfloat16") else pytest.importorskip("ml_dtypes").bfloat16
-    monkeypatch.setattr(blosc2_ext, "_matmul_float", lambda *args, **kwargs: None)
     a = np.ones((4, 1025), dtype)
     a[:, :2] = 256
     a[:, -1] = -512
@@ -1758,7 +1428,7 @@ def test_bf16_paired_dot_extreme_exponents():
     for cols in (2, 3):
         x = rhs[:, :cols].copy().view(dtype)
         result = np.empty((3, cols), dtype="f4")
-        assert blosc2_ext._matmul_float(w, x, result, bf16_fused=True)
+        assert blosc2_ext._contract_views(w, x, result, bf16_fused=True)
         np.testing.assert_array_equal(result, words.view(dtype).astype("f8") @ x.astype("f8"))
 
 

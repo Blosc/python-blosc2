@@ -17,12 +17,6 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-@pytest.fixture(autouse=True)
-def typed_executor():
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        pytest.skip("Requires the typed executor")
-
-
 def test_unavailable_flags_are_reported_and_raise_mask_rejected():
     x = np.arange(9, dtype=np.float64)
     plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=False, _executor="c-blosc2")

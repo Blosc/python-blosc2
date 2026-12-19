@@ -7,16 +7,15 @@
 """Chunk-parallel NumPy-quality random generators producing :class:`blosc2.NDArray`.
 
 Each chunk gets its own independent stream spawned from a root
-:class:`numpy.random.SeedSequence`. Eligible uniform, integer and normal draws
-use the C PCG64 writer. NumPy-backed distributions can fill chunks concurrently.
-Results are reproducible for a given ``(seed, call order, shape, chunks)``; changing
-the chunk layout changes the values, since the chunk grid determines the stream
-assignment.
+:class:`numpy.random.SeedSequence`. C-Blosc2 assigns the streams and generates
+the samples. Results are reproducible on the same build for a given seed,
+call order, shape and chunk grid, regardless of worker count. Transcendental
+functions and covariance factorization can differ across numerical libraries.
 """
 
 from __future__ import annotations
 
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+import operator
 from functools import lru_cache
 from typing import Any
 
@@ -25,14 +24,6 @@ import numpy as np
 import blosc2
 
 _INITIAL_DEFAULT_CLEVEL = blosc2.cparams_dflts["clevel"]
-
-
-def _chunk_slices(a: blosc2.NDArray):
-    for info in a.iterchunks_info():
-        yield tuple(
-            slice(c * s, min((c + 1) * s, sh))
-            for c, s, sh in zip(info.coords, a.chunks, a.shape, strict=False)
-        )
 
 
 def _materialize(x) -> np.ndarray:
@@ -46,61 +37,91 @@ def _numpy_uniform_uses_fma():
     return not np.array_equal(expected, -3.0 + 10.0 * values)
 
 
-def _native_random_parameters(dst, method, args, kwargs):
-    if method == "random":
-        return (0, 0.0, 1.0, 0, 0, False)
-    available = getattr(blosc2.blosc2_ext, "_random_sample_available", lambda: 0)()
-    if not available or (dst.ndim != 1 and available < 3):
-        return None
-    if method == "uniform" and dst.dtype == np.dtype("float64") and all(np.ndim(a) == 0 for a in args):
-        low, high = map(float, args)
-        if np.isfinite(low) and np.isfinite(high - low):
-            return (1, low, high - low, 0, 0, _numpy_uniform_uses_fma())
-    if method == "integers" and dst.dtype.kind in "iu" and dst.dtype.itemsize in (4, 8):
-        low, high = args
-        if isinstance(low, int | np.integer) and (high is None or isinstance(high, int | np.integer)):
-            low, high = (0, int(low)) if high is None else (int(low), int(high))
-            mask = (1 << (8 * dst.dtype.itemsize)) - 1
-            return (2, 0.0, 1.0, low & mask, high - low - (not kwargs["endpoint"]), False)
-    if blosc2.blosc2_ext._random_sample_available() >= 2:
-        # shortcut: retain short float32 draws until native sampling wins with fewer chunks.
-        if (
-            method == "standard_normal"
-            and dst.dtype in (np.dtype("float32"), np.dtype("float64"))
-            and (dst.dtype != np.dtype("float32") or dst.schunk.nchunks >= dst.cparams.nthreads)
-        ):
-            return (4, 0.0, 1.0, 0, 0, _numpy_uniform_uses_fma())
-        if method == "normal" and all(
-            isinstance(a, int | float | np.integer | np.floating) and np.isfinite(float(a)) for a in args
-        ):
-            return (3, float(args[0]), float(args[1]), 0, 0, _numpy_uniform_uses_fma())
-    return None
+def _seed_words(root):
+    def pack(seq):
+        for value in seq:
+            value = int(value)
+            yield value & 0xFFFFFFFF
+            while value > 0xFFFFFFFF:
+                value >>= 32
+                yield value & 0xFFFFFFFF
+
+    entropy = root.entropy
+    words = list(pack([entropy] if isinstance(entropy, int | np.integer) else entropy))
+    if root.spawn_key:
+        words.extend([0] * (root.pool_size - len(words)))
+        words.extend(pack(root.spawn_key))
+    return np.asarray(words, dtype=np.uint32)
 
 
-def _bounded_map(fn, n: int, max_workers: int):
-    # ponytail: window bounds peak memory to O(workers * chunk); a plain
-    # executor.map would submit all n chunks upfront and could buffer O(n).
-    window = 2 * max_workers
-    try:
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            pending = {ex.submit(fn, i): i for i in range(min(window, n))}
-            next_i = len(pending)
-            while pending:
-                done, _ = wait(pending, return_when=FIRST_COMPLETED)
-                for fut in done:
-                    del pending[fut]
-                    yield fut.result()
-                    if next_i < n:
-                        pending[ex.submit(fn, next_i)] = next_i
-                        next_i += 1
-    except RuntimeError:
-        # ponytail: some sandboxes (e.g. wasm32/Pyodide without pthreads) report a
-        # real nthreads count but can't actually start OS threads at all — submit()
-        # then raises "can't start new thread" on the very first call, before
-        # anything has been yielded. Fall back to serial generation rather than
-        # crashing; upgrade path is none needed, this is the correct behavior.
-        for i in range(n):
-            yield fn(i)
+def _scalar(value):
+    # The previous size=1 parameter check accepted scalars and singleton vectors.
+    if np.ndim(value) == 0:
+        return value
+    if np.shape(value) != (1,):
+        raise ValueError("Distribution parameters must be scalars or singleton vectors")
+    return value[0]
+
+
+def _axis(axis, ndim):
+    axis = operator.index(axis)
+    if not -ndim <= axis < ndim:
+        raise np.exceptions.AxisError(axis, ndim=ndim)
+    return axis % ndim
+
+
+_INT64_DRAWS = {
+    "binomial",
+    "geometric",
+    "hypergeometric",
+    "logseries",
+    "negative_binomial",
+    "poisson",
+    "zipf",
+    "multinomial",
+    "multivariate_hypergeometric",
+}
+
+
+def _integer_range(args, dtype, endpoint):
+    if dtype.kind not in "biu":
+        raise TypeError("integers requires a Boolean or integer dtype")
+    low, high = map(_scalar, args)
+    low, high = (0, int(low)) if high is None else (int(low), int(high))
+    high -= not endpoint
+    limits = (0, 1) if dtype.kind == "b" else (np.iinfo(dtype).min, np.iinfo(dtype).max)
+    if low > high or low < limits[0] or high > limits[1]:
+        raise ValueError(f"Invalid bounds for {dtype}")
+    return (low % (1 << (8 * dtype.itemsize)), high - low)
+
+
+def _vector_parameters(method, args, shape, dtype, b2_kwargs):
+    weights = data = None
+    count = 0
+    if method == "multivariate_hypergeometric":
+        data = np.require(args[0], dtype=np.int64, requirements=["C", "A"])
+        if data.ndim != 1:
+            raise ValueError("colors must be a one-dimensional array")
+        k, count = len(data), operator.index(args[1])
+    else:
+        weights = np.require(
+            args[1 if method == "multinomial" else 0], dtype=np.float64, requirements=["C", "A"]
+        )
+        k = len(weights)
+        if method == "multinomial":
+            count = int(_scalar(args[0]))
+        elif method == "multivariate_normal":
+            data = np.require(args[1], dtype=np.float64, requirements=["C", "A"])
+            if data.shape != (k, k):
+                raise ValueError("cov must be square with the same length as mean")
+    shape = ((shape,) if isinstance(shape, int | np.integer) else tuple(shape)) + (k,)
+    chunks = b2_kwargs.get("chunks")
+    if chunks is None:
+        chunks, _ = blosc2.compute_chunks_blocks(shape, dtype=dtype)
+        b2_kwargs["chunks"] = chunks[:-1] + (k,)
+    elif not len(chunks) or chunks[-1] != k:
+        raise ValueError(f"chunks[-1] must equal the trailing vector length {k}")
+    return shape, k, weights, data, count
 
 
 class Generator:
@@ -112,83 +133,56 @@ class Generator:
 
     def __init__(self, seed=None):
         self._root = seed if isinstance(seed, np.random.SeedSequence) else np.random.SeedSequence(seed)
+        self._words = _seed_words(self._root)
 
-    def _fill_chunks(self, dst, method, args, kwargs, chunk_shape_of) -> blosc2.NDArray:
-        call_ss = self._root.spawn(1)[0]
-        chunk_streams = call_ss.spawn(dst.schunk.nchunks)
-        parameters = _native_random_parameters(dst, method, args, kwargs)
-        if (
-            parameters is not None
-            and dst.ndim
-            and dst.schunk.chunksize <= 64 * 1024**2
-            and getattr(blosc2.blosc2_ext, "_random_pcg64_available", lambda: False)()
-        ):
-            words = np.empty((len(chunk_streams), 4), dtype=np.uint64)
-            mask = (1 << 64) - 1
-            for i, seed in enumerate(chunk_streams):
-                generator = np.random.default_rng(seed).bit_generator
-                if type(generator) is not np.random.PCG64:
-                    break
-                state = generator.state["state"]
-                word, inc = state["state"], state["inc"]
-                words[i] = word & mask, word >> 64, inc & mask, inc >> 64
+    def _fill(self, method, args, kwargs, shape, **b2_kwargs):
+        if shape is None:
+            raise TypeError("shape is required")
+        dtype = np.dtype(kwargs.get("dtype", np.int64 if method in _INT64_DRAWS else np.float64))
+        params = [0.0, 1.0, 0.0]
+        counts = [0, 0, 0]
+        bounds = (0, 0)
+        weights = data = None
+        k = 0
+        if method == "integers":
+            bounds = _integer_range(args, dtype, kwargs["endpoint"])
+        elif method == "choice":
+            if np.ndim(args[0]):
+                data = np.require(_materialize(args[0]), requirements=["C", "A"])
+                dtype, k = data.dtype, len(data)
             else:
-                kind, location, scale, offset, span, fused = parameters
-                native = (
-                    blosc2.blosc2_ext._random_pcg64(dst, words)
-                    if kind == 0
-                    else blosc2.blosc2_ext._random_sample(
-                        dst, words, kind, location, scale, offset, span, fused
-                    )
-                )
-                if native:
-                    return dst
-
-        slices = list(_chunk_slices(dst))
-
-        def gen(i):
-            rng = np.random.default_rng(chunk_streams[i])
-            return i, getattr(rng, method)(*args, size=chunk_shape_of(slices[i]), **kwargs)
-
-        if len(slices) <= 1 or blosc2.nthreads == 1:
-            results = (gen(i) for i in range(len(slices)))
+                k = operator.index(args[0])
+                dtype = np.dtype("int64")
+            if k <= 0:
+                raise ValueError("a must be positive or nonempty")
+            if kwargs["p"] is not None:
+                weights = np.require(kwargs["p"], dtype=np.float64, requirements=["C", "A"])
+        elif method in ("dirichlet", "multinomial", "multivariate_normal", "multivariate_hypergeometric"):
+            shape, k, weights, data, counts[0] = _vector_parameters(method, args, shape, dtype, b2_kwargs)
+        elif method == "hypergeometric":
+            counts = [int(_scalar(a)) for a in args]
+        elif method == "binomial":
+            counts[0], params[1] = int(_scalar(args[0])), float(_scalar(args[1]))
         else:
-            results = _bounded_map(gen, len(slices), blosc2.nthreads)
-
-        for i, buf in results:
-            dst[slices[i]] = buf
-        return dst
-
-    def _fill(self, method: str, args: tuple, kwargs: dict, shape, **b2_kwargs: Any) -> blosc2.NDArray:
-        if shape is None:
-            raise TypeError("shape is required")
-        dtype = getattr(np.random.default_rng(0), method)(*args, size=1, **kwargs).dtype
-        dst = blosc2.empty(shape, dtype=dtype, **b2_kwargs)
-        return self._fill_chunks(dst, method, args, kwargs, lambda sl: tuple(s.stop - s.start for s in sl))
-
-    def _fill_vector(
-        self, method: str, args: tuple, kwargs: dict, shape, k: int, **b2_kwargs: Any
-    ) -> blosc2.NDArray:
-        # Each draw produces a whole length-k vector, so the trailing dimension must
-        # never be split across chunks (a chunk can only hold complete draws).
-        if shape is None:
-            raise TypeError("shape is required")
-        shape = (shape,) if isinstance(shape, int | np.integer) else tuple(shape)
-        full_shape = shape + (k,)
-        dtype = getattr(np.random.default_rng(0), method)(*args, size=1, **kwargs).dtype
-
-        chunks = b2_kwargs.get("chunks")
-        if chunks is not None:
-            if tuple(chunks)[-1] != k:
-                raise ValueError(f"chunks[-1] must equal the trailing vector length {k}")
-        else:
-            # ponytail: reuse empty()'s own chunk-sizing heuristic instead of
-            # reimplementing it, then pin the non-splittable trailing dim to its full length.
-            b2_kwargs["chunks"] = blosc2.empty(full_shape, dtype=dtype).chunks[:-1] + (k,)
-
-        dst = blosc2.empty(full_shape, dtype=dtype, **b2_kwargs)
-        return self._fill_chunks(
-            dst, method, args, kwargs, lambda sl: tuple(s.stop - s.start for s in sl[:-1])
+            params[: len(args)] = [float(_scalar(a)) for a in args]
+            if method == "uniform":
+                params[1] -= params[0]
+                if not np.isfinite(params[1]):
+                    raise OverflowError("high - low range exceeds valid bounds")
+        return blosc2.blosc2_ext._random_generate(
+            self._root,
+            self._words,
+            method,
+            shape,
+            dtype,
+            params,
+            counts,
+            bounds,
+            k,
+            weights,
+            data,
+            _numpy_uniform_uses_fma(),
+            b2_kwargs,
         )
 
     def random(self, shape, dtype=np.float64, **kwargs: Any) -> blosc2.NDArray:
@@ -319,7 +313,8 @@ class Generator:
 
         Mirrors :meth:`numpy.random.Generator.standard_exponential`.
         """
-        return self._fill("standard_exponential", (), {"dtype": dtype, "method": method}, shape, **kwargs)
+        name = "standard_exponential" if method == "zig" else "standard_exponential_inv"
+        return self._fill(name, (), {"dtype": dtype}, shape, **kwargs)
 
     def standard_gamma(self, shape_param, /, *, shape, dtype=np.float64, **kwargs: Any) -> blosc2.NDArray:
         """Draw samples from a standard gamma distribution.
@@ -379,10 +374,10 @@ class Generator:
     def dirichlet(self, alpha, *, shape, **kwargs: Any) -> blosc2.NDArray:
         """Draw samples from a Dirichlet distribution. Mirrors :meth:`numpy.random.Generator.dirichlet`.
 
-        Output shape is ``shape + (len(alpha),)``; see :meth:`_fill_vector` — the
+        Output shape is ``shape + (len(alpha),)``; the
         trailing dimension holds one full draw and is never split across chunks.
         """
-        return self._fill_vector("dirichlet", (alpha,), {}, shape, len(alpha), **kwargs)
+        return self._fill("dirichlet", (alpha,), {}, shape, **kwargs)
 
     def multinomial(self, n, pvals, *, shape, **kwargs: Any) -> blosc2.NDArray:
         """Draw samples from a multinomial distribution. Mirrors :meth:`numpy.random.Generator.multinomial`.
@@ -390,7 +385,7 @@ class Generator:
         Output shape is ``shape + (len(pvals),)``; see :meth:`dirichlet` for the
         trailing-dimension note.
         """
-        return self._fill_vector("multinomial", (n, pvals), {}, shape, len(pvals), **kwargs)
+        return self._fill("multinomial", (n, pvals), {}, shape, **kwargs)
 
     def multivariate_hypergeometric(self, colors, nsample, *, shape, **kwargs: Any) -> blosc2.NDArray:
         """Draw samples from a multivariate hypergeometric distribution.
@@ -398,9 +393,7 @@ class Generator:
         Mirrors :meth:`numpy.random.Generator.multivariate_hypergeometric`. Output shape is
         ``shape + (len(colors),)``; see :meth:`dirichlet` for the trailing-dimension note.
         """
-        return self._fill_vector(
-            "multivariate_hypergeometric", (colors, nsample), {}, shape, len(colors), **kwargs
-        )
+        return self._fill("multivariate_hypergeometric", (colors, nsample), {}, shape, **kwargs)
 
     def multivariate_normal(self, mean, cov, *, shape, **kwargs: Any) -> blosc2.NDArray:
         """Draw samples from a multivariate normal distribution.
@@ -408,7 +401,20 @@ class Generator:
         Mirrors :meth:`numpy.random.Generator.multivariate_normal`. Output shape is
         ``shape + (len(mean),)``; see :meth:`dirichlet` for the trailing-dimension note.
         """
-        return self._fill_vector("multivariate_normal", (mean, cov), {}, shape, len(mean), **kwargs)
+        return self._fill("multivariate_normal", (mean, cov), {}, shape, **kwargs)
+
+    def _permute(self, x, axis, independent, kwargs):
+        from .lazyexpr import check_reopened_output
+
+        if not independent and isinstance(x, int | np.integer):
+            source, shape, dtype = None, (max(0, int(x)),), np.dtype("int64")
+        else:
+            source = x if isinstance(x, blosc2.NDArray) else np.asarray(x)
+            shape, dtype = source.shape, source.dtype
+            check_reopened_output({"source": source}, None, kwargs.get("urlpath"))
+        axis = -1 if independent and axis is None else _axis(axis, len(shape))
+        result = blosc2.empty(shape, dtype=dtype, **kwargs)
+        return blosc2.blosc2_ext._random_permute(self._root, self._words, source, result, axis, independent)
 
     def permutation(self, x, *, axis: int = 0, **kwargs: Any) -> blosc2.NDArray:
         """Return a shuffled copy of ``x`` (or of ``arange(x)`` if ``x`` is an int).
@@ -419,9 +425,7 @@ class Generator:
         ``x`` fully into memory and shuffles it single-threaded, rather than generating
         chunks independently in parallel.
         """
-        rng = np.random.default_rng(self._root.spawn(1)[0])
-        arr = np.arange(x) if isinstance(x, int | np.integer) else _materialize(x)
-        return blosc2.asarray(rng.permutation(arr, axis=axis), **kwargs)
+        return self._permute(x, axis, False, kwargs)
 
     def permuted(self, x, *, axis: int | None = None, **kwargs: Any) -> blosc2.NDArray:
         """Return a copy of ``x`` with elements permuted along ``axis`` (flattened if ``None``).
@@ -429,8 +433,7 @@ class Generator:
         Mirrors :meth:`numpy.random.Generator.permuted`. See :meth:`permutation` for the
         single-threaded, full-materialization caveat.
         """
-        rng = np.random.default_rng(self._root.spawn(1)[0])
-        return blosc2.asarray(rng.permuted(_materialize(x), axis=axis), **kwargs)
+        return self._permute(x, axis, True, kwargs)
 
     def shuffle(self, x: blosc2.NDArray, *, axis: int = 0) -> None:
         """Shuffle ``x`` in place along ``axis``. Mirrors :meth:`numpy.random.Generator.shuffle`.
@@ -441,10 +444,7 @@ class Generator:
         """
         if not isinstance(x, blosc2.NDArray):
             raise TypeError("blosc2.random.Generator.shuffle requires a blosc2.NDArray to shuffle in place")
-        rng = np.random.default_rng(self._root.spawn(1)[0])
-        arr = x[:]
-        rng.shuffle(arr, axis=axis)
-        x[:] = arr
+        blosc2.blosc2_ext._random_permute(self._root, self._words, x, x, _axis(axis, x.ndim), False)
 
 
 def default_rng(seed=None) -> Generator:

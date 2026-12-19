@@ -6,7 +6,7 @@
 """Qualify an integer hash, NOT an independent-sample random generator.
 
 Public portable authoring: @blosc2.menudet.
-The legacy-engine arm is an internal performance control, not a supported API.
+LazyUDF and the prepared kernel use the same C executor.
 Every route materializes an int32 NDArray with identical storage settings.
 Example: python bench/optim_tips/tip_11_dsl_random.py --items 20000000 --compiler cc
 """
@@ -50,7 +50,7 @@ def random_int32() -> np.int32:
 
 
 @SourceKernel
-def legacy_random_int32(seed):
+def udf_random_int32(seed):
     x = _flat_idx ^ seed  # noqa: F821
     x = (((x >> 16) ^ x) * 0x45D9F3B) & 0xFFFFFFFF
     x = (((x >> 16) ^ x) * 0x45D9F3B) & 0xFFFFFFFF
@@ -95,17 +95,13 @@ def prepare(variant, args):
 
         return compute, random_int32.specialize().has_jit, lazy
     lazy = blosc2.lazyudf(
-        legacy_random_int32,
+        udf_random_int32,
         (42,),
         shape=(args.items,),
         dtype=np.int32,
         chunks=(args.chunks,),
         blocks=(args.blocks,),
     )
-    if variant == "legacy-engine":
-        # Explicit internal control: bypass the Menudet compatibility adapter.
-        # This does NOT restore public legacy authoring or load a saved recipe.
-        lazy._legacy_source_recipe = True
     return lambda: lazy.compute(**storage), None, lazy
 
 
@@ -126,12 +122,8 @@ def worker(args):
         result = compute()
         first = perf_counter() - start
         peak = peak_rss()
-        legacy_probe = None
-        if args.worker == "legacy-engine":
-            source = legacy_random_int32.dsl_source.replace("(seed):", "():").replace("^ seed", "^ 42")
-            legacy_probe = result._dsl_jit_status(source, {})
-            if not legacy_probe["jit"]:
-                raise RuntimeError(f"Legacy control did not produce JIT code: {legacy_probe}")
+        if args.worker == "lazyudf":
+            has_jit = lazy._native_execution_report["jit"]
         assert result.dtype == np.dtype("int32")
         assert result.shape == (args.items,)
         output_grid = {"chunks": result.chunks, "blocks": result.blocks}
@@ -158,7 +150,6 @@ def worker(args):
                     "peak_rss_bytes": peak,
                     "peak_growth_bytes": max(0, peak - baseline),
                     "has_jit": has_jit,
-                    "legacy_jit_probe": legacy_probe,
                     "execution_report": getattr(lazy, "_source_execution_report", None)
                     or getattr(lazy, "_native_execution_report", None),
                     "output_grid": output_grid,
@@ -229,7 +220,7 @@ def main():
     parser.add_argument("--plot", action="store_true", help="regenerate the guide's hash comparison figure")
     parser.add_argument(
         "--worker",
-        choices=("numpy", "legacy-adapter", "legacy-engine", "menudet-serial", "menudet"),
+        choices=("numpy", "lazyudf", "menudet-serial", "menudet"),
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--memory-only", action="store_true", help=argparse.SUPPRESS)
@@ -238,9 +229,7 @@ def main():
         parser.error("require 1 <= items <= 2**32 and positive repeats/threads/chunks/blocks")
     if args.chunks % args.blocks or args.quality_items < 0:
         parser.error("chunks must be a multiple of blocks; quality-items must be nonnegative")
-    # Select the same explicit native backend for every internal control arm,
-    # including the direct legacy compilation probe. Menudet itself also
-    # honors jit_options(jit_backend=...) without environment mutation.
+    # Select the same explicit native backend for all variants.
     os.environ["ME_DSL_JIT_COMPILER"] = args.compiler
     if args.worker:
         worker(args)
@@ -284,7 +273,7 @@ def main():
         f"chunks={args.chunks:,}, blocks/partitions={args.blocks:,}; clevel=0"
     )
     rows = []
-    for variant in ("numpy", "legacy-engine", "legacy-adapter", "menudet-serial", "menudet"):
+    for variant in ("numpy", "lazyudf", "menudet-serial", "menudet"):
         row = run_worker(args, variant)
         memory = run_worker(args, variant, memory=True)
         row.update({key: memory[key] for key in ("peak_rss_bytes", "peak_growth_bytes")})
@@ -299,7 +288,7 @@ def main():
     modern_time = by_name["menudet"]["median_s"]
     print(
         f"Menudet: {by_name['menudet-serial']['median_s'] / modern_time:.2f}x faster than serial; "
-        f"{modern_time / by_name['legacy-engine']['median_s']:.2f}x legacy execution time"
+        f"{modern_time / by_name['lazyudf']['median_s']:.2f}x LazyUDF execution time"
     )
     quality = {}
     count = min(args.items, args.quality_items)

@@ -1,4 +1,515 @@
-# Compute migration: initial operation ledger
+# Compute migration operation ledger
+
+## Python next and C compute-migration
+
+The current work starts from Python `e289f952`, C `e4430485` and MiniExpr
+`fee26debc`. The Python build pins C-Blosc2 `20a9392f` for execution
+API version 2. Both consumers pin MiniExpr `3194e1d0`. The sections below
+this update describe earlier checkpoints.
+
+### Ownership and verification
+
+The last column names representative checks relative to the Python and C
+test directories, respectively. The installed C clients run without Python.
+
+| Public work | C entry points | Python test and standalone C check |
+|---|---|---|
+| Expressions, reductions, scans, masks, compressed destinations | `b2nd_plan_from_graph`, `b2nd_execute`, `b2nd_eval_extended` | `test_native_first.py`, `test_b2nd_exec_stages.py` / `installed-miniexpr/public-exec.c` |
+| Views, field projection, compaction, conversion | `b2nd_bind_views`, `b2nd_select_views`, `b2nd_cast_view` | `test_native_graph_sources.py` / `installed-miniexpr/public-exec.c` |
+| Ordering, index lookup and pruning | `b2nd_argsort_views`, `b2nd_index_lookup`, `b2nd_summary_candidates` | `ndarray/test_indexing.py`, `ctable/test_sort_by.py` / `installed-miniexpr/public-exec.c` |
+| Ramps, diagonals and generated arrays | `b2nd_integer_affine`, `b2nd_diagonal`, `b2nd_generate_flat` | `ndarray/test_ndarray.py` / `b2nd/test_b2nd_constructors.c`, `installed-miniexpr/public-exec-kernel.c` |
+| Products, contractions and norms | `b2nd_matmul_float_views`, `b2nd_contract`, `b2nd_norm` | `ndarray/test_linalg.py` / `b2nd/test_b2nd_matmul_views.c`, `installed-miniexpr/public-exec.c` |
+| Sampling, generators and permutations | `b2nd_random_generate`, `b2nd_random_permute`, `b2nd_sample_rows` | `test_random.py` / `installed-miniexpr/public-exec.c` |
+| Grouping, live rows, nulls and text | `b2nd_group_reduce`, `b2nd_isin`, `b2nd_compare_utf8` | `ctable/test_groupby.py`, `ctable/test_nullable.py` / `installed-miniexpr/public-exec.c` |
+| Prepared and authored kernels | `b2nd_plan_from_kernel`, `b2nd_bind_partitions` | `test_execution_cleanup.py`, `test_menudet_jit_parity.py` / `installed-miniexpr/public-exec-kernel.c` |
+
+Python still owns expression capture, metadata, object conversion, arbitrary
+user callbacks and Python storage providers. The FFT entry points still
+raise `NotImplementedError` as at the starting revision. Both NumPy 1.26 and
+2.x run the native dispatch checks.
+
+### Remaining Python execution
+
+The three remaining Python thread pools fetch data. In `lazyexpr.py`,
+`read_chunks_worker` prefetches persisted inputs for user callbacks.
+`proxy.py` and `ctable_remote_read.py` fetch remote ranges. Index and UTF-8
+readers can reorder physical offsets to combine reads. Python keeps list
+and object equality, plotting, iterator consumption, scalar expressions
+and dtype probes. Tracing the default tests on NumPy 1.26 and 2.x found
+only user functions in the old chunk evaluators `fast_eval` and
+`slices_eval`. The stateful multidimensional scan exception below applies
+to both memory-backed and file-backed arrays.
+
+### Qualification
+
+The cleaned wheels passed the default, heavy scan, documentation and
+installed-client checks on macOS and Linux ARM64. The Pyodide wheel passed
+the default, targeted and math suites under Node. Standalone C clients
+also passed on macOS x86-64 under Rosetta. Local Windows x64 and ARM64
+checks cover compilation. GitHub Actions runs the installed C client on
+Windows x64 and tests the Python wheels on Windows x64 and ARM64.
+
+Both ARM64 environments passed all 243 paired warm-time checks and
+their same-wheel controls. These include 205 comparisons with the
+preceding Python/C pair and 38 with earlier revisions. The historical
+prototype was reconstructed from the two changes to reduction admission.
+The original archive was unavailable. The [benchmarks](../bench/compute-migration/README.md)
+also compare public calls with installed C clients, including explicit
+memory limits. System-compiler JIT measurements are separate from the
+default interpreter. Use the per-call budget for short operations such
+as vector dot products, which can add a few microseconds. The 41 reductions
+and constructors that exceeded the budget in a separate single-run comparison
+passed repeated measurements in balanced order with same-wheel controls.
+
+### Implementation notes
+
+* The extension uses execution API version 2. The binding and C-Blosc2 share
+  one MiniExpr core. The obsolete artifact and array adapters, their build
+  modes and the Python prefilter reconstruction path have been removed.
+  Their comparison tests now exercise the typed executor against explicit
+  results, NumPy or a serialized graph round trip. Borrowed arithmetic maps
+  retain the native plan and use the same Menudet version as authored kernels.
+  The Python build requires compute enabled. Checks for individual features
+  guaranteed by API version 2 were removed. Runtime checks remain for
+  optional MiniExpr spans, extended ordering and hardware capabilities.
+  The install audit checks each declaration in the execution headers. It
+  also checks the kernel and matrix headers in builds that enable compute.
+* Python still evaluates scalar-only constants while constructing expressions.
+  This preserves short-circuit evaluation, arbitrary-precision integer powers
+  and exceptions such as division by zero. Metadata inference can also use
+  dummy arrays with one element. Actual array values use the C request,
+  including zero-dimensional array operands.
+* On wasm32, Python expressions bind NumPy's 32-bit default accumulator
+  for narrow integer sums and products. A private `NativeGraph` with
+  `AUTO` keeps the standalone C API's 64-bit accumulator. Explicit dtypes
+  take precedence in either interface. A borrowed Menudet map reports the
+  resolved backend, including system math on WebAssembly.
+
+* `NativeGraph.evaluate_sources` and explicit native execution also bind
+  compressed inputs to the staged reader. A repeated input may be decoded
+  on multiple stages. The logical reader size counts each bound source
+  once. The per-input decode counters include rereads. Multi-stage plans
+  use one worker with resident final output, including strided NumPy views.
+
+* Stored scalar, dictionary and UTF-8 column membership uses `b2nd_isin`.
+  It reuses the grouping hash table for candidates and the existing
+  bounded column reader. Python binds exactly representable literals.
+  C reads projected rows in view order and skips deleted rows. Variable-length Python
+  objects keep Python equality. Nulls and data NaNs remain distinct.
+* Nullable predicates count the unknown channel over live rows with a
+  masked native sum. Column null counts use a validity reduction or the
+  difference between live rows and non-null rows from `b2nd_group_reduce`.
+  That request can count variable-width UTF-8 values without decoding
+  Python strings. A fixed-shape sentinel column reduces each row first.
+  The resulting one-byte flags also feed the native count. Native Python
+  `None` cells keep their object identity test.
+
+* String expressions now lower embedded statistics, casts and positional
+  arguments through the shared graph adapter. A scalar reduction applies
+  an outer slice to the broadcast inputs. A partial reduction applies it to
+  the result. For example, `x - mean(x)` on a stored float64 array submits
+  two stages in one call and retains just the eight-byte mean between stages.
+  NumPy receivers keep integer means during integer variance and clamp a
+  negative variance divisor to zero. Blosc2 methods keep their signed
+  correction. The C executor converts to complex precision in the bounded
+  map workspace and converts integer moments in batches using the same
+  vector loops as array casts.
+  The graph node's `array_statistics` flag selects the array receiver's
+  handling of empty groups, integer results and degrees of freedom.
+  Both conventions are tested by the standalone client. Empty and invalid
+  counts are reported independently of IEEE status. Type inference no
+  longer runs a sample integer variance on a dummy array. This removes
+  spurious empty-group warnings and duplicate complex conversion warnings.
+  Half-precision moments retain the wider intermediate. For 250 repetitions
+  of 1 through 8 this gives the exact variance of 5.25 in place of 5.246.
+* NumPy 1.26 can choose a dtype based on the **value** of a reduction
+  scalar. When that decision is needed, the binding obtains the scalar
+  from C and binds the remaining map as a second native request. No array
+  arithmetic runs in the binding. A maximum at position 411 can require a
+  wider subtraction than a maximum at position 3 on the same int8 array.
+  NumPy 2 uses one staged request for these examples.
+* Stable ordering and index summaries preserve native extended precision.
+  The order key uses two 64-bit words per wide component, ignoring x87
+  padding. Spill and resident paths share the same projection. On Linux
+  Arm64 the ordering checks include adjacent values beyond double
+  precision, signed zeros, subnormals, infinities and NaNs, both byte
+  orders, complex keys, reversed views and forced spill.
+* Fixed-shape table summaries and row transforms bind the stored column
+  directly. Integer selectors, slices, reversed axes and singleton axes
+  preserve their logical order. The selected reader projects live rows
+  before a metadata-only reshape, so a flattened norm or arg-extremum
+  doesn't need a resident copy of the input column. Non-default scalar
+  column axes use the same live-row projection on fixed-width storage.
+* Platforms with a wider native `long double` also use
+  `b2nd_eval_extended` and `b2nd_select_extended` for arithmetic,
+  reductions, scans and compaction. These reuse the graph node encoding,
+  selected readers, conversion routines and selection writer. MiniExpr
+  components stop at double, so these requests run serially against
+  the C library in tiles of 128, with one complex value per node and
+  lane. Stored maps use the same 64 MiB staging threshold as explicit
+  outputs. Complex extrema return actual input values, correcting the
+  old infinite initial values with NaN imaginary parts. Complex moments
+  use squared magnitudes. Arithmetic means of opposite-endian inputs
+  return native-endian values as in NumPy. Public `reciprocal` retains
+  its existing meaning of `1.0 / x`.
+* Explicit numeric products and product scans of byte strings or Unicode
+  bind a text reader. It parses each requested tile with NumPy's conversion
+  rules, including Unicode decimal digits, then supplies numeric inputs to
+  the native reducer. This language-specific parsing belongs to the binding.
+  Arithmetic, prefix state and chunk traversal stay with the native request.
+* The old chunk evaluator and its backend switch have been removed for
+  built-in expressions. The `ne_evaluate` alias uses the resident execution
+  path while retaining caller name lookup and scalar short circuits. The
+  Python chunk iterator remains available to arbitrary UDF callbacks.
+* `b2nd_compare_utf8` compares the stored offsets and UTF-8 bytes directly
+  for scalar, column and one-dimensional string comparisons. Table
+  bindings pass validity sidecars and null sentinels. Both regular and
+  broadcast inputs share the grouping reader's 65,536 row and 4 MiB
+  per-column tile limits, with an exception for a single larger value.
+  Embedded NULs participate in comparisons. `b2nd_factorize_utf8` also
+  reuses that reader and the grouping hash table to return alphabetical
+  ranks or persistent first-occurrence codes. Each call decodes just
+  the new vocabulary for Python. The hash table checks full byte equality.
+  The compression-only installed consumer tests stub dispatch for the
+  comparison, mask-position, row-marking and index quantization calls.
+  `b2nd_eval_utf8` prepares typed MiniExpr formulas, expands one bounded
+  tile to UTF-32 and writes Boolean/numeric results directly or repacks
+  text into a new compressed byte blob and offset array. Cached widths are
+  local to the request. The conversion budget defaults to 64 MiB with a
+  single-row exception. `b2nd_unpack_utf8` handles explicit-width casts
+  and maximum codepoint sizing. NumPy's StringDType packing and decoding
+  of Python str objects stay at the Python boundary.
+* Table multi-key ordering now binds resident keys to
+  `b2nd_argsort_views`. A stable descending pass keeps equal strings tied,
+  so secondary keys and row order decide ties. Null indicators precede
+  value keys. Last-axis sorting uses the source thread allowance to sort
+  independent rows. For small 2-D chunks it reuses a private decoder only
+  when the entire row of chunks fits the budget after sort scratch.
+  Resident arrays and callback-provided records use the same last-axis
+  sorter through `b2nd_argsort_records`, including nested records, byte
+  strings and reversed strides. A resident sort needs one row of radix
+  scratch (16 bytes and at most one numerical field per element).
+  Compressed rows can spill on desktop platforms. On WASM, a row that
+  exceeds the compressed sort budget must fit resident memory together
+  with its output and scratch. Object comparisons can call user methods
+  and remain with the object provider. Sorting rejects a destination that
+  would replace the input file, including when a full index is reused.
+* Index builders submit resident runs to `b2nd_order_run`. Stored runs
+  use `b2nd_merge_index_runs` with two input windows and one output
+  window sized to the destination chunk. Equal keys use original row
+  positions as the tie-breaker, including NaNs and missing dates.
+  Independent workers sort contiguous ranges and merge disjoint output
+  intervals. Python manages the sidecar files and external run lifetimes.
+* `b2nd_index_lookup` handles bucket, partial, FULL and OPSI queries,
+  including FULL append runs, in-memory arrays and remote span readers.
+  It reads candidate keys before requesting matching IDs, excludes the
+  sorted tail of NaNs and NaTs, and returns row-order positions or a
+  bucket mask. The binding holds the C result as the NumPy array owner.
+  At most 1,024 chunks contribute to a batch. Decoder caches share 64 MiB
+  or one chunk per input for larger grids. Only stored or resident sources
+  can run on parallel workers. Remote callbacks stay synchronous. The
+  former Cython index module and its Python query pools have been removed.
+  `b2nd_index_quantize` rounds bucket keys down and leaves both zero signs
+  equal. Older buckets can contain a negative subnormal for negative zero,
+  so lookup includes that bin. Bounds retain fractional parts until the
+  inclusive and exclusive integer limits have been resolved. A text key
+  too long for the indexed field uses the ordinary text comparison.
+* `b2nd_mask_positions` collects physical row IDs and provides an early
+  exit for sparse gather probes. `b2nd_mark_rows` writes only touched mask
+  chunks. Sorted positions need one chunk buffer. Unordered positions
+  need one extra copy of the IDs. Stored Boolean array indexing binds the
+  mask directly to the C selection reader, including non-aligned blocks.
+* `b2nd_summarize` builds multiple levels over one column, including
+  segment boundaries that cross physical chunks. A Boolean validity mask
+  or typed null sentinel excludes nulls before checking NaNs. Indexed
+  table min/max fold only the summaries below the live watermark, then
+  read the remaining live values. `b2nd_summary_candidates` selects
+  segments without expanding all extrema in Python. Expression and explicit
+  validity callbacks are synchronous input providers. Complex columns
+  have lexicographic summaries for the automatic table index.
+* Column frequencies, unique values and live arg-extrema use
+  `b2nd_group_reduce`. A request with no keys tracks the logical position
+  of each live row before applying column validity. Counts sort by descending
+  group size with stable first-occurrence ties. A single Boolean min or max
+  stops on the first decisive value. Numeric sum, mean, standard deviation
+  and extrema use the array reducers, including on filtered views. Empty
+  filtered extrema raise without a separate count pass. A read or arithmetic
+  failure is no longer retried by a Python loop over the same column.
+* Fixed-shape column reductions bind the stored matrix directly. A dense
+  prefix is a slice. For reordered, filtered and nullable rows,
+  `b2nd_project_rows` borrows the ordered physical positions, translating
+  up to 256 offsets at a time. In-band null detection reduces a comparison
+  over the item axes. Physical predicates follow the sorted view order.
+  Row transforms use the same array reducers. `b2nd_norm` accepts vector
+  and matrix orders with double accumulation. Singular-value norms use
+  incremental QR and the covariance sampler's one-sided Jacobi rotations.
+  The triangular workspace depends on the shorter matrix dimension k,
+  with k(k+1) doubles for real inputs or 4k(k+1) for complex inputs. The
+  wrapper allows 64 MiB. An oversized workspace raises MemoryError before
+  reading matrix data. Empty positive maxima follow the NumPy 2.3 change.
+* Basic selections now bind slices, dropped dimensions, broadcast inputs and
+  record fields directly to C. A shared cache budget covers all compressed
+  inputs. User-provided or remote readers supply data at the callback boundary.
+  Reversed reductions previously returned identities for some nonempty slices.
+  A masked source is called at most once per tile for a direct predicate.
+  The mask excludes inactive positions from the read. Plain min and max can
+  retain the packed order because they do not return positions. Other
+  reductions and maps restore the original positions in the tile buffer.
+  Proxy fields can use the fetched cache directly. Read-only and bounded
+  caches retain ownership of fetching and eviction. Selected callbacks see
+  the projection of each operand, including broadcast dimensions.
+* SUMMARY index segments, BUCKET candidates and partial exact row sets bind to
+  `b2nd_select_views` in one request. A borrowed, sorted vector of segment
+  IDs describes the candidate domain. Readers map at most 256 offsets at
+  a time, including a short final segment. Matches retain absolute positions.
+  Chunk-local buckets can straddle two logical segments. C includes each
+  segment once and rechecks the predicate. Indexed vector reads cache a
+  physical block per input, including fixed-width string comparisons.
+  Table masks are limited to the exposed column extent. A remote or
+  bounded proxy supplies requested values through the source callback.
+  Fixed-width text readers accept the same borrowed storage callbacks.
+  C compares the fetched data and propagates the original read error.
+  Remote read exceptions propagate without replaying the predicate.
+  Nullable table queries no longer unpack candidate masks in a Python
+  chunk loop.
+  Compound field predicates can bind reduced scalars. The Python segment
+  pool and the separate full-mask scan have been removed. Query cache keys
+  distinguish rebound fields and skip independently mutable sources.
+  Selection binds weak comparison scalars at the input precision and
+  supports empty domains. Both arms of a conditional use the same scalar
+  binding rules as a binary operation. Full maps retain explicit compiler
+  and accuracy settings on the typed graph.
+  Exact matches and sorted records share one C sparse read per output
+  batch. Ordered positions coalesce adjacent selected blocks into a slice,
+  with at most a chunk of gather scratch. Unordered positions retain
+  duplicates and order, sorting up to 65,536 positions at a time.
+  The coordinate cache stores unsigned IDs. Both cold and warm argsorts
+  now expose signed int64 positions. Ordered selection plans the filter
+  once and can reuse the same positions for sorted records.
+* Public `clip` and `logaddexp` build composable expressions. The former
+  applies the lower bound first and preserves the input dtype. For 8-bit
+  integer inputs the latter now computes at the declared float32 precision.
+  The earlier Python callback rounded through NumPy's float16 loop.
+* Explicit map destinations can change dtype or broadcast the result.
+  The checked native cast finishes before the destination is touched.
+  Staged data above the resident limit uses a temporary mapping. Stored
+  maps with stateful Python postfilters request the original physical
+  regions, including repeated calls when output chunks split an input block.
+  Legacy evaluation options are checked at the public boundary.
+* Datetime and timedelta comparisons, addition and subtraction bind int64
+  counts. Unit promotion and missing values are explicit in the graph.
+  Calendar months use Gregorian year lengths. The same C dtype parser
+  checks array inputs and compressed sinks. Stored byte offsets are 64-bit
+  even on WebAssembly, where resident buffers remain address-space limited.
+* Complex sum, product, first-index extrema, truth, variance and standard
+  deviation share the typed map and reduction executor. Complex variance now
+  measures squared magnitudes about the mean, so `[1+1j, 3+3j]` gives real
+  variance 2. The old Python decomposition returned `2j`. With a real
+  accumulator the real part sets the mean. Masked arg-extrema count the
+  retained positions in logical order.
+* Graphs retain float16 rounding between maps and before reductions, and
+  round both complex components independently. The planner splits the graph
+  at those boundaries. A worker reuses an 8 KiB work area for all rounded
+  intermediates. Weak Python scalars bind at each use to the appropriate
+  half or complex precision. MiniExpr also preserves complex arithmetic
+  for weak scalar captures in standalone kernels. Its float64 extrema
+  reader avoids a spurious invalid flag from the seed's low word.
+  Floating truth reductions still inspect trailing signaling NaNs after
+  the Boolean result is known.
+  The binary `complex(real, imag)` constructor writes each component
+  separately, preserving signed zeros and infinities without arithmetic.
+  The `reciprocal` ufunc retains integer truncation in expressions and
+  under NumPy dispatch. Integer string results previously had an incidental
+  float64 container. The Python `blosc2.reciprocal(x)` API still returns
+  true division, as documented.
+  A sum of byte-swapped int32 true division now agrees with native-endian
+  int32 division, including the float32 result.
+* Sums, products and scans convert between real and complex values in C
+  scratch tiles. An explicit integer accumulator for mean preserves modular
+  summation and returns a float64 quotient. Integer variance and standard
+  deviation use that convention for both the mean and squared deviations.
+  Boolean accumulation uses logical OR. Floating-to-integer statistics
+  truncate and clamp selected values at the requested width.
+* Reductions bind byte-swapped complex views and treat fixed-width string
+  truth as a comparison against the empty string. A matching destination
+  keeps its direct sink. For another numeric dtype, the result stays private
+  until diagnostics have run. Masked degrees of freedom use the selected
+  count even when the denominator is zero or negative.
+  The former Python chunk reducer, moment decomposition and prefix loops
+  have been removed. Slices and whole-array requests use the same typed
+  reductions. A nonfinite correction uses a second native graph operation
+  so the underlying moment kernel still receives a finite parameter.
+  Supplying the private `_require_native=False` no longer selects a separate
+  reduction implementation.
+* Stateful Python postfilters retain physical chunk traversal on both
+  disk-backed and in-memory scans. The callback adapter supplies a strip
+  of chunks for the current group, including padded edge blocks when the
+  original reader included them. The C executor owns the prefix state.
+  The execution report includes the peak strip size. Irregular callback
+  selections can require the selected input to be held for reuse. Ordinary
+  variance reads each filtered value once. A filter that changes the value
+  on the second read will see fewer calls than with two-pass variance.
+* The C view binder checks signed strides, field offsets, byte order and
+  allocation extents. It widens IEEE binary16 on read. Half results use
+  nearest-even rounding after float32 arithmetic. Moment estimates may
+  differ in the last bits from half-precision intermediate arithmetic. Prefix
+  state rounds after every step, including across chunk and tile boundaries.
+* Numeric array conversion uses the same packing code as matrix panels.
+  Full aligned chunks can keep block order. The C writer visits only logical
+  values in padded chunks. A validated NumPy `astype` receiver can write a
+  selected resident result through the same conversions. Floating values
+  outside the range of the intermediate integer truncate and saturate, with
+  NaN mapped to zero and one invalid flag. Byte and short casts narrow from
+  signed int32. NumPy's out-of-range values vary with the platform and layout.
+  Text, structured fields and calendar unit conversions keep their dtype
+  conversion semantics. Reopening an input path as the conversion destination
+  fails before the file can be replaced.
+* Compressed maps and Boolean compaction use the same selected views for
+  record fields, resident arrays and independent chunk grids. The callback
+  sink aligns mixed-width inputs even on odd tiles. Automatic power
+  reductions use system math on Apple to avoid Accelerate reporting a
+  spurious divide-by-zero for zero raised to a positive integer.
+* Blizz and BYTEDELTA participate in native storage execution. The C map
+  writer stages a chunk when the output codec needs the complete block.
+* Reducing a single-arm query over all selected values uses a C mask.
+  Arg-extrema count positions in the compacted sequence. Empty filtered
+  means and extrema retain their public errors. Sliced scans use the
+  selected domain. String scans with powers use moderate lowering to keep
+  speculative reciprocal flags out of observable floating-point status.
+* Stable last-axis ordering now uses the same fixed-width projections as
+  1-D records. Rows that exceed the workspace budget merge temporary runs
+  straight into the destination. The full-index path merges sorted sidecars
+  and refines equal keys in C, retaining row order on ties. A shared record
+  cache limits repeated decodes for many small groups. Contiguous windows
+  on a single ordered index remain direct reads.
+* Ramps and diagonals use C block writers, including configured kernels,
+  sparse diagonals in opaque storage dtypes and buffered Blizz or DELTA
+  output. The flat generator preserves the chunk-relative traversal of
+  native complex ramps with `c_order=False`. Real ramps and byte-swapped
+  complex inputs retain global indexing. Byte-swapped complex linspace
+  now works with the same native-order result as arange. Python still
+  consumes user iterators in order and converts scalar fill values.
+
+* Matmul, outer, vecdot and arbitrary-axis tensordot now bind typed views
+  into one C panel planner. It handles promotion, conjugation, mixed storage,
+  leading broadcast dimensions and immediate compression into the requested
+  output. Float32/64 and BF16 projections retain specialized kernels. Each
+  registered Python storage callback runs on the requesting thread. The old
+  Python contraction loops, Cython block kernel and threadpoolctl dependency
+  have been removed.
+* Transpose, permutation, diagonal extraction, reshape and broadcast bind
+  a raw view to the C storage writer. Axis-aligned spans reuse a decoded
+  block across values. A writer stages one destination chunk and bounds
+  source caching separately. The insertion-order reshape option keeps the
+  old rule of reading a contiguous sequence from each chunk origin.
+
+* `CTable.sample` uses `b2nd_sample_rows` with the root PCG64 stream.
+  It samples without replacement and returns the chosen rows in physical
+  order. The selection takes one bit per live row and reads the validity
+  mask in spans. The dense partial shuffle also stores one swap per chosen
+  row. Across the two algorithms, all 330 cases matched NumPy, including
+  deleted rows and the 10,000-row boundary.
+* Array random sampling uses one SeedSequence reservation per call. This keeps
+  an externally supplied root's child count observable. C mixes each child
+  seed, runs PCG64, samples, packs and compresses. There is no Python
+  worker pool or per-chunk state list. A one-time NumPy probe selects fused
+  rounding. Scalar parameters include singleton vectors, as at the checkpoint.
+  All public distributions, choice with replacement and global permutations
+  have C entry points. Choice binds an in-memory population and optional
+  probabilities. Whole-array permutations use one full scratch array.
+  Registered storage callbacks use the synchronous chunk writer.
+* Established exact PCG64 examples for uniform, integer and normal draws
+  retain their sequences. Other distributions guarantee repeatability for a
+  fixed build, seed, call sequence, shape and chunk grid, independent of workers.
+  A macOS comparison of 276 outputs found exact agreement with the previous
+  wheel, including nested seeds, narrow integers, normal, gamma, small
+  Dirichlet concentrations, permutations and identity covariance. Correlated
+  multivariate draws can differ because the portable Jacobi factorization
+  chooses its own singular vectors. The covariance and mean remain the
+  contract. Multi-element scalar-distribution parameters already failed
+  the old size-one dtype probe. They are still rejected.
+* Array and CTable grouping share one C request for all built-in aggregates.
+  The executor binds record fields, per-column validity, live rows and UTF8
+  offsets directly. It counts argument positions among live rows and keeps
+  the first tie. Dense numeric bins can transfer to the hash table partway
+  through a scan without rereading input. The dictionary vocabulary, output
+  schema and conversion of Python objects stay with the binding. For user
+  callables, C collects non-null values in row order and Python invokes the
+  function once per nonempty group. This requires space for those values in
+  addition to group state. `engine="numpy"` remains a compatibility spelling.
+  The Cython groupby extension and Python per-chunk merge have been retired.
+  Computed keys and computed aggregation inputs remain unsupported as before.
+* Menudet logical partitions accept signed steps, inserted and dropped
+  axes and independently chunked destinations. C evaluates intersecting
+  groups and commits bounded output chunks. Authored DSL block groups still
+  restart at each original chunk edge on irregular grids. Array bindings
+  remain live even when operands use different chunk grids. LazyUDF retains
+  one prepared kernel keyed by captures, types and execution policy. The
+  cache never stores input arrays. Python callbacks remain explicit.
+  An authored array used as another expression's input can supply selected
+  values directly to C through `b2nd_bind_partitions`. The binding caches
+  up to 1 MiB of output per producer in addition to kernel and input scratch.
+  Reversed selections and block scalars preserve the original partition grid.
+  For computed and generated table columns, one schedule binds stored or
+  resident inputs. The leading batch dimension stays outside each row's
+  coordinate system. Columns broadcast within a row. A projection maps live
+  rows to storage before execution, including after deletion.
+  Computed scalar expressions bind each numeric operand to the requested
+  physical rows for display, sorting, gather and refresh. Materialization
+  targets the stored column directly for numeric maps. Non-numeric conversion
+  and expressions that require the complete domain can stage the result.
+* Comparisons, prefix, suffix and containment tests on native fixed-width
+  UTF-32 and byte strings supply Boolean tiles to maps, masks and row selection.
+  Interior zeros are significant. Only trailing zero padding is removed.
+  Active indexes still get the first opportunity to select matching positions.
+* The C storage executor handles lane-local compressed results, original
+  Menudet groups that coincide with storage blocks and input-free generators.
+  Other layouts retain the authored groups through the C partition executor.
+  Compression workers skip excluded predicate blocks and can leave wholly
+  excluded chunks untouched for scoped CTable reads. The block mask includes
+  padding in each chunk. When compression expands a chunk, the raw write
+  reuses its completed blocks without re-evaluating the kernel. The previous
+  Cython Menudet prefilter, private
+  partial-reduction bindings and two reduction headers have been removed.
+* On NumPy 1.26 array/scalar arithmetic and comparisons bind the scalar
+  at execution with the dtype selected by its value and the other operand.
+  The same scalar can have a different dtype at each use. The documented
+  multiplication-chain optimization for small powers applies on both NumPy
+  versions and may change last-bit rounding on 1.26. Complex division by a
+  NaN now reports invalid where floating-point flags are available. Nested
+  reduction scalars and complex sign retain their version-specific rules.
+* Complex views require the alignment of a real component. This also admits
+  valid WebAssembly arrays with 8-byte alignment for complex128.
+* Expressions that resolve a constructor or inner reduction submit the
+  resulting map to C. Basic reads can drop every dimension or insert new
+  axes. Small integer ufuncs with binary16 output preserve integer
+  subexpressions, evaluate the function in binary32 and round on output.
+* The earlier uniform-dtype Cython compiler and its decoder/cache loop are
+  also gone. Fixed-width string results use prepared Menudet partitions,
+  including on NumPy 1.26. The JS backend remains available for explicitly
+  requested WebAssembly DSL kernels. Other source kernels use the portable
+  interpreter on WebAssembly. An unsupported JS request raises before writing.
+  The loop, predicate, taxi and integer-hash benchmarks compare prepared
+  kernels with LazyUDF on the same C executor.
+* Mixed real and complex expressions now use the general MiniExpr map when
+  the ordered complex spans cannot represent the expression. The same span
+  code runs inside direct compressed writes. Individual operation diagnostics
+  remain available for the ordered spans. General maps report the union of
+  IEEE flags. Checked complex destinations and aliases stage results before
+  publication. Reversed prefix scans operate on the selected domain even
+  when a complex operand maps to real or Boolean output.
+
+* The typed executor now owns resident and compressed graph scheduling,
+  including configured kernels. The wrapper no longer maintains a pool,
+  distributes jobs, merges region partials or borrows a private resident
+  prefilter. Native worker calls participate in the wrapper's shutdown and
+  codec-registration barrier. Postfilters use GIL-aware bounded readers.
+* Nullable integer comparisons, nested two-arm selections, NaN and infinity
+  fills, and scans over those maps use the same expression plan. A plain
+  `out=None` no longer diverts an explicit reduction into a per-block
+  Python merge. Empty extrema raise the public error during admission.
+
+## Initial inventory
 
 This is an initial family inventory, not completion evidence. The wrapper-wide
 source audit, native feature additions, independent wheels, and calibrated

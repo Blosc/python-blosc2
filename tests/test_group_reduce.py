@@ -21,9 +21,6 @@ def test_group_reduce_size_and_sum_integer_keys():
 def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tmp_path):
     monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
     monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
-    monkeypatch.setattr("blosc2.groupby._MAX_RESIDENT_GROUP_BYTES", 0)
-    if not getattr(blosc2.blosc2_ext, "_group_counts_available", lambda: False)():
-        pytest.skip("Requires the C grouped-count executor")
     keys = blosc2.asarray(
         np.resize(np.array([65535, 3, 65535, 7, 3], dtype=np.uint16), 5000),
         chunks=(71,),
@@ -43,23 +40,27 @@ def test_native_group_counts_read_independent_compressed_columns(monkeypatch, tm
         np.testing.assert_array_equal(counts, expected)
 
 
-def test_small_resident_group_count_uses_resident_path(monkeypatch):
-    keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16))
+def test_resident_and_mixed_groups_use_one_request(monkeypatch):
+    native = blosc2.blosc2_ext._group_reduce_native
+    calls = []
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Small grouped count entered the bounded native path")
+    def spy(*args):
+        calls.append(args[2])
+        return native(*args)
 
-    monkeypatch.setattr(blosc2.blosc2_ext, "_group_counts", forbidden)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_group_reduce_native", spy)
+    keys = np.array([2, 1, 2], dtype=np.uint16)
     groups, counts = blosc2.group_reduce(keys)
     np.testing.assert_array_equal(groups, [1, 2])
     np.testing.assert_array_equal(counts, [1, 2])
+    _, sums = blosc2.group_reduce(keys, blosc2.asarray([1, 2, 3]), "sum")
+    np.testing.assert_array_equal(sums, [2, 4])
+    assert calls == [[("size", 0)], [("sum", 1)]]
 
 
 def test_native_group_sum_mean_reads_independent_columns(monkeypatch, tmp_path):
     monkeypatch.setitem(blosc2.ucodecs_registry, 255, ("unrelated", None, None))
     monkeypatch.setitem(blosc2.ufilters_registry, 255, (None, None))
-    if not getattr(blosc2.blosc2_ext, "_group_sum_mean_available", lambda: False)():
-        pytest.skip("Requires native grouped sums and means")
     keys = blosc2.asarray(
         np.resize(np.array([255, 3, 255, 7, 3], dtype=np.uint8), 100000),
         chunks=(4097,),
@@ -78,14 +79,10 @@ def test_native_group_sum_mean_reads_independent_columns(monkeypatch, tmp_path):
         np.testing.assert_array_equal(result, expected)
 
 
-def test_unsorted_group_sum_retains_compatibility_path(monkeypatch, tmp_path):
+def test_unsorted_group_sum_preserves_dense_order(tmp_path):
     keys = blosc2.asarray(np.array([2, 1, 2], dtype=np.uint16), urlpath=tmp_path / "keys.b2nd")
     values = blosc2.asarray(np.array([1.0, 2.0, 3.0]))
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Unsorted grouped sum entered the sorted native route")
-
-    monkeypatch.setattr(blosc2.blosc2_ext, "_group_sum_mean", forbidden)
     groups, result = blosc2.group_reduce(keys, values, op="sum", sort=False)
     np.testing.assert_array_equal(groups, [1, 2])
     np.testing.assert_array_equal(result, [2.0, 4.0])
@@ -156,3 +153,20 @@ def test_group_reduce_rejects_bad_inputs():
         blosc2.group_reduce(np.arange(3), np.arange(2), op="sum")
     with pytest.raises(ValueError):
         blosc2.group_reduce(np.arange(3), op="bad")
+
+
+def test_group_record_fields_promote_dense_bins_without_replaying(monkeypatch):
+    a = np.zeros(70001, dtype=[("k", "i4"), ("v", "f8")])
+    a["k"] = np.arange(len(a)) % 2
+    a["k"][-2:] = [-3, 1000000]
+    a["v"] = 1
+    a["v"][1] = np.nan
+    stored = blosc2.asarray(a, chunks=(1021,))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A grouped field was read in Python")
+
+    monkeypatch.setattr(blosc2.NDField, "__getitem__", forbidden)
+    groups, sums = blosc2.group_reduce(stored.fields["k"], stored.fields["v"], op="sum", sort=True)
+    np.testing.assert_array_equal(groups, [-3, 0, 1, 1000000])
+    np.testing.assert_array_equal(sums, [1, 35000, 34998, 1])

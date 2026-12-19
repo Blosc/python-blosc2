@@ -441,6 +441,26 @@ def ordered_pair(storage):
 
 
 @pytest.mark.parametrize("storage", ["mask", "sentinel"])
+def test_null_reads_use_native_rows(monkeypatch, storage):
+    t = ordered_pair(storage)
+    t.delete(1)
+    view = t.sort_by("k", view=True)
+    column = view.v
+    unknown = column > 5
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("null reads cannot gather the Python value column")
+
+    monkeypatch.setattr(type(column), "__getitem__", forbidden)
+    for source in (column, unknown):
+        assert source.is_null().tolist() == [True, False, False, False]
+        assert source.notnull().tolist() == [False, True, True, True]
+    monkeypatch.setattr(type(unknown), "is_null", forbidden)
+    monkeypatch.setattr(type(column._nulls), "null_mask", forbidden)
+    assert column.null_count() == unknown.null_count() == 1
+
+
+@pytest.mark.parametrize("storage", ["mask", "sentinel"])
 def test_reductions_on_an_ordered_view_pair_the_right_rows(storage):
     """Values arrive physically ordered, so the null flags must too.
 
@@ -906,6 +926,29 @@ def test_isin_keeps_nan_a_value():
 
 def test_isin_on_an_empty_column():
     assert simple([])["a"].isin([1, None]).tolist() == []
+
+
+@pytest.mark.parametrize(("label", "spec", "value"), WRITEABLE_SPECS)
+def test_isin_binds_stored_values(monkeypatch, label, spec, value):
+    t = simple([value, value, None, value], spec)
+    t.delete(1)
+    col = t["a"]
+
+    def unexpected_read(*args):
+        pytest.fail("Membership should read the stored column in C")
+
+    monkeypatch.setattr(type(col), "__getitem__", unexpected_read)
+    assert col.isin([]).tolist() == [False] * 3
+    assert col.isin([value]).tolist() == [True, False, True]
+    assert col.isin([None]).tolist() == [False, True, False]
+
+
+def test_isin_does_not_truncate_literals():
+    col = simple([0, 1, None], blosc2.int8(null_storage="mask"))["a"]
+    assert col.isin([1.5, 257, 1j, "0"]).tolist() == [False] * 3
+    assert col.isin([1 + 0j, None]).tolist() == [False, True, True]
+    col = simple(["abcd"], blosc2.string(max_length=4))["a"]
+    assert col.isin(["abcde"]).tolist() == [False]
 
 
 # ---------------------------------------------------------------------------

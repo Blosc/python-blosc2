@@ -172,26 +172,21 @@ def test_iXXX(array_fixture):
     np.testing.assert_allclose(res[:], nres, rtol=1e-6)
 
 
-def test_complex_evaluate(array_fixture):
-    sa1, sa2, nsa1, nsa2, a1, a2, a3, a4, na1, na2, na3, na4 = array_fixture
+@pytest.mark.parametrize("sliced", [False, True])
+def test_complex_evaluate(array_fixture, sliced):
+    _, _, _, _, a1, a2, a3, a4, na1, na2, na3, na4 = array_fixture
     expr = blosc2.tan(a1) * (blosc2.sin(a2) * blosc2.sin(a2) + blosc2.cos(a3)) + (blosc2.sqrt(a4) * 2)
     expr += 2
-    nres = ne_evaluate("tan(na1) * (sin(na2) * sin(na2) + cos(na3)) + (sqrt(na4) * 2) + 2")
-    res = expr.compute()
-    # A float64 result can still contain float32 transcendental intermediates.
-    # Different math backends can round those differently before cancellation.
-    rtol = 5e-7 if any(x.dtype == np.float32 for x in (na1, na2, na3, na4)) else 1e-7
-    np.testing.assert_allclose(res[:], nres, rtol=rtol)
-
-
-def test_complex_getitem_slice(array_fixture):
-    sa1, sa2, nsa1, nsa2, a1, a2, a3, a4, na1, na2, na3, na4 = array_fixture
-    expr = blosc2.tan(a1) * (blosc2.sin(a2) * blosc2.sin(a2) + blosc2.cos(a3)) + (blosc2.sqrt(a4) * 2)
-    expr += 2
-    nres = ne_evaluate("tan(na1) * (sin(na2) * sin(na2) + cos(na3)) + (sqrt(na4) * 2) + 2")
-    sl = slice(100)
-    res = expr[sl]
-    np.testing.assert_allclose(res, nres[sl])
+    sl = slice(100) if sliced else slice(None)
+    actual = expr[sl] if sliced else expr.compute()[:]
+    tangent, sine, cosine, root = np.tan(na1), np.sin(na2), np.cos(na3), np.sqrt(na4)
+    expected = tangent * (sine * sine + cosine) + root * 2 + 2
+    # Cancellation can amplify one-ULP differences in single-precision functions.
+    if np.float32 in (tangent.dtype, sine.dtype):
+        scale = np.abs(tangent) * (sine * sine + np.abs(cosine)) + root * 2 + 2
+        assert np.all(np.abs(actual - expected[sl]) <= 4 * np.finfo(np.float32).eps * scale[sl])
+    else:
+        np.testing.assert_allclose(actual, expected[sl])
 
 
 def test_reductions(array_fixture):
@@ -676,14 +671,17 @@ def test_fields_indexing():
     # Get first true element
     sliced = expr.compute(idx)
     gotitem = expr[idx]
+    assert expr._native_execution_report["route"] == "compressed-selection"
+    assert sliced.shape == (1,)
     np.testing.assert_array_equal(sliced[()], gotitem)
     np.testing.assert_array_equal(gotitem, temp[idx])
 
-    # Should return void arrays here.
-    sliced = expr.compute(0)  # typically gives array of zeros
-    gotitem = expr[0]  # gives an error
+    sliced = expr.compute(0)
+    gotitem = expr[0]
+    assert expr._native_execution_report["route"] == "compressed-selection"
+    assert sliced.shape == gotitem.shape == (0,)
     np.testing.assert_array_equal(sliced[()], gotitem)
-    np.testing.assert_array_equal(gotitem, temp[0])
+    assert gotitem.dtype == temp.dtype
 
     # Remove file
     blosc2.remove_urlpath("sa-1M.b2nd")
@@ -779,11 +777,25 @@ def test_datetime_comparison_two_operands(datetime_sarray):
 
 
 def test_datetime_comparison_mixed_units(datetime_sarray):
-    # Different units cannot be compared as raw counts; NumPy promotes to the
-    # finer one, and the fallback must do the same
+    # Different units cannot be compared as raw counts.
     npa, sa = datetime_sarray
     t0 = np.datetime64(10500, "ms")
     np.testing.assert_array_equal((sa["time"] < t0)[:], npa["time"] < t0)
+
+
+def test_datetime_count_map_and_selection(native_graph_runtime):
+    month = np.array(["1899-12", "1900-03", "2000-03", "NaT", "2001-02"], dtype="M8[M]")
+    origin = np.full(month.size, np.datetime64("1900-03-01"))
+    stored = blosc2.asarray(month, chunks=(3,), blocks=(2,))
+    delta = stored - origin
+    actual = delta.compute(chunks=(2,), blocks=(1,))
+    assert actual.dtype == np.dtype("m8[D]")
+    np.testing.assert_array_equal(actual[:], month - origin)
+    assert delta._native_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    assert delta._native_execution_report.get("output_copy_bytes", 0) == 0
+    expr = (stored > origin).where(stored)
+    np.testing.assert_array_equal(expr[:], month[month > origin])
+    assert expr._native_execution_report["route"] == "compressed-selection"
 
 
 def test_datetime_comparison_nat():

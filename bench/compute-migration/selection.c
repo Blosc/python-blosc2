@@ -2,8 +2,10 @@
 #undef NDEBUG
 #include <b2nd_exec.h>
 #include <assert.h>
+#include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/resource.h>
 #include <time.h>
 
 static double now(void) {
@@ -21,6 +23,7 @@ int main(int argc, char **argv) {
   cp.typesize = 4;
   cp.compcode = BLOSC_ZSTD;
   cp.clevel = 1;
+  cp.splitmode = BLOSC_AUTO_SPLIT;
   cp.nthreads = argc > 1 ? (int16_t)atoi(argv[1]) : 12;
   cp.filters[BLOSC2_MAX_FILTERS - 1] = BLOSC_SHUFFLE;
   blosc2_dparams dp = BLOSC2_DPARAMS_DEFAULTS;
@@ -37,6 +40,7 @@ int main(int argc, char **argv) {
   b2nd_exec_input_spec_t specs[] = {{"x", B2ND_DTYPE_INT32, 0}, {"y", B2ND_DTYPE_INT32, 0}};
   b2nd_exec_error_t error = B2ND_EXEC_ERROR_INITIALIZER;
   b2nd_expr_options_t expr = B2ND_EXPR_OPTIONS_INITIALIZER;
+  double prepare_start = now(), cold = 0;
   b2nd_plan_t *plan = NULL;
   assert(b2nd_plan_from_expr("(x > 200) & (y < 2)", specs, 2, NULL, &expr, &plan, &error) == 0);
   b2nd_exec_input_meta_t meta[2] = {B2ND_EXEC_INPUT_META_INITIALIZER, B2ND_EXEC_INPUT_META_INITIALIZER};
@@ -61,6 +65,7 @@ int main(int argc, char **argv) {
     assert(ctx && b2nd_empty(ctx, &out) == 0);
     assert(b2nd_select_fields(schedule, sources, offsets, types, 2, sources[0], false,
                              out, NULL, 0, 64*1024*1024, &report, &error) == 0);
+    if (r == -10) cold = now() - prepare_start;
     if (r >= 0) elapsed += now() - start;
     if (r == 0) {
       assert(b2nd_to_cbuffer(out, actual, sizeof(actual)) == 0);
@@ -71,8 +76,12 @@ int main(int argc, char **argv) {
     b2nd_free(out);
     b2nd_free_ctx(ctx);
   }
-  printf("{\"ns\":%.0f,\"tasks\":%zu,\"decodes\":%zu,\"decoded_bytes\":%zu,"
+  struct rusage usage;
+  assert(getrusage(RUSAGE_SELF, &usage) == 0);
+  printf("{\"cold_ns\":%.0f,\"peak_rss\":%ld,\"input_cbytes\":[%" PRId64 ",%" PRId64 "],"
+         "\"ns\":%.0f,\"tasks\":%zu,\"decodes\":%zu,\"decoded_bytes\":%zu,"
          "\"decode_buffer_bytes\":%zu,\"gather_bytes\":%zu}\n",
+         cold * 1e9, usage.ru_maxrss, sources[0]->sc->cbytes, sources[1]->sc->cbytes,
          elapsed/repeats*1e9, report.tasks, report.decodes, report.decoded_bytes,
          report.decode_bytes, report.gather_bytes);
 #if B2ND_SELECT_API >= 5

@@ -379,6 +379,7 @@ def _prepare_menudet_kernel(
     cardinality="elementwise",
     ndim=0,
     jit=False,
+    _cache_owner=None,
 ):
     """Prepare once from a reusable recipe, without serialization.
 
@@ -440,7 +441,19 @@ def _prepare_menudet_kernel(
         "metadata": dict(metadata or {}),
         "input_constraints": copy.deepcopy(getattr(kernel, "input_constraints", {})),
     }
-    return MenudetKernel.from_recipe(recipe, inputs, jit=jit)
+    if _cache_owner is None:
+        return MenudetKernel.from_recipe(recipe, inputs, jit=jit)
+
+    from . import jit_config
+
+    # Compare resolved captures and policy, never retain bound array objects.
+    key = recipe, inputs, jit, jit_config.configured_execution_options(), specialization_environment()
+    cached = getattr(_cache_owner, "_dsl_specialization", None)
+    if cached is not None and cached[0] == key:
+        return cached[1]
+    result = MenudetKernel.from_recipe(recipe, inputs, jit=jit)
+    _cache_owner._dsl_specialization = key, result
+    return result
 
 
 def _artifact_with_output(artifact, output_dtype):
@@ -471,6 +484,24 @@ _EXECUTION_FIELDS = {
     "ulp": "sleef_accuracy",
 }
 _EXECUTION_OPTIONS = {"math": "math_backend", "compiler": "jit_backend"}
+
+
+def specialization_environment():
+    """Environment overrides that can change compiled code or execution policy."""
+    return tuple(
+        (name, os.environ.get(name))
+        for name in (
+            "ME_DSL_JIT",
+            "BLOSC_ME_JIT",
+            "ME_DSL_JIT_COMPILER",
+            "ME_SIMD_MATH_BACKEND",
+            "ME_DSL_FP_MODE",
+            "CC",
+            "CFLAGS",
+            "ME_DSL_JIT_TCC_OPTIONS",
+            "ME_DSL_JIT_LIBTCC_PATH",
+        )
+    )
 
 
 def menudet_execution_environment():
@@ -756,9 +787,7 @@ class MenudetKernel:
                     return blosc2_ext.MenudetArtifactHandle.prepare_source(
                         *args, integer_powers=integer_powers
                     )
-            return blosc2_ext.MenudetArtifactHandle.prepare_source(
-                *args, integer_powers=integer_powers
-            )
+            return blosc2_ext.MenudetArtifactHandle.prepare_source(*args, integer_powers=integer_powers)
 
         try:
             handle = load(preferred)
@@ -869,8 +898,7 @@ class MenudetKernel:
         instance._handle = handle
         instance._expression_handle = handle
         instance._info = handle.info()
-        if getattr(blosc2_ext, "menudet_descriptor_available", lambda: False)():
-            instance._info.update(handle.descriptor_info())
+        instance._info.update(handle.descriptor_info())
         instance._execution_policy = authored, options, environment, accuracy_fields
         instance._execution_info = None
         if infer_output:
@@ -883,10 +911,13 @@ class MenudetKernel:
 
     @property
     def source(self):
-        return self._info["source"]
+        # A borrowed graph map has no authored source in the native handle.
+        return self._info["source"] or json.loads(self._artifact)["source"]
 
     @property
     def entry_point(self):
+        if not self._info["source"]:
+            return json.loads(self._artifact)["entry_point"]
         return self._info["entry_point"]
 
     @property
@@ -1096,10 +1127,7 @@ class MenudetKernel:
         )
 
     def _cblosc2_handle(self):
-        from . import blosc2_ext
 
-        if not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            return None
         if getattr(self._handle, "_has_core_kernel", lambda: False)():
             return self._handle
         cached = getattr(self, "_cached_cblosc2_handle", None)

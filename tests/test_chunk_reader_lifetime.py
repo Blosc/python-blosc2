@@ -12,8 +12,6 @@ import blosc2
 @pytest.mark.parametrize("nested_error", [False, True])
 def test_nested_persisted_evaluation_owns_and_closes_reader(monkeypatch, tmp_path, nested_error):
     module = importlib.import_module("blosc2.lazyexpr")
-    # Exercise persisted chunk readers without entering the native prefilter.
-    monkeypatch.setattr(module, "try_miniexpr", False)
     original = module.read_nchunk
     closed = []
 
@@ -32,7 +30,10 @@ def test_nested_persisted_evaluation_owns_and_closes_reader(monkeypatch, tmp_pat
     def fail(inputs, output, offset):
         raise RuntimeError("Nested evaluation failed")
 
-    nested = blosc2.lazyudf(fail, [b], dtype=np.int64) if nested_error else b + 1
+    def increment(inputs, output, offset):
+        output[:] = inputs[0] + 1
+
+    nested = blosc2.lazyudf(fail if nested_error else increment, [b], dtype=np.int64)
 
     def identity(inputs, output, offset):
         output[:] = inputs[0]
@@ -40,7 +41,7 @@ def test_nested_persisted_evaluation_owns_and_closes_reader(monkeypatch, tmp_pat
             with pytest.raises(RuntimeError, match="Nested evaluation failed"):
                 nested[:]
         else:
-            assert nested.sum(_require_native=False) == (nested_values + 1).sum()
+            np.testing.assert_array_equal(nested[:], nested_values + 1)
 
     result = blosc2.lazyudf(identity, [a], dtype=np.int64)[:]
     np.testing.assert_array_equal(result, values)

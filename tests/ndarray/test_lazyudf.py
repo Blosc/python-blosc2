@@ -457,19 +457,45 @@ def test_clip_logaddexp(shape, chunks, blocks, slices):
     res = expr.compute(item=slices)
     np.testing.assert_allclose(res[...], npc[slices])
 
-    # Test LazyUDF has inherited __add__ from Operand class
+    # Both functions compose into one expression.
     expr = blosc2.logaddexp(b, a) + blosc2.clip(b, np.prod(shape) // 3, npb - 10)
     npc = np.logaddexp(npb, npa) + np.clip(npb, np.prod(shape) // 3, npb - 10)
     res = expr.compute(item=slices)
     np.testing.assert_allclose(res[...], npc[slices])
 
-    # Test LazyUDF more
+    assert isinstance(expr, blosc2.LazyExpr)
     expr = blosc2.evaluate("logaddexp(b, a) + clip(b, np.prod(shape) // 3, npb - 10)")
     np.testing.assert_allclose(expr, npc)
     expr = blosc2.evaluate("sin(logaddexp(b, a))")
     np.testing.assert_allclose(expr, np.sin(np.logaddexp(npb, npa)))
     expr = blosc2.evaluate("clip(logaddexp(b, a), 6, 12)")
     np.testing.assert_allclose(expr, np.clip(np.logaddexp(npb, npa), 6, 12))
+
+
+@pytest.mark.parametrize("kind", ["i1", "i8", "u8", ">i4", "?"])
+def test_logaddexp_expression_precision(kind, native_graph_runtime):
+    a = blosc2.asarray(np.arange(17).astype(kind), chunks=(5,), blocks=(2,))
+    expr = blosc2.lazyexpr("logaddexp(a, 2)", {"a": a})
+    expected = blosc2.logaddexp(a, 2)[:]
+    for item in (slice(None), slice(None, None, -2)):
+        result = expr[item]
+        assert result.dtype == expected.dtype == np.dtype("float32")
+        np.testing.assert_allclose(result, expected[item], rtol=2e-6)
+        assert expr._native_execution_report["route"].startswith("c-blosc2-")
+
+
+def test_builtin_maps_use_native_bindings(native_graph_runtime):
+    a = np.arange(10, dtype=np.int8)
+    data = blosc2.asarray(a, chunks=(4,), blocks=(2,))
+    expr = blosc2.logaddexp(data, 2, chunks=(3,), blocks=(2,))
+    result = expr.compute()
+    assert result.dtype == np.dtype("f4")
+    assert result.chunks == (3,)
+    np.testing.assert_allclose(result[:], np.logaddexp(a.astype("f4"), 2), rtol=2e-6)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+    bounded = blosc2.clip(data, 1.5, 6)
+    np.testing.assert_array_equal(bounded[::-2], np.clip(a, 1.5, 6).astype("i1")[::-2])
+    assert bounded._native_execution_report["route"] == "c-blosc2-typed-sources"
 
 
 def test_save_ludf(tmp_path):

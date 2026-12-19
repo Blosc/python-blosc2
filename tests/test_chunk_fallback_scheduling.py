@@ -1,4 +1,4 @@
-"""Fallback scheduling amortizes metadata without retaining chunk arrays."""
+"""Native plans bind current inputs without retaining chunk arrays."""
 
 import gc
 import importlib
@@ -10,17 +10,18 @@ import pytest
 import blosc2
 
 lazy = importlib.import_module("blosc2.lazyexpr")
-native = importlib.import_module("blosc2.native_graph")
 
 
-def test_nonflat_private_output_avoids_general_assignment(monkeypatch):
+@pytest.mark.parametrize("caller_output", [False, True])
+def test_nonflat_output_avoids_general_assignment(monkeypatch, caller_output):
     values = np.arange(9 * 13, dtype=np.float32).reshape(9, 13)
     a = blosc2.asarray(values, chunks=(4, 5), blocks=(2, 3))
+    out = blosc2.zeros_like(a) if caller_output else None
     expr = a * 2 + 1
     original_getitem = blosc2.NDArray.__getitem__
 
     def forbidden(*args, **kwargs):
-        pytest.fail("Private chunk output used general assignment")
+        pytest.fail("Native output used general assignment")
 
     def getitem(self, key):
         if self is a:
@@ -29,33 +30,13 @@ def test_nonflat_private_output_avoids_general_assignment(monkeypatch):
 
     monkeypatch.setattr(blosc2.NDArray, "__setitem__", forbidden)
     monkeypatch.setattr(blosc2.NDArray, "__getitem__", getitem)
-    np.testing.assert_array_equal(expr.compute()[:], values * 2 + 1)
-
-
-def test_nonflat_user_output_keeps_general_assignment(monkeypatch):
-    values = np.arange(9 * 13, dtype=np.float32).reshape(9, 13)
-    a = blosc2.asarray(values, chunks=(4, 5), blocks=(2, 3))
-    out = blosc2.zeros_like(a)
-    expr = a * 2 + 1
-    calls = []
-    original = blosc2.NDArray.__setitem__
-
-    def record(self, key, value):
-        if self is out:
-            calls.append(key)
-        return original(self, key, value)
-
-    monkeypatch.setattr(blosc2.NDArray, "__setitem__", record)
-    # Explicitly select the chunk scheduler, not a different automatic native sink.
-    assert expr.compute(out=out, _require_native=False) is out
-    assert calls
-    np.testing.assert_array_equal(out[:], values * 2 + 1)
+    result = expr.compute(out=out) if caller_output else expr.compute()
+    assert out is None or result is out
+    np.testing.assert_array_equal(result[:], values * 2 + 1)
 
 
 @pytest.mark.parametrize("operation", ["compute", "sum"])
 def test_persisted_edge_chunks_are_read_once(tmp_path, monkeypatch, operation):
-    if blosc2.IS_WASM:
-        pytest.skip("Prefetch reader requires host threads")
     values = np.arange(7 * 9, dtype=np.float32).reshape(7, 9)
     a = blosc2.asarray(values, chunks=(3, 4), blocks=(2, 3), urlpath=str(tmp_path / "a.b2nd"))
     expr = a + 1
@@ -68,13 +49,20 @@ def test_persisted_edge_chunks_are_read_once(tmp_path, monkeypatch, operation):
         return original(self, key)
 
     monkeypatch.setattr(blosc2.NDArray, "__getitem__", record)
-    actual = getattr(expr, operation)(_require_native=False)
     expected = values + 1
     if operation == "compute":
-        np.testing.assert_array_equal(actual[:], expected)
+        np.testing.assert_array_equal(expr.compute()[:], expected)
     else:
-        np.testing.assert_allclose(actual, expected.sum())
-    assert len(reads) == a.schunk.nchunks
+        np.testing.assert_allclose(expr.sum(), expected.sum())
+    assert not reads
+    # The sink decodes a block at a time. Two full chunks and one
+    # partial chunk on each axis give 2 + 2 + 1 nonempty blocks per axis.
+    report = expr._native_execution_report
+    if operation == "compute":
+        assert report["decodes"] == report["tiles"] == 5 * 5
+        assert report["decoded_bytes"] == 25 * a.schunk.blocksize
+    else:
+        assert report["decodes"] == a.schunk.nchunks
     assert lazy._chunk_read_state.get() is None
 
 
@@ -85,58 +73,29 @@ def test_persisted_zero_edges_keep_reduction_extent(tmp_path):
     assert (a + 1).sum() == 63
 
 
-def test_native_chunk_schedules_rebind_and_release(automatic_native_runtime, monkeypatch):
+def test_native_chunk_schedules_rebind_and_release(native_graph_runtime):
     values = np.arange(9 * 13, dtype=np.float32).reshape(9, 13)
-    a = blosc2.asarray(values, chunks=(4, 5), blocks=(2, 3))
-    expr = a * 2 + 1
-    calls, references, states = [], [], []
-    original_lower = native.lower_native_graph
-    original_evaluate = lazy.evaluate_chunk
-
-    def lower(stub, **kwargs):
-        if all(type(value) is np.ndarray for value in stub.operands.values()):
-            calls.append(tuple(value.shape for value in stub.operands.values()))
-            references.extend(weakref.ref(value) for value in stub.operands.values())
-        return original_lower(stub, **kwargs)
-
-    def evaluate(*args, **kwargs):
-        states.append(lazy._chunk_read_state.get())
-        return original_evaluate(*args, **kwargs)
-
-    monkeypatch.setattr(native, "lower_native_graph", lower)
-    monkeypatch.setattr(lazy, "evaluate_chunk", evaluate)
     with blosc2.jit_options(jit=True):
-        np.testing.assert_array_equal(expr.compute(_require_native=False)[:], values * 2 + 1)
-    # Four distinct valid edge shapes, not one preparation per physical chunk.
-    assert len(calls) == 4
-    assert len(set(calls)) == 4
-    assert states
-    assert all(not state.schedules for state in states)
-    gc.collect()
-    assert all(reference() is None for reference in references)
+        for offset in (0, 100):
+            a = blosc2.asarray(values + offset, chunks=(4, 5), blocks=(2, 3))
+            ref = weakref.ref(a)
+            expr = a * 2 + 1
+            np.testing.assert_array_equal(expr.compute()[:], (values + offset) * 2 + 1)
+            assert expr._native_execution_report["decodes"] == 5 * 5
+            del expr, a
+            gc.collect()
+            assert ref() is None
 
 
-@pytest.mark.parametrize(("expression", "numpy_expected"), [("x * 2 + 1", True), ("sin(x)", False)])
-def test_small_chunk_numpy_policy_is_arithmetic_only(
-    automatic_native_runtime, monkeypatch, expression, numpy_expected
-):
+@pytest.mark.parametrize("expression", ["x * 2 + 1", "sin(x)"])
+def test_small_chunk_native_execution(monkeypatch, expression):
     values = np.arange(17, dtype=np.float32) * 0.01
-    expected = lazy.evaluate_chunk(expression, {"x": values})
-    calls = []
-    original = lazy._numpy_eval_datetime_aware
+    expected = values * 2 + 1 if expression.startswith("x") else np.sin(values)
 
-    def record(*args, **kwargs):
-        calls.append(True)
-        return original(*args, **kwargs)
+    def forbidden(*args, **kwargs):
+        pytest.fail("A small numerical map used the Python evaluator")
 
-    monkeypatch.setattr(lazy, "_numpy_eval_datetime_aware", record)
-    state = lazy._ChunkReadState()
-    token = lazy._chunk_read_state.set(state)
-    try:
-        with blosc2.jit_options(jit=None, jit_backend=None):
-            actual = lazy.evaluate_chunk(expression, {"x": values})
-    finally:
-        state.close()
-        lazy._chunk_read_state.reset(token)
-    np.testing.assert_array_equal(actual, expected)
-    assert bool(calls) is numpy_expected
+    expr = blosc2.lazyexpr(expression, {"x": blosc2.asarray(values, chunks=(4,), blocks=(2,))})
+    monkeypatch.setattr(lazy, "evaluate_chunk", forbidden)
+    np.testing.assert_allclose(expr[:], expected, rtol=2e-7)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")

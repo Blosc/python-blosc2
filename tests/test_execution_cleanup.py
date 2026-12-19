@@ -21,33 +21,30 @@ from conftest import (
     requires_parallel_threads,
 )
 
-pytestmark = pytest.mark.usefixtures("automatic_native_runtime")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 @pytest.fixture(autouse=True)
 def typed_runtime(monkeypatch, request):
-    if not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        pytest.skip("Requires the typed executor")
     previous = blosc2.set_nthreads(4)
     if request.node.get_closest_marker("allow_compat_fallback") is not None:
         yield
         blosc2.set_nthreads(previous)
         return
 
-    def forbid(*args, **kwargs):
-        raise AssertionError("Typed execution entered Python scheduling or a dummy prefilter")
-
     for name in (
+        "_execute_resident_kernel",
         "_parallel_resident_map",
         "_parallel_compressed_map",
         "_parallel_compressed_reduction",
-        "_execute_resident_kernel",
         "_prefilter_compressed_map",
     ):
-        monkeypatch.setattr(native, name, forbid)
-    monkeypatch.setattr(resident, "resident_pool", forbid)
-    monkeypatch.setattr(resident, "run_dynamic", forbid)
-    monkeypatch.setattr(readers, "evaluate_prefilter_numpy", forbid)
+        assert not hasattr(native, name)
+    assert not hasattr(resident, "resident_pool")
+    assert not hasattr(resident, "run_dynamic")
+    assert not hasattr(readers, "evaluate_prefilter_numpy")
+    assert not hasattr(blosc2.NDArray, "_execute_menudet_prefilter")
+    assert not hasattr(blosc2.blosc2_ext.MenudetArtifactHandle, "evaluate_prefilter")
     yield
     blosc2.set_nthreads(previous)
 
@@ -69,8 +66,6 @@ def test_ordinary_resident_owner(expression, jit):
 def test_ordinary_compressed_owner(expression, monkeypatch):
     # Preserve public admission gates; lower their size constants for this routing
     # check, not the native budgets or effective worker-count assertions.
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 500_000)
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_MAP_ITEMS", 500_000)
     blosc2.set_nthreads(8)
     x = np.arange(1_048_579, dtype=np.float64)
     bx = blosc2.asarray(x, chunks=(65536,), blocks=(4096,))
@@ -123,7 +118,7 @@ def test_configured_borrowed_kernel_retains_policy_and_owner():
     with blosc2.compute_options(jit_backend="cc", math_backend="system"):
         prepared = native.prepare_resident("x + 1", {"x": x}, jit=True)
     assert prepared is not None
-    assert prepared[2].typed is not None
+    assert isinstance(prepared[2], TypedGraphSchedule)
     gc.collect()
     actual, report = native.execute_resident(prepared, {"x": x})
     np.testing.assert_array_equal(actual, x + 1)
@@ -189,7 +184,29 @@ def test_mismatched_storage_aggregate_and_decode_budgets():
     assert report["worker_scratch_bytes"] <= 3 * per_worker
 
 
-@pytest.mark.allow_compat_fallback
+def test_postfilter_map_uses_requested_grid():
+    x = np.arange(35, dtype=np.int64)
+    a = blosc2.asarray(x, chunks=(7,), blocks=(3,), dparams={"nthreads": 1})
+    offsets = []
+
+    @a.schunk.postfilter(np.int64)
+    def shift(values, out, offset):
+        offsets.append(offset)
+        out[:] = values + len(offsets)
+
+    try:
+        expected = np.concatenate([a[start : start + 4] + 1 for start in range(0, len(x), 4)])
+        expected_offsets = offsets.copy()
+        offsets.clear()
+        expr = a + 1
+        result = expr.compute(chunks=(4,), blocks=(2,))
+        np.testing.assert_array_equal(result[:], expected)
+        assert offsets == expected_offsets
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    finally:
+        a.schunk.remove_postfilter("shift")
+
+
 def test_storage_admission_bytedelta_and_postfilter_generator_fallback():
     @blosc2.menudet(jit=False)
     def add_one(x):
@@ -258,7 +275,6 @@ def test_reviewed_input_filters_match_resident(reducer, filter_kind, tmp_path):
 @pytest.mark.parametrize("reducer", ["min", "sum"])
 @requires_compressed_prefilter_sink
 def test_compressed_reduction_capability_and_route_preference(monkeypatch, filters, reducer):
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 500_000)
     values = np.resize(np.array([1e16, 1, -1e16, 3, -0.0, 0.0, 2, 4], dtype=np.float64), 1_048_579)
     array = blosc2.asarray(values, chunks=(262144,), blocks=(4096,), cparams={"filters": filters})
     assert resident.typed_storage_inputs_eligible({"x": array})
@@ -274,7 +290,6 @@ def test_compressed_reduction_capability_and_route_preference(monkeypatch, filte
 @pytest.mark.allow_compat_fallback
 @requires_compressed_prefilter_sink
 def test_bytedelta_storage_execution_failure_never_replays(monkeypatch):
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 500_000)
     array = blosc2.asarray(
         np.arange(524_291, dtype=np.float64),
         chunks=(65536,),
@@ -301,8 +316,6 @@ def test_prefilter_borrows_prepared_map_and_policy(monkeypatch, jit):
     from blosc2.menudet_kernel import MenudetKernel
     from blosc2.typed_exec import prepare_typed_plan
 
-    if not getattr(blosc2.blosc2_ext, "_b2nd_map_borrow_available", lambda: False)():
-        pytest.skip("Requires native prepared-map borrowing")
     monkeypatch.setenv("ME_SIMD_MATH_BACKEND", "system")
     plan = NativeGraph.from_expression("sum((x + 1) * y)", {"x": "float64", "y": "float64"}, jit=jit)
     owner = weakref.ref(plan._handle)
@@ -341,21 +354,6 @@ def test_prefilter_borrow_declines_stages_and_masks(source):
         dtypes["mask"] = "bool"
     plan = NativeGraph.from_expression(source, dtypes, jit=False)
     assert plan._handle._plan.borrow_map(tuple(plan.info()["inputs"])) is None
-
-
-def test_prefilter_retains_recipe_fallback_for_older_native_builds(monkeypatch):
-    plan = NativeGraph.from_expression("sum(x + 1)", {"x": "float64"}, jit=False)
-    original = plan._handle._plan
-
-    class OlderPlan:
-        def info(self):
-            return original.info()
-
-    monkeypatch.setattr(plan._handle, "_plan", OlderPlan())
-    artifact = native._reduction_prefilter_artifact(plan)
-    assert artifact is not None
-    values = np.arange(7.0)
-    np.testing.assert_array_equal(artifact.evaluate_block({"x": values}, (7,)), values + 1)
 
 
 @pytest.mark.parametrize(("chunk", "block"), [(5, 2), (4, 4)])

@@ -7,8 +7,7 @@ import blosc2
 from conftest import admitted_tasks
 
 pytestmark = pytest.mark.skipif(
-    np.lib.NumpyVersion(np.__version__) < "2.0.0"
-    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_scan_available", lambda: False)(),
+    (np.lib.NumpyVersion(np.__version__) < "2.0.0"),
     reason="requires automatic native scans with NumPy 2 promotion",
 )
 
@@ -236,10 +235,6 @@ def test_scan_expression_indexes_result_after_one_native_request(monkeypatch):
         expr[:, :]
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
-    reason="requires bounded compressed reduction output",
-)
 @pytest.mark.parametrize("stored", [False, True])
 def test_scan_streams_compressed_destination_within_budget(monkeypatch, stored):
     from blosc2.typed_graph import TypedGraphSchedule
@@ -269,10 +264,6 @@ def test_scan_streams_compressed_destination_within_budget(monkeypatch, stored):
     assert expr._native_execution_report["output_buffer_bytes"] <= 32768 < output.nbytes
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
-    reason="requires destination callback admission checks",
-)
 @pytest.mark.parametrize("callback", ["prefilter", "postfilter"])
 def test_scan_destination_retains_callback_contract(callback):
     values = np.arange(17, dtype=np.int64)
@@ -294,8 +285,7 @@ def test_scan_destination_retains_callback_contract(callback):
 
 @pytest.mark.heavy
 @pytest.mark.skipif(
-    blosc2.IS_WASM
-    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_reductions_available", lambda: False)(),
+    (blosc2.IS_WASM),
     reason="large compressed-output budget qualification requires a native host",
 )
 def test_scan_destination_exceeds_default_staging_budget(monkeypatch):
@@ -318,8 +308,7 @@ def test_scan_destination_exceeds_default_staging_budget(monkeypatch):
 
 @pytest.mark.heavy
 @pytest.mark.skipif(
-    blosc2.IS_WASM
-    or not getattr(blosc2.blosc2_ext, "_b2nd_exec_streamed_nd_reductions_available", lambda: False)(),
+    (blosc2.IS_WASM),
     reason="requires the multidimensional compressed writer on a native host",
 )
 def test_multidimensional_scan_streams_above_default_staging_budget(monkeypatch, tmp_path):
@@ -344,10 +333,7 @@ def test_multidimensional_scan_streams_above_default_staging_budget(monkeypatch,
 
 @pytest.mark.parametrize(("method", "alias"), [("cumulative_sum", "cumsum"), ("cumulative_prod", "cumprod")])
 def test_narrowed_complex_scan(method, alias):
-    native = (
-        not blosc2.IS_WASM
-        and getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)()
-    )
+    native = getattr(blosc2.blosc2_ext, "_b2nd_exec_narrowed_complex_scan_available", lambda: False)()
     values = np.array([[1j, 2], [3j, -1]], dtype=np.complex128)
     expr = blosc2.lazyexpr("x", {"x": blosc2.asarray(values)})
     with pytest.raises(ValueError, match=f"axis must be specified for {method}"):
@@ -411,8 +397,6 @@ def test_scan_ignoring_floating_exceptions_uses_native_arithmetic():
 
 
 def test_postfiltered_source_runs_once_per_block_and_preserves_output():
-    if not getattr(blosc2.blosc2_ext, "_reduction_sources_available", lambda: False)():
-        pytest.skip("Requires reduction source callbacks")
     values = np.arange(16507, dtype=np.int64)
     source = blosc2.asarray(values, chunks=(4189,), blocks=(1111,), dparams={"nthreads": 1})
     offsets = []
@@ -441,3 +425,60 @@ def test_postfiltered_source_runs_once_per_block_and_preserves_output():
         np.testing.assert_array_equal(out, -1)
     finally:
         source.schunk.remove_postfilter("shift")
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+@pytest.mark.parametrize("axis", [0, 1])
+def test_stateful_multidimensional_scan_preserves_order(tmp_path, persistent, axis):
+    values = np.arange(35, dtype=np.int64).reshape(5, 7)
+    source = blosc2.asarray(
+        values,
+        chunks=(3, 4),
+        blocks=(2, 3),
+        dparams={"nthreads": 1},
+        urlpath=str(tmp_path / "source.b2nd") if persistent else None,
+    )
+    expr = blosc2.lazyexpr("x+x", {"x": source})
+    offsets = []
+    fail = False
+
+    @source.schunk.postfilter(values.dtype)
+    def count_calls(inp, out, offset):
+        offsets.append(offset)
+        if fail and len(offsets) == 3:
+            raise RuntimeError("stopped by user")
+        out[:] = inp + len(offsets)
+
+    try:
+        expected = np.empty_like(values)
+        for i, j in [(0, 0), (3, 0), (0, 4), (3, 4)] if axis == 0 else [(0, 0), (0, 4), (3, 0), (3, 4)]:
+            part = np.s_[i : i + 3, j : j + 4]
+            expected[part] = source[part]
+        reference = offsets.copy()
+        offsets.clear()
+        np.testing.assert_array_equal(expr.cumulative_sum(axis=axis), np.cumsum(2 * expected, axis=axis))
+        assert offsets == reference
+        report = expr._native_execution_report
+        assert report["route"] == "c-blosc2-typed-sources"
+        assert 0 < report["input_materialization_bytes"] < values.nbytes
+        offsets.clear()
+        fail = True
+        output = np.full_like(values, -1)
+        with pytest.raises(RuntimeError, match="stopped by user"):
+            expr.cumulative_sum(axis=axis, out=output)
+        assert offsets == reference[:3]
+        np.testing.assert_array_equal(output, -1)
+    finally:
+        source.schunk.remove_postfilter("count_calls")
+
+
+def test_nested_half_and_negative_scalar_scans_use_typed_sources():
+    v = np.arange(12, dtype=np.int8).reshape(3, 4)
+    expr = blosc2.cos(blosc2.asarray(v)) ** 2
+    expected = np.cos(v.astype(np.float32)) ** 2
+    np.testing.assert_allclose(expr.sum(axis=1), expected.sum(axis=1), rtol=1e-3)
+    np.testing.assert_allclose(expr.cumulative_sum(axis=1), expected.cumsum(axis=1), rtol=2e-3)
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    expr = blosc2.asarray(v.astype(np.float32)) * -1.125
+    np.testing.assert_array_equal(expr.cumulative_sum(axis=1), (v * -1.125).cumsum(axis=1))
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")

@@ -2,55 +2,38 @@
 
 ## Compute migration in 5.0
 
-- Basic-slice real means, variance and standard deviation can use resident,
-  compressed and expression masks and stage compatible NumPy destinations
-  until diagnostics have been checked. Eligible grouped float64 sums and means
-  use bounded native reads, preserving NaN policy and table live-row masks.
-  Their native fold follows logical row order, so CTable low bits can differ
-  from the previous chunk-partial merge order.
-- Native uniform, integer and normal samplers now support multidimensional
-  chunk/block grids while preserving seeded child streams. Padding consumes
-  no random values, and the two worker buffers remain bounded together.
-- Native means of float32 and float64 values can use any signed or unsigned
-  integer accumulator. Selected values truncate toward zero and saturate, and
-  NaN contributes zero. The sum wraps at the requested width before division
-  in float64. An int8 mean of `[300.0, NaN]` returns `63.5` and reports invalid
-  conversion once under NumPy's error policy. Compatibility routes such as
-  unsupported slices or layouts and older native dependencies use host conversion.
-- Native ordered scans and means can map complex64 and complex128 exponential
-  expressions on eligible resident and compressed inputs. Component-wise
-  scaling preserves finite components near overflow. The native route reports
-  exponential, accumulation and division diagnostics separately and checks
-  them before writing an explicit output. Python uses its compatibility route
-  for complex reductions on WebAssembly.
-- Selected slices can bind resident NumPy views alongside compressed arrays.
-  The selected reader caches a bounded stripe of inner chunks, including wide
-  mixed slices. Selected real means stage compatible NumPy destinations until
-  floating-point diagnostics have been checked.
-  Unmasked compressed slices support integer-accumulator means, including the
-  saturating conversion for floating maps.
-- Native diagonal generation now covers float16 and complex dtypes and
-  explicit byte order. The C executor also supports bounded last-axis
-  argsort for eligible plain numeric arrays and batched integer matrix
-  products for equal native-endian compressed dtypes.
-- `Generator.random` can write PCG64 float32 and float64 samples directly
-  into compressed storage while preserving the seeded results for the same
-  chunk grid. Eligible one-dimensional arrays generate samples in parallel
-  inside compression workers, including writes at compression level zero.
-  Uniform `Generator.random` draws default to compression level zero, while
-  explicit storage settings and a changed global compression level take precedence.
-  Eligible unsigned-key grouped counts and table sizes can run over compressed
-  inputs with bounded memory.
-- Eligible one-dimensional `uniform`, `integers` with 32- or 64-bit integer
-  dtypes, `normal` and `standard_normal` draws now use native PCG64 chunk
-  streams. Normal samplers use NumPy's ziggurat tables, distributed with their
-  license. The binding preserves the installed NumPy's affine contraction
-  policy for seeded uniform and normal draws. Other layouts and compression
-  settings retain compatibility execution.
-  Float32 standard-normal draws retain the NumPy route when there are too
-  few independent chunks to meet the native throughput gate.
-- Small persistent row argsorts use resident ordering. Native grouped counts
-  read contiguous spans without constructing index vectors.
+- C-Blosc2 now executes built-in expressions, selections, reductions,
+  scans, ordering, constructors, grouping, random draws and contractions.
+  The Python extension requires execution API version 2. It shares a
+  single MiniExpr core with C-Blosc2. User callbacks still run in Python.
+- Slices and fields can combine compressed arrays with strided NumPy
+  inputs. Multi-stage expressions can stream the same input again after
+  reducing it. Masks, reversed slices and compatible NumPy destinations
+  use logical array order. Checked reductions report errors before
+  publishing staged results.
+- Real values entering an integer mean truncate toward zero and saturate.
+  NaN contributes zero. The sum wraps at the requested width before
+  division in float64. An int8 mean of `[300.0, NaN]` returns `63.5` and
+  signals invalid conversion once under NumPy's error policy.
+- Complex variance now uses squared magnitudes. For `[1+1j, 3+3j]` the
+  default result changes from `2j` to `2.0`. Half-precision statistics
+  use wider intermediates. Grouped sums and means follow logical row order.
+  Both changes can affect rounding. A stateful postfilter used in variance
+  can see fewer reads because C accumulates moments in one pass.
+- Ordered scans and means can map complex exponential expressions.
+  Component-wise scaling preserves finite components near overflow.
+  The executor distinguishes mapping, accumulation and division errors.
+- Matrix products, vector dot products and tensor contractions accept mixed
+  storage and strided operands. The Python wrapper no longer needs
+  `threadpoolctl` at runtime.
+- Native PCG64 samplers use one child stream per chunk. Padding consumes
+  no draws. Repeatability assumes the same build, seed, call order,
+  shape and chunk grid. Changing worker count preserves the sequence.
+  Correlated multivariate normal draws can differ from NumPy because the
+  covariance factorizations may choose different singular vectors.
+  Normal draws use NumPy's ziggurat tables, distributed with their license.
+  `Generator.random` still defaults to compression level zero unless the
+  user supplies storage settings or changes the global level.
 
 ## Changes from 4.17.0 to 4.17.1
 

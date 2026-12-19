@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired native execution revision; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 9b76938033feeb13f7a15c01be55bd40d3dfe511)
+set(BLOSC2_BUNDLED_VERSION 20a9392fdd8b262d089b8003ad63efd53fbbe3fc)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -65,28 +65,10 @@ add_custom_command(
   COMMAND Python::Interpreter -m cython
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx" --output-file blosc2_ext.c
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/block_reductions.h"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/pairwise_sum_bridge.h"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_array_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_artifact_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_stages_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec.pxi"
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_graph_bridge.h"
-  VERBATIM)
-
-add_custom_command(
-  OUTPUT indexing_ext.c
-  COMMAND Python::Interpreter -m cython
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/indexing_ext.pyx" --output-file indexing_ext.c
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/indexing_ext.pyx"
-  VERBATIM)
-
-add_custom_command(
-  OUTPUT groupby_ext.c
-  COMMAND Python::Interpreter -m cython
-          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/groupby_ext.pyx" --output-file groupby_ext.c
-  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/groupby_ext.pyx"
   VERBATIM)
 
 add_custom_command(
@@ -102,8 +84,6 @@ target_include_directories(blosc2_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/bl
 if(UNIX)
   target_link_libraries(blosc2_ext PRIVATE ${CMAKE_DL_LIBS})
 endif()
-Python_add_library(indexing_ext MODULE ${B2_SABI} WITH_SOABI indexing_ext.c)
-Python_add_library(groupby_ext MODULE ${B2_SABI} WITH_SOABI groupby_ext.c)
 Python_add_library(utf8_ext MODULE ${B2_SABI} WITH_SOABI utf8_ext.c)
 # NpyString_pack() and friends are part of NumPy's 2.0 C API; opt in
 # explicitly since numpy/*.h otherwise targets an older API version by
@@ -112,33 +92,31 @@ target_compile_definitions(utf8_ext PRIVATE NPY_TARGET_VERSION=NPY_2_0_API_VERSI
 
 # We need to link against NumPy
 target_link_libraries(blosc2_ext PRIVATE Python::NumPy)
-target_link_libraries(indexing_ext PRIVATE Python::NumPy)
-target_link_libraries(groupby_ext PRIVATE Python::NumPy)
 target_link_libraries(utf8_ext PRIVATE Python::NumPy)
 
 # Fetch and build miniexpr library
 include(FetchContent)
 
-option(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE
-  "Use a single miniexpr core target in the bundled native C-Blosc2 build" ON)
-if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
-  if(USE_SYSTEM_BLOSC2 OR DEFINED ENV{USE_SYSTEM_BLOSC2})
-    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE requires a bundled C-Blosc2 build")
-  endif()
-  if(BLOSC2_MINIEXPR_ROOT)
-    message(FATAL_ERROR "B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE cannot use a separate BLOSC2_MINIEXPR_ROOT")
-  endif()
-  set(BLOSC2_USE_PARENT_MINIEXPR ON)
-  if(EMSCRIPTEN)
-    set(MINIEXPR_INSTALL_CORE OFF)
-  else()
-    set(MINIEXPR_INSTALL_CORE ON)
-  endif()
-  set(BLOSC2_BUNDLED_VERSION 9b76938033feeb13f7a15c01be55bd40d3dfe511)
-  set(B2_MINIEXPR_REVISION fee26debc86c143dd6671ada9fbdee95ea35eb57)
-else()
-  message(FATAL_ERROR "Python-Blosc2 5.0 requires the shared C-Blosc2 core executor (B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE=ON)")
+# The binding and C-Blosc2 share a single MiniExpr runtime.
+if(DEFINED B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE AND NOT B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
+  message(FATAL_ERROR "Python-Blosc2 requires the shared C-Blosc2 compute engine")
 endif()
+if(USE_SYSTEM_BLOSC2 OR DEFINED ENV{USE_SYSTEM_BLOSC2})
+  message(FATAL_ERROR "Python-Blosc2 requires a bundled C-Blosc2 build")
+endif()
+if(BLOSC2_MINIEXPR_ROOT)
+  message(FATAL_ERROR "Python-Blosc2 cannot use a separate BLOSC2_MINIEXPR_ROOT")
+endif()
+if(DEFINED BLOSC2_BUILD_COMPUTE AND NOT BLOSC2_BUILD_COMPUTE)
+  message(FATAL_ERROR "Python-Blosc2 requires BLOSC2_BUILD_COMPUTE=ON")
+endif()
+set(BLOSC2_USE_PARENT_MINIEXPR ON)
+if(EMSCRIPTEN)
+  set(MINIEXPR_INSTALL_CORE OFF)
+else()
+  set(MINIEXPR_INSTALL_CORE ON)
+endif()
+set(B2_MINIEXPR_REVISION 3194e1d0d4f6bc15a038a61c261a5823ee9c52a4)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(MINIEXPR_BUILD_SHARED OFF CACHE BOOL "Build miniexpr shared library" FORCE)
@@ -199,8 +177,6 @@ if(APPLE)
 endif()
 
 target_compile_features(blosc2_ext PRIVATE c_std_11)
-target_compile_features(indexing_ext PRIVATE c_std_11)
-target_compile_features(groupby_ext PRIVATE c_std_11)
 target_compile_features(utf8_ext PRIVATE c_std_11)
 if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
     execute_process(
@@ -237,114 +213,97 @@ if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
     unset(_clang_resource_dir)
 endif()
 
-if(DEFINED ENV{USE_SYSTEM_BLOSC2})
-    set(USE_SYSTEM_BLOSC2 ON)
-endif()
-
-if(USE_SYSTEM_BLOSC2)
-    set(CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
-    find_package(PkgConfig REQUIRED)
-    pkg_check_modules(Blosc2 REQUIRED IMPORTED_TARGET blosc2>=${BLOSC2_MIN_VERSION})
-    # Selected pkg-config headers must precede unrelated /usr/local headers.
-    set_property(TARGET blosc2_ext PROPERTY NO_SYSTEM_FROM_IMPORTED TRUE)
-    target_link_libraries(blosc2_ext PRIVATE PkgConfig::Blosc2)
+if(EMSCRIPTEN)
+    # Browser/Pyodide environments do not compile or link C consumers
+    # against C-Blosc2; avoid shipping duplicate static/shared libraries
+    # and headers inside the wasm32 wheel.
+    set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
+    set(SHARED_LIB OFF CACHE BOOL "Build a shared library version of the blosc library.")
+    set(BLOSC_INSTALL OFF)
 else()
-    if(EMSCRIPTEN)
-        # Browser/Pyodide environments do not compile or link C consumers
-        # against C-Blosc2; avoid shipping duplicate static/shared libraries
-        # and headers inside the wasm32 wheel.
-        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
-        set(SHARED_LIB OFF CACHE BOOL "Build a shared library version of the blosc library.")
-        set(BLOSC_INSTALL OFF)
-    else()
-        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
-        set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
-        # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
-        set(BLOSC_INSTALL ON)
-    endif()
-    set(BUILD_TESTS OFF CACHE BOOL "Build C-Blosc2 tests")
-    set(BUILD_EXAMPLES OFF CACHE BOOL "Build C-Blosc2 examples")
-    set(BUILD_BENCHMARKS OFF CACHE BOOL "Build C-Blosc2 benchmarks")
-    set(BUILD_FUZZERS OFF CACHE BOOL "Build C-Blosc2 fuzzers")
-    if(WIN32 AND (CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
-        OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AARCH64|arm64|aarch64)$"))
-        # Build failure fixed in https://github.com/zlib-ng/zlib-ng/pull/2274
-        # This can be removed when we update to the next zlib-ng release.
-        set(WITH_ZLIB_OPTIM OFF CACHE BOOL "zlib-ng ARM paths need zlib-ng#2274" FORCE)
-    endif()
-    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
-    set(Blosc2_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/blosc2) # directory for cmake files
-    set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
-    include(FetchContent)
-    FetchContent_Declare(blosc2
-        GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
-        GIT_TAG ${BLOSC2_BUNDLED_VERSION}
-        # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../c-blosc2
-    )
-    FetchContent_MakeAvailable(blosc2)
-    if(B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE)
-        if(NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_matmul.h"
-           OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h"
-           OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec_kernel.h")
-            message(FATAL_ERROR "Update C-Blosc2: public b2nd_matmul.h, b2nd_exec.h and b2nd_exec_kernel.h are required when B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE is enabled")
-        endif()
-        file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h" B2_PUBLIC_EXEC_API
-            REGEX "^#define B2ND_EXEC_API_VERSION 1$")
-        if(NOT B2_PUBLIC_EXEC_API)
-            message(FATAL_ERROR "Update C-Blosc2: B2ND_EXEC_API_VERSION 1 public execution API is required")
-        endif()
-        file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_matmul.h" B2_PUBLIC_MATMUL_VIEWS_API
-            REGEX "^#define B2ND_MATMUL_VIEWS_API 1$")
-        if(NOT B2_PUBLIC_MATMUL_VIEWS_API)
-            message(FATAL_ERROR "Update C-Blosc2: B2ND_MATMUL_VIEWS_API 1 is required")
-        endif()
-        target_compile_definitions(blosc2_ext PRIVATE B2_HAVE_B2ND_EXEC)
-    endif()
-    file(STRINGS "${blosc2_SOURCE_DIR}/include/blosc2.h" _blosc2_version_line
-         REGEX "^#define[ \t]+BLOSC2_VERSION_STRING")
-    string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" BLOSC2_PC_VERSION "${_blosc2_version_line}")
-    if(BLOSC2_PC_VERSION VERSION_LESS BLOSC2_MIN_VERSION)
-        message(FATAL_ERROR
-            "Python-Blosc2 requires C-Blosc2 >= ${BLOSC2_MIN_VERSION}; "
-            "the selected source reports ${BLOSC2_PC_VERSION}.")
-    endif()
-    include_directories("${blosc2_SOURCE_DIR}/include")
-    target_link_libraries(blosc2_ext PRIVATE blosc2_static)
+    set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
+    set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
+    # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
+    set(BLOSC_INSTALL ON)
+endif()
+set(BUILD_TESTS OFF CACHE BOOL "Build C-Blosc2 tests")
+set(BUILD_EXAMPLES OFF CACHE BOOL "Build C-Blosc2 examples")
+set(BUILD_BENCHMARKS OFF CACHE BOOL "Build C-Blosc2 benchmarks")
+set(BUILD_FUZZERS OFF CACHE BOOL "Build C-Blosc2 fuzzers")
+if(WIN32 AND (CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
+    OR CMAKE_SYSTEM_PROCESSOR MATCHES "^(ARM64|AARCH64|arm64|aarch64)$"))
+    # Build failure fixed in https://github.com/zlib-ng/zlib-ng/pull/2274
+    # This can be removed when we update to the next zlib-ng release.
+    set(WITH_ZLIB_OPTIM OFF CACHE BOOL "zlib-ng ARM paths need zlib-ng#2274" FORCE)
+endif()
+set(Blosc2_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/blosc2) # directory for cmake files
+set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
+FetchContent_Declare(blosc2
+    GIT_REPOSITORY https://github.com/Blosc/c-blosc2.git
+    GIT_TAG ${BLOSC2_BUNDLED_VERSION}
+)
+FetchContent_MakeAvailable(blosc2)
+if(NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_matmul.h"
+   OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h"
+   OR NOT EXISTS "${blosc2_SOURCE_DIR}/include/b2nd_exec_kernel.h")
+    message(FATAL_ERROR "Update C-Blosc2: public b2nd_matmul.h, b2nd_exec.h and b2nd_exec_kernel.h are required")
+endif()
+file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_exec.h" B2_PUBLIC_EXEC_API
+    REGEX "^#define B2ND_EXEC_API_VERSION 2$")
+if(NOT B2_PUBLIC_EXEC_API)
+    message(FATAL_ERROR
+        "Python-Blosc2 requires B2ND_EXEC_API_VERSION 2. "
+        "For a local build set FETCHCONTENT_SOURCE_DIR_BLOSC2 to the matching C-Blosc2 source.")
+endif()
+file(STRINGS "${blosc2_SOURCE_DIR}/include/b2nd_matmul.h" B2_PUBLIC_MATMUL_VIEWS_API
+    REGEX "^#define B2ND_MATMUL_VIEWS_API 1$")
+if(NOT B2_PUBLIC_MATMUL_VIEWS_API)
+    message(FATAL_ERROR "Update C-Blosc2: B2ND_MATMUL_VIEWS_API 1 is required")
+endif()
+file(STRINGS "${blosc2_SOURCE_DIR}/include/blosc2.h" _blosc2_version_line
+     REGEX "^#define[ \t]+BLOSC2_VERSION_STRING")
+string(REGEX REPLACE ".*\"([^\"]+)\".*" "\\1" BLOSC2_PC_VERSION "${_blosc2_version_line}")
+if(BLOSC2_PC_VERSION VERSION_LESS BLOSC2_MIN_VERSION)
+    message(FATAL_ERROR
+        "Python-Blosc2 requires C-Blosc2 >= ${BLOSC2_MIN_VERSION}; "
+        "the selected source reports ${BLOSC2_PC_VERSION}.")
+endif()
+include_directories("${blosc2_SOURCE_DIR}/include")
+target_link_libraries(blosc2_ext PRIVATE blosc2_static)
 
-    # scikit-build-core's wheel writer follows symlinks, so each of the three
-    # names C-Blosc2 installs for the shared library (the VERSION real file
-    # plus the SOVERSION and bare symlinks) lands in the wheel as a full copy.
-    # Teaching the writer to preserve them would not help either: pip
-    # materialises a symlink stored in a wheel as a regular file holding the
-    # link target as text.
-    #
-    # Nothing references the fully versioned name -- it is only a symlink
-    # target -- so drop VERSION and keep the two that are used:
-    # libblosc2.<SOVERSION>, the SONAME a linked application loads, and the
-    # bare name that -lblosc2 resolves.  Two copies instead of three.
-    if(NOT EMSCRIPTEN)
-        if(TARGET blosc2_shared)
-            set_property(TARGET blosc2_shared PROPERTY VERSION)
-        endif()
-
-        # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
-        # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
-        #  - it is declared after FetchContent_MakeAvailable(), so it runs after
-        #    C-Blosc2's own install rule;
-        #  - it uses install(CODE) rather than install(FILES), because the latter
-        #    goes through file(INSTALL), which skips the copy when source and
-        #    destination share a timestamp -- and both .pc files are generated
-        #    within the same second, so the upstream one would silently survive.
-        # The version is read from the bundled header rather than from
-        # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
-        install(CODE "
-            set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
-            configure_file(
-                \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
-                \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
-                @ONLY)
-        ")
+# scikit-build-core's wheel writer follows symlinks, so each of the three
+# names C-Blosc2 installs for the shared library (the VERSION real file
+# plus the SOVERSION and bare symlinks) lands in the wheel as a full copy.
+# Teaching the writer to preserve them would not help either: pip
+# materialises a symlink stored in a wheel as a regular file holding the
+# link target as text.
+#
+# Nothing references the fully versioned name -- it is only a symlink
+# target -- so drop VERSION and keep the two that are used:
+# libblosc2.<SOVERSION>, the SONAME a linked application loads, and the
+# bare name that -lblosc2 resolves.  Two copies instead of three.
+if(NOT EMSCRIPTEN)
+    if(TARGET blosc2_shared)
+        set_property(TARGET blosc2_shared PROPERTY VERSION)
     endif()
+
+    # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
+    # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
+    #  - it is declared after FetchContent_MakeAvailable(), so it runs after
+    #    C-Blosc2's own install rule;
+    #  - it uses install(CODE) rather than install(FILES), because the latter
+    #    goes through file(INSTALL), which skips the copy when source and
+    #    destination share a timestamp -- and both .pc files are generated
+    #    within the same second, so the upstream one would silently survive.
+    # The version is read from the bundled header rather than from
+    # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
+    install(CODE "
+        set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
+        configure_file(
+            \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
+            \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
+            @ONLY)
+    ")
 endif()
 
 # TODO
@@ -367,7 +326,7 @@ endif()
 
 # Python extension -> site-packages/blosc2
 install(
-  TARGETS blosc2_ext indexing_ext groupby_ext utf8_ext
+  TARGETS blosc2_ext utf8_ext
   LIBRARY DESTINATION ${SKBUILD_PLATLIB_DIR}/blosc2
 )
 

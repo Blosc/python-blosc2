@@ -16,18 +16,14 @@ import os
 import re
 import sys
 import tempfile
-import warnings
 import weakref
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
 
 import blosc2
-
-from . import indexing_ext
 
 INDEXES_VLMETA_KEY = "blosc2_indexes"
 INDEX_FORMAT_VERSION = 1
@@ -136,17 +132,6 @@ _HOT_CACHE_GLOBAL_SCOPE = ("global", 0)
 
 FULL_OOC_RUN_ITEMS = 10_000_000
 FULL_OOC_MERGE_BUFFER_ITEMS = 500_000
-FULL_SELECTIVE_OOC_MAX_SPANS = 128
-FULL_RUN_BOUNDED_FALLBACK_RUNS = 8
-FULL_RUN_BOUNDED_FALLBACK_ITEMS = 1_000_000
-INDEX_QUERY_MIN_CHUNKS_PER_THREAD = 8
-
-
-def _python_executor_threads(requested_threads: int) -> int:
-    # wasm32 builds do not support spawning Python worker threads reliably.
-    if blosc2.IS_WASM:
-        return 1
-    return max(1, int(requested_threads))
 
 
 def _sanitize_token(token: str) -> str:
@@ -411,6 +396,7 @@ class OrderedIndexPlan:
     total_rows: int = 0
     selected_rows: int = 0
     secondary_refinement: bool = False
+    filter_positions: np.ndarray | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,13 +850,31 @@ def _invalidate_query_cache(array: blosc2.NDArray) -> None:
 # ---------------------------------------------------------------------------
 
 
+def query_cache_tokens(array, operands) -> list[str] | None:
+    """Include field bindings, and never cache across independently mutable arrays."""
+    owner = _query_cache_owner(array)
+    if type(owner) is not blosc2.NDArray:
+        return None
+    tokens = [SELF_TARGET_NAME]
+    for name, value in operands.items():
+        if value is owner or name == "_where_x":
+            continue
+        if type(value) is not blosc2.NDField or value.ndarr is not owner:
+            return None
+        if name != value.field:
+            tokens.append(f"{name}:{value.field}")
+    return tokens
+
+
 def get_cached_coords(
     array: blosc2.NDArray,
     expression: str,
-    tokens: list[str],
+    tokens: list[str] | None,
     order: list[str] | None,
 ) -> np.ndarray | None:
     """Return cached coordinates for *expression*/*tokens*/*order*, or ``None``."""
+    if tokens is None:
+        return None
     owner = _query_cache_owner(array)
     scope = _query_cache_scope(owner)
     # Drop stale coordinates if the underlying file was overwritten in place.
@@ -884,11 +888,13 @@ def get_cached_coords(
 def store_cached_coords(
     array: blosc2.NDArray,
     expression: str,
-    tokens: list[str],
+    tokens: list[str] | None,
     order: list[str] | None,
     coords: np.ndarray,
 ) -> None:
     """Store *coords* in the in-process hot cache only."""
+    if tokens is None:
+        return
     owner = _query_cache_owner(array)
     scope = _query_cache_scope(owner)
     descriptor = _normalize_query_descriptor(expression, tokens, order)
@@ -1192,205 +1198,49 @@ def _boundary_dtype(dtype: np.dtype) -> np.dtype:
     return np.dtype([("start", dtype), ("end", dtype)])
 
 
-def _rowwise_str_minmax(data_2d: np.ndarray, dtype: np.dtype, valid_2d: np.ndarray | None):
-    """Per-row min/max for ``U``/``S`` rows; numpy's ufuncs lack a loop for them.
-
-    Rows with no valid entry get the dtype's zero and are flagged by the
-    caller, which is the same convention the float path uses for all-NaN rows.
-    """
-    n = data_2d.shape[0]
-    mins = np.empty(n, dtype=dtype)
-    maxs = np.empty(n, dtype=dtype)
-    empty = np.zeros((), dtype=dtype)[()]
-    for i in range(n):
-        row = data_2d[i]
-        if valid_2d is not None:
-            row = row[valid_2d[i]]
-        if row.shape[0] == 0:
-            mins[i] = empty
-            maxs[i] = empty
-            continue
-        mn = row[0]
-        mx = row[0]
-        for v in row[1:]:
-            if v < mn:
-                mn = v
-            if v > mx:
-                mx = v
-        mins[i] = mn
-        maxs[i] = mx
-    return mins, maxs
+def _compute_segment_summaries(values, dtype, segment_len, valid=None):
+    return blosc2.blosc2_ext._index_summaries(values, [segment_len], _summary_dtype(dtype), valid=valid)[0]
 
 
-def _segment_summary(segment: np.ndarray, dtype: np.dtype, valid: np.ndarray | None = None):
-    flags = np.uint8(0)
-    if valid is not None:
-        valid = np.asarray(valid, dtype=bool)
-        if not valid.all():
-            if not valid.any():
-                # Nothing to summarise.  FLAG_ALL_NAN rides along so that a
-                # reader which knows only the two NaN flags still skips the
-                # segment instead of trusting the placeholder extrema.
-                zero = np.zeros((), dtype=dtype)[()]
-                return zero, zero, np.uint8(flags | FLAG_ALL_NULL | FLAG_ALL_NAN)
-            segment = segment[valid]
-    if dtype.kind == "f":
-        valid = ~np.isnan(segment)
-        if not np.all(valid):
-            flags |= FLAG_HAS_NAN
-        if not np.any(valid):
-            flags |= FLAG_ALL_NAN
-            zero = np.zeros((), dtype=dtype)[()]
-            return zero, zero, flags
-        segment = segment[valid]
-    if dtype.kind in "US":
-        # String dtypes: ufunc 'minimum'/'maximum' lack a loop.
-        mn = segment[0]
-        mx = segment[0]
-        for v in segment[1:]:
-            if v < mn:
-                mn = v
-            if v > mx:
-                mx = v
-        return mn, mx, flags
-    return segment.min(), segment.max(), flags
+def _compute_sorted_boundaries(values, dtype, segment_len):
+    return blosc2.blosc2_ext._index_summaries(
+        values, [segment_len], _boundary_dtype(dtype), sorted_keys=True
+    )[0]
 
 
-def _compute_segment_summaries(
-    values: np.ndarray, dtype: np.dtype, segment_len: int, valid: np.ndarray | None = None
-) -> np.ndarray:
-    nsegments = math.ceil(values.shape[0] / segment_len)
-    summary_dtype = _summary_dtype(dtype)
-    summaries = np.empty(nsegments, dtype=summary_dtype)
-
-    for idx in range(nsegments):
-        start = idx * segment_len
-        stop = min(start + segment_len, values.shape[0])
-        segment = values[start:stop]
-        summaries[idx] = _segment_summary(segment, dtype, None if valid is None else valid[start:stop])
-    return summaries
-
-
-def _fill_summaries_from_2d(
-    data_2d: np.ndarray,
-    summaries_arr: np.ndarray,
-    offset: int,
-    dtype: np.dtype,
-    valid_2d: np.ndarray | None = None,
-) -> None:
-    """Fill summaries_arr[offset:offset+n] from data_2d (shape n×segment_len) with vectorized ops.
-
-    *valid_2d*, when given, has the same shape and excludes null rows from the
-    extrema, so a nullable column's summaries describe only the values a query
-    can actually match.  Rows with no valid entry at all are flagged
-    ``FLAG_ALL_NULL``.
-    """
-    n = data_2d.shape[0]
-    if n == 0:
-        return
-    all_null = None if valid_2d is None else ~valid_2d.any(axis=1)
-    if dtype.kind == "f":
-        # All-NaN blocks make np.nanmin/nanmax emit "All-NaN slice encountered";
-        # their results are immediately overwritten with zero below, so silence
-        # the (purely cosmetic) RuntimeWarning.
-        # NaN under a null row is the *fill*, not data, so the flags are taken
-        # over the valid rows only: FLAG_HAS_NAN must keep meaning "a real NaN
-        # value lives here", which is what makes the min()/max() shortcut safe
-        # to disable on exactly the columns that need it.
-        masked = data_2d if valid_2d is None else np.where(valid_2d, data_2d, np.nan)
-        with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.filterwarnings("ignore", r"All-NaN slice encountered", RuntimeWarning)
-            is_nan = np.isnan(masked)
-            has_nan = np.any(is_nan if valid_2d is None else (is_nan & valid_2d), axis=1)
-            all_nan = np.all(is_nan, axis=1)
-            mins = np.nanmin(masked, axis=1)
-            maxs = np.nanmax(masked, axis=1)
-        flags = np.where(has_nan, FLAG_HAS_NAN, np.uint8(0)).astype(np.uint8)
-        flags = np.where(all_nan, np.uint8(FLAG_ALL_NAN | FLAG_HAS_NAN), flags)
-        zero = dtype.type(0)
-        mins = np.where(all_nan, zero, mins).astype(dtype)
-        maxs = np.where(all_nan, zero, maxs).astype(dtype)
-    else:
-        if dtype.kind in "US":
-            # String dtypes: numpy ufunc 'minimum'/'maximum' lack a loop for <U/S.
-            # Use manual per-row comparison (cheap for small segment_len).
-            mins, maxs = _rowwise_str_minmax(data_2d, dtype, valid_2d)
-        elif valid_2d is None:
-            mins = data_2d.min(axis=1)
-            maxs = data_2d.max(axis=1)
-        else:
-            # Substitute each row's *own* extremum for its null slots: it can
-            # never win the opposite reduction, so one masked pass gives the
-            # extrema over the valid rows.  Using the row rather than the
-            # dtype's limits keeps this working for any orderable kind --
-            # including datetime64, which has no np.iinfo.  An all-null row
-            # degenerates to the row's own min/max and is overwritten below.
-            mins = np.where(valid_2d, data_2d, data_2d.max(axis=1, keepdims=True)).min(axis=1)
-            maxs = np.where(valid_2d, data_2d, data_2d.min(axis=1, keepdims=True)).max(axis=1)
-        flags = np.zeros(n, dtype=np.uint8)
-    if all_null is not None and all_null.any():
-        zero = np.zeros((), dtype=dtype)[()]
-        mins = np.where(all_null, zero, mins)
-        maxs = np.where(all_null, zero, maxs)
-        flags = np.where(all_null, np.uint8(FLAG_ALL_NULL | FLAG_ALL_NAN), flags).astype(np.uint8)
-    summaries_arr["min"][offset : offset + n] = mins
-    summaries_arr["max"][offset : offset + n] = maxs
-    summaries_arr["flags"][offset : offset + n] = flags
+def _store_chunk_boundaries(values, chunk_id, segment_len, nsegments, chunks, segments, stored=None):
+    """Pad the last row with its final segment, as required by the chunk-local layout."""
+    first, row = blosc2.blosc2_ext._index_summaries(
+        values, [len(values), segment_len], chunks.dtype, sorted_keys=True
+    )
+    if stored is not None and stored is not values:
+        first = _compute_sorted_boundaries(stored, stored.dtype, len(stored))
+    chunks[chunk_id] = first[0]
+    start = chunk_id * nsegments
+    segments[start : start + len(row)] = row
+    if len(row) < nsegments:
+        segments[start + len(row) : start + nsegments] = row[-1]
 
 
-def _sorted_segment_boundary(segment: np.ndarray, dtype: np.dtype):
-    if dtype.kind == "f":
-        valid = ~np.isnan(segment)
-        if not np.any(valid):
-            nan = np.asarray(np.nan, dtype=dtype)[()]
-            return nan, nan
-        segment = segment[valid]
-    return segment[0], segment[-1]
+class _ExpressionIndexReader:
+    """Bind the existing expression evaluator as a bounded source for summary builds."""
+
+    ndim = 1
+
+    def __init__(self, array, target, dtype):
+        self.array, self.target = array, target
+        self.shape, self.dtype = array.shape, np.dtype(dtype)
+
+    def __getitem__(self, item):
+        return _slice_values_for_target(self.array, self.target, item.start, item.stop)
 
 
-def _compute_sorted_boundaries(values: np.ndarray, dtype: np.dtype, segment_len: int) -> np.ndarray:
-    nsegments = math.ceil(values.shape[0] / segment_len)
-    boundaries = np.empty(nsegments, dtype=_boundary_dtype(dtype))
-
-    for idx in range(nsegments):
-        start = idx * segment_len
-        stop = min(start + segment_len, values.shape[0])
-        segment = values[start:stop]
-        boundaries[idx] = _sorted_segment_boundary(segment, dtype)
-    return boundaries
-
-
-def _compute_sorted_boundaries_from_sidecar(
-    path: str, dtype: np.dtype, length: int, segment_len: int
-) -> np.ndarray:
-    nsegments = math.ceil(length / segment_len)
-    boundaries = np.empty(nsegments, dtype=_boundary_dtype(dtype))
-    sidecar = _open_sidecar_file(path, _INDEX_MMAP_MODE)
-    start_value = np.empty(1, dtype=dtype)
-    end_value = np.empty(1, dtype=dtype)
-    for idx in range(nsegments):
-        start = idx * segment_len
-        stop = min(start + segment_len, length)
-        _read_ndarray_linear_span(sidecar, start, start_value)
-        _read_ndarray_linear_span(sidecar, stop - 1, end_value)
-        boundaries[idx] = (start_value[0], end_value[0])
-    return boundaries
-
-
-def _compute_sorted_boundaries_from_handle(
-    handle, dtype: np.dtype, length: int, segment_len: int
-) -> np.ndarray:
-    nsegments = math.ceil(length / segment_len)
-    boundaries = np.empty(nsegments, dtype=_boundary_dtype(dtype))
-    start_value = np.empty(1, dtype=dtype)
-    end_value = np.empty(1, dtype=dtype)
-    for idx in range(nsegments):
-        start = idx * segment_len
-        stop = min(start + segment_len, length)
-        _read_ndarray_linear_span(handle, start, start_value)
-        _read_ndarray_linear_span(handle, stop - 1, end_value)
-        boundaries[idx] = (start_value[0], end_value[0])
-    return boundaries
+def _summarize_levels(source, dtype, segment_lens, validity):
+    valid, sentinel = validity if isinstance(validity, tuple) else (validity, None)
+    outputs = blosc2.blosc2_ext._index_summaries(
+        source, tuple(segment_lens.values()), _summary_dtype(dtype), valid=valid, sentinel=sentinel
+    )
+    return dict(zip(segment_lens, outputs, strict=True))
 
 
 def _store_array_sidecar(
@@ -1525,14 +1375,14 @@ def _build_levels_descriptor(
     persistent: bool,
     cparams: dict | None = None,
     summary_levels: tuple[str, ...] | None = None,
-    validity: Callable[[np.ndarray, int, int], np.ndarray | None] | None = None,
+    validity: tuple | Callable | None = None,
 ) -> dict:
     levels = {}
     levels_to_build = summary_levels if summary_levels is not None else SEGMENT_LEVELS_BY_KIND[kind]
-    valid = None if validity is None else validity(values, 0, int(values.shape[0]))
-    for level in levels_to_build:
-        segment_len = _segment_len(array, level)
-        summaries = _compute_segment_summaries(values, dtype, segment_len, valid)
+    segment_lens = {level: _segment_len(array, level) for level in levels_to_build}
+    all_summaries = _summarize_levels(values, dtype, segment_lens, validity)
+    for level, segment_len in segment_lens.items():
+        summaries = all_summaries[level]
         sidecar = _store_array_sidecar(
             array, token, kind, "summary", level, summaries, persistent, cparams=cparams
         )
@@ -1555,28 +1405,14 @@ def _build_levels_descriptor_ooc(
     cparams: dict | None = None,
     summary_levels: tuple[str, ...] | None = None,
     precomputed_summaries: dict[str, np.ndarray] | None = None,
-    validity: Callable[[np.ndarray, int, int], np.ndarray | None] | None = None,
+    validity: tuple | Callable | None = None,
 ) -> dict:
     size = int(array.shape[0])
     summary_dtype = _summary_dtype(dtype)
-    chunk_len = int(array.chunks[0])
     levels_to_build = summary_levels if summary_levels is not None else SEGMENT_LEVELS_BY_KIND[kind]
     segment_lens = {level: _segment_len(array, level) for level in levels_to_build}
     nsegments_total = {level: math.ceil(size / slen) for level, slen in segment_lens.items()}
-    all_summaries = {level: np.empty(n, dtype=summary_dtype) for level, n in nsegments_total.items()}
-
-    # Incremental fast path: summaries already accumulated during the write phase
-    # (e.g. CTable import folds per-block min/max as data is appended, when it is
-    # still uncompressed in memory).  Using them avoids decompressing the whole
-    # column back just to recompute min/max.  Only trusted when every requested
-    # level is present with the exact expected segment count and dtype; otherwise
-    # fall through to the decompression pass below.
-    # A validity provider always wins: the accumulator that produced the
-    # precomputed summaries folded min/max as rows were written, with no
-    # validity in hand, so trusting them would silently hand back extrema over
-    # the fill values.  The caller keeps the two mutually exclusive
-    # (CTable._precomputed_summary_for declines for a column with nulls); the
-    # guard here makes that a property of the builder rather than of its caller.
+    # Precomputed extrema are valid only when built with the same validity policy.
     use_precomputed = (
         validity is None
         and precomputed_summaries is not None
@@ -1588,58 +1424,17 @@ def _build_levels_descriptor_ooc(
         )
     )
     if use_precomputed:
-        for level in levels_to_build:
-            all_summaries[level] = np.ascontiguousarray(precomputed_summaries[level])
-
-    # Fast path: all segment sizes are ≤ chunk_len and divide it evenly, so no segment
-    # spans a chunk boundary.  A single decompression pass over the data suffices.
-    can_fast = all(slen <= chunk_len and chunk_len % slen == 0 for slen in segment_lens.values())
-
-    if use_precomputed:
-        pass
-    elif can_fast:
-        seg_offsets = dict.fromkeys(levels_to_build, 0)
-        nchunks = math.ceil(size / chunk_len)
-        for chunk_id in range(nchunks):
-            chunk_start = chunk_id * chunk_len
-            chunk_stop = min(chunk_start + chunk_len, size)
-            chunk_values = _slice_values_for_target(array, target, chunk_start, chunk_stop)
-            chunk_size = chunk_stop - chunk_start
-            chunk_valid = None if validity is None else validity(chunk_values, chunk_start, chunk_stop)
-            for level in levels_to_build:
-                slen = segment_lens[level]
-                summaries_arr = all_summaries[level]
-                offset = seg_offsets[level]
-                n_complete = chunk_size // slen
-                remainder = chunk_size % slen
-                if n_complete > 0:
-                    data_2d = chunk_values[: n_complete * slen].reshape(n_complete, slen)
-                    valid_2d = (
-                        None
-                        if chunk_valid is None
-                        else chunk_valid[: n_complete * slen].reshape(n_complete, slen)
-                    )
-                    _fill_summaries_from_2d(data_2d, summaries_arr, offset, dtype, valid_2d)
-                if remainder > 0:
-                    summaries_arr[offset + n_complete] = _segment_summary(
-                        chunk_values[n_complete * slen :],
-                        dtype,
-                        None if chunk_valid is None else chunk_valid[n_complete * slen :],
-                    )
-                    seg_offsets[level] = offset + n_complete + 1
-                else:
-                    seg_offsets[level] = offset + n_complete
-    else:
-        # Fallback: original segment-by-segment approach
-        for level in levels_to_build:
-            slen = segment_lens[level]
-            for idx in range(nsegments_total[level]):
-                start = idx * slen
-                stop = min(start + slen, size)
-                seg_values = _slice_values_for_target(array, target, start, stop)
-                all_summaries[level][idx] = _segment_summary(
-                    seg_values, dtype, None if validity is None else validity(seg_values, start, stop)
-                )
+        all_summaries = {
+            level: np.ascontiguousarray(precomputed_summaries[level]) for level in levels_to_build
+        }
+    elif levels_to_build:
+        source = getattr(array, "_col_array", array)
+        field = target.get("field")
+        if target["source"] == "expression":
+            source = _ExpressionIndexReader(array, target, dtype)
+        elif field is not None:
+            source = source.fields[field]
+        all_summaries = _summarize_levels(source, dtype, segment_lens, validity)
 
     levels = {}
     for level in levels_to_build:
@@ -1678,8 +1473,9 @@ def _rebuild_full_navigation_sidecars(
         int(full.get("sidecar_chunk_len", array.chunks[0])),
         int(full.get("sidecar_block_len", array.blocks[0])),
     )
-    l1 = _compute_sorted_boundaries(sorted_values, np.dtype(sorted_values.dtype), chunk_len)
-    l2 = _compute_sorted_boundaries(sorted_values, np.dtype(sorted_values.dtype), block_len)
+    l1, l2 = blosc2.blosc2_ext._index_summaries(
+        sorted_values, [chunk_len, block_len], _boundary_dtype(sorted_values.dtype), sorted_keys=True
+    )
     l1_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l1", l1, persistent, cparams=cparams)
     l2_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l2", l2, persistent, cparams=cparams)
     full["l1_path"] = l1_sidecar["path"]
@@ -1700,8 +1496,10 @@ def _rebuild_full_navigation_sidecars_from_path(
     cparams: dict | None = None,
 ) -> None:
     chunk_len, block_len = _sidecar_storage_geometry(values_path, int(array.chunks[0]), int(array.blocks[0]))
-    l1 = _compute_sorted_boundaries_from_sidecar(values_path, dtype, length, chunk_len)
-    l2 = _compute_sorted_boundaries_from_sidecar(values_path, dtype, length, block_len)
+    handle = _open_sidecar_file(values_path, _INDEX_MMAP_MODE)
+    l1, l2 = blosc2.blosc2_ext._index_summaries(
+        handle, [chunk_len, block_len], _boundary_dtype(dtype), count=length, sorted_keys=True
+    )
     l1_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l1", l1, persistent, cparams=cparams)
     l2_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l2", l2, persistent, cparams=cparams)
     full["l1_path"] = l1_sidecar["path"]
@@ -1725,8 +1523,9 @@ def _rebuild_full_navigation_sidecars_from_handle(
 ) -> None:
     chunk_len = int(values_handle.chunks[0]) if hasattr(values_handle, "chunks") else int(array.chunks[0])
     block_len = int(values_handle.blocks[0]) if hasattr(values_handle, "blocks") else int(array.blocks[0])
-    l1 = _compute_sorted_boundaries_from_handle(values_handle, dtype, length, chunk_len)
-    l2 = _compute_sorted_boundaries_from_handle(values_handle, dtype, length, block_len)
+    l1, l2 = blosc2.blosc2_ext._index_summaries(
+        values_handle, [chunk_len, block_len], _boundary_dtype(dtype), count=length, sorted_keys=True
+    )
     l1_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l1", l1, persistent, cparams=cparams)
     l2_sidecar = _store_array_sidecar(array, token, kind, "full_nav", "l2", l2, persistent, cparams=cparams)
     full["l1_path"] = l1_sidecar["path"]
@@ -1752,12 +1551,7 @@ def _stream_copy_sidecar_array(
     if cparams is not None:
         kwargs["cparams"] = cparams
     dest = blosc2.empty((length,), dtype=dtype, **kwargs)
-    chunk_len = int(dest.chunks[0])
-    for start in range(0, length, chunk_len):
-        stop = min(start + chunk_len, length)
-        span = np.empty(stop - start, dtype=dtype)
-        _read_ndarray_linear_span(source, start, span)
-        dest[start:stop] = span
+    blosc2.blosc2_ext._store_view(source, dest)
     del source, dest
 
 
@@ -1821,14 +1615,8 @@ def _stream_copy_temp_run_to_full_sidecars(
 
 def _keysort_values_with_positions(values: np.ndarray, start: int = 0) -> tuple[np.ndarray, np.ndarray]:
     """Return values sorted with original/global positions carried in lockstep."""
-    sorted_values = np.array(values, copy=True)
-    positions = np.arange(start, start + sorted_values.size, dtype=np.int64)
-    try:
-        indexing_ext.keysort_values_positions(sorted_values, positions)
-        return sorted_values, positions
-    except (AttributeError, TypeError):
-        order = np.argsort(values, kind="stable")
-        return values[order], (order + start).astype(np.int64, copy=False)
+    keys, positions, _ = blosc2.blosc2_ext._index_order(values, first=start, workers=_index_build_threads())
+    return keys, positions
 
 
 def _build_full_descriptor(
@@ -1896,32 +1684,6 @@ def _resolve_ooc_mode(kind: str, build: str) -> bool:
     return build != "memory"
 
 
-def _build_block_sorted_payload(
-    values: np.ndarray, block_len: int
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.dtype]:
-    nblocks = math.ceil(values.shape[0] / block_len)
-    position_dtype = _position_dtype(block_len - 1)
-    offsets = np.empty(nblocks + 1, dtype=np.int64)
-    offsets[0] = 0
-    sorted_values = np.empty_like(values)
-    positions = np.empty(values.shape[0], dtype=position_dtype)
-    cursor = 0
-
-    for block_id in range(nblocks):
-        start = block_id * block_len
-        stop = min(start + block_len, values.shape[0])
-        block = values[start:stop]
-        order = np.argsort(block, kind="stable")
-        block_size = stop - start
-        next_cursor = cursor + block_size
-        sorted_values[cursor:next_cursor] = block[order]
-        positions[cursor:next_cursor] = order.astype(position_dtype, copy=False)
-        cursor = next_cursor
-        offsets[block_id + 1] = cursor
-
-    return sorted_values, positions, offsets, position_dtype
-
-
 def _build_partial_descriptor(
     array: blosc2.NDArray,
     token: str,
@@ -1981,23 +1743,12 @@ def _index_build_threads(cparams: dict | blosc2.CParams | None = None) -> int:
     if blosc2.IS_WASM:
         return 1
     forced = os.getenv("BLOSC2_INDEX_BUILD_THREADS")
-    if forced is not None:
-        try:
-            forced_threads = int(forced)
-        except ValueError:
-            forced_threads = 1
-        return _python_executor_threads(forced_threads)
-    if cparams is not None:
-        nthreads = cparams.nthreads if isinstance(cparams, blosc2.CParams) else cparams.get("nthreads")
-    else:
-        nthreads = None
-    if nthreads is not None:
-        try:
-            cparams_threads = int(nthreads)
-        except (TypeError, ValueError):
-            cparams_threads = 1
-        return _python_executor_threads(cparams_threads)
-    return _python_executor_threads(int(getattr(blosc2, "nthreads", 1) or 1))
+    configured = cparams.nthreads if isinstance(cparams, blosc2.CParams) else (cparams or {}).get("nthreads")
+    requested = forced if forced is not None else configured
+    try:
+        return min(32767, max(1, int(blosc2.nthreads if requested is None else requested)))
+    except (TypeError, ValueError):
+        return 1
 
 
 def _partial_nav_segment_divisor(optlevel: int) -> int:
@@ -2050,117 +1801,10 @@ def _build_chunk_sorted_payload(
         sorted_values[cursor:next_cursor] = chunk_sorted
         positions[cursor:next_cursor] = chunk_positions
         offsets[chunk_id + 1] = next_cursor
-        l1[chunk_id] = _sorted_segment_boundary(chunk_sorted, np.dtype(values.dtype))
-
-        row_start = chunk_id * nsegments_per_chunk
-        segment_count = _segment_row_count(chunk_size, nav_segment_len)
-        for segment_id in range(segment_count):
-            seg_start = cursor + segment_id * nav_segment_len
-            seg_stop = min(seg_start + nav_segment_len, next_cursor)
-            l2[row_start + segment_id] = _sorted_segment_boundary(
-                sorted_values[seg_start:seg_stop], np.dtype(values.dtype)
-            )
-        for segment_id in range(segment_count, nsegments_per_chunk):
-            l2[row_start + segment_id] = l2[row_start + segment_count - 1]
+        _store_chunk_boundaries(chunk_sorted, chunk_id, nav_segment_len, nsegments_per_chunk, l1, l2)
         cursor = next_cursor
 
     return sorted_values, positions, offsets, l2, position_dtype
-
-
-def _build_chunk_sorted_payload_direct(
-    array: blosc2.NDArray,
-    target: dict,
-    dtype: np.dtype,
-    chunk_len: int,
-    nav_segment_len: int,
-    *,
-    payload_dtype: np.dtype | None = None,
-    aux_dtype: np.dtype | None = None,
-    value_transform=None,
-    aux_transform=None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    size = int(array.shape[0])
-    nchunks = math.ceil(size / chunk_len)
-    payload_dtype = np.dtype(dtype if payload_dtype is None else payload_dtype)
-    aux_dtype = np.dtype(_position_dtype(chunk_len - 1) if aux_dtype is None else aux_dtype)
-    offsets = np.empty(nchunks + 1, dtype=np.int64)
-    offsets[0] = 0
-    payload = np.empty(size, dtype=payload_dtype)
-    aux = np.empty(size, dtype=aux_dtype)
-    l1 = np.empty(nchunks, dtype=_boundary_dtype(payload_dtype))
-    nsegments_per_chunk = _segment_row_count(chunk_len, nav_segment_len)
-    l2 = np.empty(nchunks * nsegments_per_chunk, dtype=_boundary_dtype(payload_dtype))
-
-    cursor = 0
-    for chunk_id in range(nchunks):
-        start = chunk_id * chunk_len
-        stop = min(start + chunk_len, size)
-        chunk = _slice_values_for_target(array, target, start, stop)
-        order = np.argsort(chunk, kind="stable")
-        chunk_size = stop - start
-        next_cursor = cursor + chunk_size
-        chunk_payload = chunk[order]
-        if value_transform is not None:
-            chunk_payload = value_transform(chunk_payload)
-        chunk_aux = order.astype(_position_dtype(chunk_len - 1), copy=False)
-        if aux_transform is not None:
-            chunk_aux = aux_transform(chunk_aux)
-        payload[cursor:next_cursor] = chunk_payload
-        aux[cursor:next_cursor] = chunk_aux
-        offsets[chunk_id + 1] = next_cursor
-        if chunk_size > 0:
-            l1[chunk_id] = _sorted_segment_boundary(chunk_payload, payload_dtype)
-            row_start = chunk_id * nsegments_per_chunk
-            segment_count = _segment_row_count(chunk_size, nav_segment_len)
-            for segment_id in range(segment_count):
-                seg_start = segment_id * nav_segment_len
-                seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                l2[row_start + segment_id] = _sorted_segment_boundary(
-                    chunk_payload[seg_start:seg_stop], payload_dtype
-                )
-            for segment_id in range(segment_count, nsegments_per_chunk):
-                l2[row_start + segment_id] = l2[row_start + segment_count - 1]
-        cursor = next_cursor
-
-    return payload, aux, offsets, l1, l2
-
-
-def _intra_chunk_run_ranges(chunk_size: int, thread_count: int) -> list[tuple[int, int]]:
-    if chunk_size <= 0:
-        return []
-    run_count = max(1, min(thread_count, chunk_size))
-    boundaries = np.linspace(0, chunk_size, run_count + 1, dtype=np.int64)
-    return [(int(boundaries[idx]), int(boundaries[idx + 1])) for idx in range(run_count)]
-
-
-def _sort_chunk_run(
-    chunk: np.ndarray, run_start: int, run_stop: int, position_dtype: np.dtype
-) -> tuple[np.ndarray, np.ndarray]:
-    run = chunk[run_start:run_stop]
-    try:
-        return indexing_ext.intra_chunk_sort_run(run, run_start, position_dtype)
-    except TypeError:
-        order = np.argsort(run, kind="stable")
-        return run[order], (order + run_start).astype(position_dtype, copy=False)
-
-
-def _merge_sorted_run_pair(
-    left_values: np.ndarray,
-    left_positions: np.ndarray,
-    right_values: np.ndarray,
-    right_positions: np.ndarray,
-    dtype: np.dtype,
-    position_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray]:
-    try:
-        merged_values, merged_positions = indexing_ext.intra_chunk_merge_sorted_slices(
-            left_values, left_positions, right_values, right_positions, position_dtype
-        )
-    except TypeError:
-        merged_values, merged_positions = _merge_sorted_slices(
-            left_values, left_positions, right_values, right_positions, dtype
-        )
-    return merged_values, merged_positions.astype(position_dtype, copy=False)
 
 
 def _sort_chunk_intra_chunk(
@@ -2169,48 +1813,9 @@ def _sort_chunk_intra_chunk(
     *,
     thread_count: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    chunk_size = chunk.shape[0]
-    if chunk_size == 0:
-        return np.empty(0, dtype=chunk.dtype), np.empty(0, dtype=position_dtype)
-    if thread_count is None:
-        thread_count = _index_build_threads()
-    thread_count = max(1, min(int(thread_count), chunk_size))
-    if thread_count <= 1:
-        order = np.argsort(chunk, kind="stable")
-        return chunk[order], order.astype(position_dtype, copy=False)
-
-    def sort_run(run_range: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
-        return _sort_chunk_run(chunk, run_range[0], run_range[1], position_dtype)
-
-    run_ranges = _intra_chunk_run_ranges(chunk_size, thread_count)
-    with ThreadPoolExecutor(max_workers=thread_count) as executor:
-        runs = list(executor.map(sort_run, run_ranges))
-
-    while len(runs) > 1:
-        pair_specs = [(runs[idx], runs[idx + 1]) for idx in range(0, len(runs) - 1, 2)]
-
-        def merge_pair(
-            pair_spec: tuple[tuple[np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]],
-        ) -> tuple[np.ndarray, np.ndarray]:
-            (left_values, left_positions), (right_values, right_positions) = pair_spec
-            return _merge_sorted_run_pair(
-                left_values, left_positions, right_values, right_positions, chunk.dtype, position_dtype
-            )
-
-        if pair_specs:
-            merge_workers = min(thread_count, len(pair_specs))
-            if merge_workers <= 1:
-                merged_runs = [merge_pair(pair_spec) for pair_spec in pair_specs]
-            else:
-                with ThreadPoolExecutor(max_workers=merge_workers) as executor:
-                    merged_runs = list(executor.map(merge_pair, pair_specs))
-        else:
-            merged_runs = []
-        if len(runs) % 2 == 1:
-            merged_runs.append(runs[-1])
-        runs = merged_runs
-
-    return runs[0]
+    workers = _index_build_threads() if thread_count is None else thread_count
+    values, positions, _ = blosc2.blosc2_ext._index_order(chunk, workers=workers)
+    return values, positions.astype(position_dtype, copy=False)
 
 
 def _build_partial_chunk_payloads_intra_chunk(
@@ -2245,18 +1850,7 @@ def _build_partial_chunk_payloads_intra_chunk(
         sorted_values[cursor:next_cursor] = chunk_sorted
         positions[cursor:next_cursor] = local_positions
         offsets[chunk_id + 1] = next_cursor
-        if chunk_size > 0:
-            l1[chunk_id] = _sorted_segment_boundary(chunk_sorted, dtype)
-            row_start = chunk_id * nsegments_per_chunk
-            segment_count = _segment_row_count(chunk_size, nav_segment_len)
-            for segment_id in range(segment_count):
-                seg_start = segment_id * nav_segment_len
-                seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                l2[row_start + segment_id] = _sorted_segment_boundary(
-                    chunk_sorted[seg_start:seg_stop], dtype
-                )
-            for segment_id in range(segment_count, nsegments_per_chunk):
-                l2[row_start + segment_id] = l2[row_start + segment_count - 1]
+        _store_chunk_boundaries(chunk_sorted, chunk_id, nav_segment_len, nsegments_per_chunk, l1, l2)
         cursor = next_cursor
 
     return sorted_values, positions, offsets, l1, l2
@@ -2478,18 +2072,7 @@ def _build_partial_descriptor_ooc(
                 if positions_handle is not None:
                     positions_handle[cursor:next_cursor] = local_positions
                 offsets[chunk_id + 1] = next_cursor
-                if chunk_size > 0:
-                    l1[chunk_id] = _sorted_segment_boundary(chunk_sorted, dtype)
-                    row_start = chunk_id * nsegments_per_chunk
-                    segment_count = _segment_row_count(chunk_size, nav_segment_len)
-                    for segment_id in range(segment_count):
-                        seg_start = segment_id * nav_segment_len
-                        seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                        l2[row_start + segment_id] = _sorted_segment_boundary(
-                            chunk_sorted[seg_start:seg_stop], dtype
-                        )
-                    for segment_id in range(segment_count, nsegments_per_chunk):
-                        l2[row_start + segment_id] = l2[row_start + segment_count - 1]
+                _store_chunk_boundaries(chunk_sorted, chunk_id, nav_segment_len, nsegments_per_chunk, l1, l2)
                 cursor = next_cursor
             del values_handle, positions_handle
             partial = _finalize_chunk_index_payload_storage(
@@ -2549,17 +2132,6 @@ def _build_partial_descriptor_ooc(
     return partial
 
 
-def _bucket_bucket_count(block_len: int) -> int:
-    return max(1, min(64, block_len))
-
-
-def _pack_bucket_mask(bucket_ids: np.ndarray) -> np.uint64:
-    mask = np.uint64(0)
-    for bucket_id in np.unique(bucket_ids):
-        mask |= np.uint64(1) << np.uint64(int(bucket_id))
-    return mask
-
-
 def _bucket_value_lossy_bits(dtype: np.dtype, optlevel: int) -> int:
     dtype = np.dtype(dtype)
     if dtype.kind in {"i", "u"} or dtype == np.dtype(np.float32) or dtype == np.dtype(np.float64):
@@ -2567,159 +2139,6 @@ def _bucket_value_lossy_bits(dtype: np.dtype, optlevel: int) -> int:
     else:
         return 0
     return min(max(0, 9 - int(optlevel)), max_bits)
-
-
-def _quantize_integer_array(values: np.ndarray, bits: int) -> np.ndarray:
-    if bits <= 0:
-        return values
-    dtype = np.dtype(values.dtype)
-    base_mask = np.iinfo(dtype).max if dtype.kind == "u" else -1
-    mask = np.asarray(base_mask ^ ((1 << bits) - 1), dtype=dtype)[()]
-    quantized = values.copy()
-    np.bitwise_and(quantized, mask, out=quantized)
-    return quantized
-
-
-def _quantize_integer_scalar(value, dtype: np.dtype, bits: int):
-    scalar = np.asarray(value, dtype=dtype)[()]
-    if bits <= 0:
-        return scalar
-    base_mask = np.iinfo(dtype).max if dtype.kind == "u" else -1
-    mask = np.asarray(base_mask ^ ((1 << bits) - 1), dtype=dtype)[()]
-    return np.bitwise_and(scalar, mask, dtype=dtype)
-
-
-def _float_order_uint_dtype(dtype: np.dtype) -> np.dtype:
-    if dtype == np.dtype(np.float32):
-        return np.dtype(np.uint32)
-    if dtype == np.dtype(np.float64):
-        return np.dtype(np.uint64)
-    raise TypeError(f"unsupported float dtype {dtype}")
-
-
-def _ordered_uint_from_float(values: np.ndarray) -> np.ndarray:
-    dtype = np.dtype(values.dtype)
-    uint_dtype = _float_order_uint_dtype(dtype)
-    bits = values.view(uint_dtype).copy()
-    sign_mask = np.asarray(1 << (dtype.itemsize * 8 - 1), dtype=uint_dtype)[()]
-    negative = (bits & sign_mask) != 0
-    bits[negative] = ~bits[negative]
-    bits[~negative] ^= sign_mask
-    return bits
-
-
-def _float_from_ordered_uint(ordered: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    uint_dtype = _float_order_uint_dtype(dtype)
-    bits = ordered.astype(uint_dtype, copy=True)
-    sign_mask = np.asarray(1 << (dtype.itemsize * 8 - 1), dtype=uint_dtype)[()]
-    positive = (bits & sign_mask) != 0
-    bits[positive] ^= sign_mask
-    bits[~positive] = ~bits[~positive]
-    return bits.view(dtype)
-
-
-def _quantize_float_array(values: np.ndarray, bits: int) -> np.ndarray:
-    if bits <= 0:
-        return values
-    quantized = values.copy()
-    finite = np.isfinite(quantized)
-    if not np.any(finite):
-        return quantized
-    ordered = _ordered_uint_from_float(quantized[finite])
-    uint_dtype = ordered.dtype
-    mask = np.asarray(np.iinfo(uint_dtype).max ^ ((1 << bits) - 1), dtype=uint_dtype)[()]
-    np.bitwise_and(ordered, mask, out=ordered)
-    quantized[finite] = _float_from_ordered_uint(ordered, quantized.dtype)
-    return quantized
-
-
-def _quantize_float_scalar(value, dtype: np.dtype, bits: int):
-    scalar = np.asarray(value, dtype=dtype)[()]
-    if bits <= 0 or not np.isfinite(scalar):
-        return scalar
-    ordered = _ordered_uint_from_float(np.asarray([scalar], dtype=dtype))
-    uint_dtype = ordered.dtype
-    mask = np.asarray(np.iinfo(uint_dtype).max ^ ((1 << bits) - 1), dtype=uint_dtype)[()]
-    np.bitwise_and(ordered, mask, out=ordered)
-    return _float_from_ordered_uint(ordered, dtype)[0]
-
-
-def _quantize_bucket_values_array(values: np.ndarray, bits: int) -> np.ndarray:
-    dtype = np.dtype(values.dtype)
-    if bits <= 0:
-        return values
-    if dtype.kind in {"i", "u"}:
-        return _quantize_integer_array(values, bits)
-    if dtype == np.dtype(np.float32) or dtype == np.dtype(np.float64):
-        return _quantize_float_array(values, bits)
-    return values
-
-
-def _quantize_bucket_value_scalar(value, dtype: np.dtype, bits: int):
-    dtype = np.dtype(dtype)
-    if bits <= 0:
-        return np.asarray(value, dtype=dtype)[()]
-    if dtype.kind in {"i", "u"}:
-        return _quantize_integer_scalar(value, dtype, bits)
-    if dtype == np.dtype(np.float32) or dtype == np.dtype(np.float64):
-        return _quantize_float_scalar(value, dtype, bits)
-    return np.asarray(value, dtype=dtype)[()]
-
-
-def _build_bucket_chunk_payloads(
-    array: blosc2.NDArray,
-    target: dict,
-    dtype: np.dtype,
-    chunk_len: int,
-    nav_segment_len: int,
-    value_lossy_bits: int,
-    bucket_len: int,
-    bucket_dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    size = int(array.shape[0])
-    nchunks = math.ceil(size / chunk_len)
-    offsets = np.empty(nchunks + 1, dtype=np.int64)
-    offsets[0] = 0
-    sorted_values = np.empty(size, dtype=dtype)
-    bucket_positions = np.empty(size, dtype=bucket_dtype)
-    l1 = np.empty(nchunks, dtype=_boundary_dtype(dtype))
-    nsegments_per_chunk = _segment_row_count(chunk_len, nav_segment_len)
-    l2 = np.empty(nchunks * nsegments_per_chunk, dtype=_boundary_dtype(dtype))
-    position_dtype = _position_dtype(chunk_len - 1)
-    cursor = 0
-
-    for chunk_id in range(nchunks):
-        start = chunk_id * chunk_len
-        stop = min(start + chunk_len, size)
-        chunk = _slice_values_for_target(array, target, start, stop)
-        order = np.argsort(chunk, kind="stable")
-        chunk_size = stop - start
-        next_cursor = cursor + chunk_size
-        chunk_sorted = chunk[order]
-        stored_chunk_sorted = chunk_sorted
-        if value_lossy_bits > 0:
-            stored_chunk_sorted = _quantize_bucket_values_array(chunk_sorted, value_lossy_bits)
-        local_positions = order.astype(position_dtype, copy=False)
-        sorted_values[cursor:next_cursor] = stored_chunk_sorted
-        bucket_positions[cursor:next_cursor] = (local_positions // bucket_len).astype(
-            bucket_dtype, copy=False
-        )
-        offsets[chunk_id + 1] = next_cursor
-        if chunk_size > 0:
-            l1[chunk_id] = _sorted_segment_boundary(stored_chunk_sorted, dtype)
-            row_start = chunk_id * nsegments_per_chunk
-            segment_count = _segment_row_count(chunk_size, nav_segment_len)
-            for segment_id in range(segment_count):
-                seg_start = segment_id * nav_segment_len
-                seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                l2[row_start + segment_id] = _sorted_segment_boundary(
-                    chunk_sorted[seg_start:seg_stop], dtype
-                )
-            for segment_id in range(segment_count, nsegments_per_chunk):
-                l2[row_start + segment_id] = l2[row_start + segment_count - 1]
-        cursor = next_cursor
-
-    return sorted_values, bucket_positions, offsets, l1, l2
 
 
 def _build_bucket_chunk_payloads_intra_chunk(
@@ -2756,24 +2175,15 @@ def _build_bucket_chunk_payloads_intra_chunk(
         next_cursor = cursor + chunk_size
         stored_chunk_sorted = chunk_sorted
         if value_lossy_bits > 0:
-            stored_chunk_sorted = _quantize_bucket_values_array(chunk_sorted, value_lossy_bits)
+            stored_chunk_sorted = blosc2.blosc2_ext._index_quantize(chunk_sorted, value_lossy_bits)
         sorted_values[cursor:next_cursor] = stored_chunk_sorted
         bucket_positions[cursor:next_cursor] = (local_positions // bucket_len).astype(
             bucket_dtype, copy=False
         )
         offsets[chunk_id + 1] = next_cursor
-        if chunk_size > 0:
-            l1[chunk_id] = _sorted_segment_boundary(stored_chunk_sorted, dtype)
-            row_start = chunk_id * nsegments_per_chunk
-            segment_count = _segment_row_count(chunk_size, nav_segment_len)
-            for segment_id in range(segment_count):
-                seg_start = segment_id * nav_segment_len
-                seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                l2[row_start + segment_id] = _sorted_segment_boundary(
-                    chunk_sorted[seg_start:seg_stop], dtype
-                )
-            for segment_id in range(segment_count, nsegments_per_chunk):
-                l2[row_start + segment_id] = l2[row_start + segment_count - 1]
+        _store_chunk_boundaries(
+            chunk_sorted, chunk_id, nav_segment_len, nsegments_per_chunk, l1, l2, stored_chunk_sorted
+        )
         cursor = next_cursor
 
     return sorted_values, bucket_positions, offsets, l1, l2
@@ -2798,7 +2208,7 @@ def _build_bucket_descriptor(
         values, chunk_len, nav_segment_len, cparams
     )
     if value_lossy_bits > 0:
-        sorted_values = _quantize_bucket_values_array(sorted_values, value_lossy_bits)
+        sorted_values = blosc2.blosc2_ext._index_quantize(sorted_values, value_lossy_bits)
     bucket_dtype = _position_dtype(bucket_count - 1)
     bucket_positions = (positions // bucket_len).astype(bucket_dtype, copy=False)
     l1 = _compute_sorted_boundaries(sorted_values, np.dtype(sorted_values.dtype), chunk_len)
@@ -2891,7 +2301,7 @@ def _build_bucket_descriptor_ooc(
                 )
                 stored_chunk_sorted = chunk_sorted
                 if value_lossy_bits > 0:
-                    stored_chunk_sorted = _quantize_bucket_values_array(chunk_sorted, value_lossy_bits)
+                    stored_chunk_sorted = blosc2.blosc2_ext._index_quantize(chunk_sorted, value_lossy_bits)
                 if values_handle is not None:
                     values_handle[cursor:next_cursor] = stored_chunk_sorted
                 if bucket_handle is not None:
@@ -2899,18 +2309,9 @@ def _build_bucket_descriptor_ooc(
                         bucket_dtype, copy=False
                     )
                 offsets[chunk_id + 1] = next_cursor
-                if chunk_size > 0:
-                    l1[chunk_id] = _sorted_segment_boundary(stored_chunk_sorted, dtype)
-                    row_start = chunk_id * nsegments_per_chunk
-                    segment_count = _segment_row_count(chunk_size, nav_segment_len)
-                    for segment_id in range(segment_count):
-                        seg_start = segment_id * nav_segment_len
-                        seg_stop = min(seg_start + nav_segment_len, chunk_size)
-                        l2[row_start + segment_id] = _sorted_segment_boundary(
-                            chunk_sorted[seg_start:seg_stop], dtype
-                        )
-                    for segment_id in range(segment_count, nsegments_per_chunk):
-                        l2[row_start + segment_id] = l2[row_start + segment_count - 1]
+                _store_chunk_boundaries(
+                    chunk_sorted, chunk_id, nav_segment_len, nsegments_per_chunk, l1, l2, stored_chunk_sorted
+                )
                 cursor = next_cursor
             del values_handle, bucket_handle
             bucket = _finalize_chunk_index_payload_storage(
@@ -2976,67 +2377,6 @@ def _build_bucket_descriptor_ooc(
     bucket["value_lossy_bits"] = value_lossy_bits
     bucket["bucket_dtype"] = bucket_positions.dtype.str
     return bucket
-
-
-def _scalar_compare(left, right, dtype: np.dtype) -> int:
-    dtype = np.dtype(dtype)
-    if dtype.kind == "f":
-        left_nan = np.isnan(left)
-        right_nan = np.isnan(right)
-        if left_nan and right_nan:
-            return 0
-        if left_nan:
-            return 1
-        if right_nan:
-            return -1
-    if left < right:
-        return -1
-    if left > right:
-        return 1
-    return 0
-
-
-def _pair_le(left_value, left_position: int, right_value, right_position: int, dtype: np.dtype) -> bool:
-    cmp = _scalar_compare(left_value, right_value, dtype)
-    if cmp < 0:
-        return True
-    if cmp > 0:
-        return False
-    return int(left_position) <= int(right_position)
-
-
-def _pair_record_dtype(dtype: np.dtype) -> np.dtype:
-    return np.dtype([("value", dtype), ("position", np.int64)])
-
-
-def _pair_records(values: np.ndarray, positions: np.ndarray, dtype: np.dtype) -> np.ndarray:
-    records = np.empty(values.shape[0], dtype=_pair_record_dtype(dtype))
-    records["value"] = values
-    records["position"] = positions
-    return records
-
-
-def _merge_sorted_slices(
-    left_values: np.ndarray,
-    left_positions: np.ndarray,
-    right_values: np.ndarray,
-    right_positions: np.ndarray,
-    dtype: np.dtype,
-) -> tuple[np.ndarray, np.ndarray]:
-    if left_values.size == 0:
-        return right_values, right_positions
-    if right_values.size == 0:
-        return left_values, left_positions
-    values = np.concatenate((left_values, right_values))
-    positions = np.concatenate((left_positions, right_positions))
-    order = np.lexsort((positions, values))
-    return values[order], positions[order]
-
-
-def _pair_searchsorted_right(values: np.ndarray, positions: np.ndarray, value, position: int) -> int:
-    records = _pair_records(values, positions, values.dtype)
-    needle = np.asarray((value, position), dtype=records.dtype)[()]
-    return int(np.searchsorted(records, needle, side="right"))
 
 
 def _temp_run_storage_geometry(
@@ -3117,10 +2457,6 @@ def _read_ndarray_linear_span(array: blosc2.NDArray | np.ndarray, start: int, ou
         out_cursor += take
 
 
-def _read_sidecar_chunk_span(sidecar, chunk_id: int, local_start: int, out: np.ndarray) -> None:
-    _read_ndarray_linear_span(sidecar, chunk_id * int(sidecar.chunks[0]) + local_start, out)
-
-
 def _write_ndarray_linear_span(array: blosc2.NDArray | np.ndarray, start: int, values: np.ndarray) -> None:
     if len(values) == 0:
         return
@@ -3198,12 +2534,7 @@ def _copy_sidecar_to_temp_run(
     out_path = workdir / f"{prefix}.b2nd"
     sidecar = _open_sidecar_file(path, _INDEX_MMAP_MODE)
     output = _create_blosc2_temp_array(out_path, length, dtype, FULL_OOC_MERGE_BUFFER_ITEMS, cparams)
-    chunk_len = int(sidecar.chunks[0])
-    for chunk_id, start in enumerate(range(0, length, chunk_len)):
-        stop = min(start + chunk_len, length)
-        span = np.empty(stop - start, dtype=dtype)
-        sidecar.get_1d_span_numpy(span, chunk_id, 0, stop - start)
-        output[start:stop] = span
+    blosc2.blosc2_ext._store_view(sidecar, output)
     del output
     _tracker_register_create(tracker, out_path)
     return out_path
@@ -3220,30 +2551,10 @@ def _copy_sidecar_handle_to_temp_run(
 ) -> Path:
     out_path = workdir / f"{prefix}.b2nd"
     output = _create_blosc2_temp_array(out_path, length, dtype, FULL_OOC_MERGE_BUFFER_ITEMS, cparams)
-    chunk_len = int(handle.chunks[0]) if hasattr(handle, "chunks") else length
-    for start in range(0, length, chunk_len):
-        stop = min(start + chunk_len, length)
-        output[start:stop] = _read_sidecar_span(handle, start, stop)
+    blosc2.blosc2_ext._store_view(handle, output)
     del output
     _tracker_register_create(tracker, out_path)
     return out_path
-
-
-def _refill_run_buffer(
-    values_src, positions_src, cursor: int, buffer_items: int
-) -> tuple[np.ndarray, np.ndarray, int]:
-    if cursor >= len(values_src):
-        values_dtype = values_src.dtype if hasattr(values_src, "dtype") else np.float64
-        positions_dtype = positions_src.dtype if hasattr(positions_src, "dtype") else np.int64
-        return np.empty(0, dtype=values_dtype), np.empty(0, dtype=positions_dtype), cursor
-    stop = min(cursor + buffer_items, len(values_src))
-    if isinstance(values_src, np.ndarray):
-        return np.asarray(values_src[cursor:stop]), np.asarray(positions_src[cursor:stop]), stop
-    values = np.empty(stop - cursor, dtype=np.dtype(values_src.dtype))
-    positions = np.empty(stop - cursor, dtype=np.dtype(positions_src.dtype))
-    _read_ndarray_linear_span(values_src, cursor, values)
-    _read_ndarray_linear_span(positions_src, cursor, positions)
-    return values, positions, stop
 
 
 def _merge_run_pair(
@@ -3269,115 +2580,9 @@ def _merge_run_pair(
     out_positions = _create_blosc2_temp_array(
         out_positions_path, left.length + right.length, np.dtype(np.int64), buffer_items, cparams
     )
-    out_total = left.length + right.length
-
-    left_cursor = 0
-    right_cursor = 0
-    out_cursor = 0
-    left_values = np.empty(0, dtype=dtype)
-    left_positions = np.empty(0, dtype=np.int64)
-    right_values = np.empty(0, dtype=dtype)
-    right_positions = np.empty(0, dtype=np.int64)
-    while True:
-        if left_values.size == 0:
-            left_values, left_positions, left_cursor = _refill_run_buffer(
-                left_values_mm, left_positions_mm, left_cursor, buffer_items
-            )
-        if right_values.size == 0:
-            right_values, right_positions, right_cursor = _refill_run_buffer(
-                right_values_mm, right_positions_mm, right_cursor, buffer_items
-            )
-
-        if left_values.size == 0 and right_values.size == 0:
-            break
-        if left_values.size == 0:
-            take = right_values.size
-            try:
-                _write_ndarray_linear_span(out_values, out_cursor, right_values)
-                _write_ndarray_linear_span(out_positions, out_cursor, right_positions)
-            except Exception as exc:
-                raise RuntimeError(
-                    "sorted index OOC merge write failed while flushing right run remainder: "
-                    f"merge_id={merge_id}, left_len={left.length}, right_len={right.length}, "
-                    f"out_total={out_total}, out_cursor={out_cursor}, take={take}, "
-                    f"left_cursor={left_cursor}, right_cursor={right_cursor}, buffer_items={buffer_items}"
-                ) from exc
-            out_cursor += take
-            right_values = np.empty(0, dtype=dtype)
-            right_positions = np.empty(0, dtype=np.int64)
-            continue
-        if right_values.size == 0:
-            take = left_values.size
-            try:
-                _write_ndarray_linear_span(out_values, out_cursor, left_values)
-                _write_ndarray_linear_span(out_positions, out_cursor, left_positions)
-            except Exception as exc:
-                raise RuntimeError(
-                    "sorted index OOC merge write failed while flushing left run remainder: "
-                    f"merge_id={merge_id}, left_len={left.length}, right_len={right.length}, "
-                    f"out_total={out_total}, out_cursor={out_cursor}, take={take}, "
-                    f"left_cursor={left_cursor}, right_cursor={right_cursor}, buffer_items={buffer_items}"
-                ) from exc
-            out_cursor += take
-            left_values = np.empty(0, dtype=dtype)
-            left_positions = np.empty(0, dtype=np.int64)
-            continue
-
-        if _pair_le(left_values[-1], left_positions[-1], right_values[-1], right_positions[-1], dtype):
-            left_cut = left_values.size
-            right_cut = _pair_searchsorted_right(
-                right_values, right_positions, left_values[-1], int(left_positions[-1])
-            )
-        else:
-            left_cut = _pair_searchsorted_right(
-                left_values, left_positions, right_values[-1], int(right_positions[-1])
-            )
-            right_cut = right_values.size
-
-        try:
-            merged_values, merged_positions = indexing_ext.intra_chunk_merge_sorted_slices(
-                left_values[:left_cut],
-                left_positions[:left_cut],
-                right_values[:right_cut],
-                right_positions[:right_cut],
-                np.int64,
-            )
-        except (TypeError, AttributeError):
-            # ponytail: fallback for non-numeric dtypes (strings, etc.) that the
-            # Cython merge doesn't support.  _merge_sorted_slices uses np.lexsort.
-            merged_values, merged_positions = _merge_sorted_slices(
-                left_values[:left_cut],
-                left_positions[:left_cut],
-                right_values[:right_cut],
-                right_positions[:right_cut],
-                dtype,
-            )
-        take = merged_values.size
-        try:
-            _write_ndarray_linear_span(out_values, out_cursor, merged_values)
-            _write_ndarray_linear_span(out_positions, out_cursor, merged_positions)
-        except Exception as exc:
-            raise RuntimeError(
-                "sorted index OOC merge write failed for merged batch: "
-                f"merge_id={merge_id}, left_len={left.length}, right_len={right.length}, "
-                f"out_total={out_total}, out_cursor={out_cursor}, take={take}, "
-                f"left_cursor={left_cursor}, right_cursor={right_cursor}, "
-                f"left_buffer={left_values.size}, right_buffer={right_values.size}, "
-                f"left_cut={left_cut}, right_cut={right_cut}, buffer_items={buffer_items}"
-            ) from exc
-        out_cursor += take
-        left_values = left_values[left_cut:]
-        left_positions = left_positions[left_cut:]
-        right_values = right_values[right_cut:]
-        right_positions = right_positions[right_cut:]
-
-    if out_cursor != out_total:
-        raise RuntimeError(
-            "sorted index OOC merge produced an unexpected output length: "
-            f"merge_id={merge_id}, left_len={left.length}, right_len={right.length}, "
-            f"expected={out_total}, written={out_cursor}"
-        )
-
+    blosc2.blosc2_ext._index_merge(
+        left_values_mm, left_positions_mm, right_values_mm, right_positions_mm, out_values, out_positions
+    )
     del out_values, out_positions
     _tracker_register_create(tracker, out_values_path, out_positions_path)
     del left_values_mm, left_positions_mm, right_values_mm, right_positions_mm
@@ -3388,7 +2593,7 @@ def _merge_run_pair(
     left.positions_path.unlink(missing_ok=True)
     right.values_path.unlink(missing_ok=True)
     right.positions_path.unlink(missing_ok=True)
-    return SortedRun(out_values_path, out_positions_path, out_cursor)
+    return SortedRun(out_values_path, out_positions_path, left.length + right.length)
 
 
 @dataclass
@@ -3543,12 +2748,9 @@ def _opsi_drop_stage(stage: OpsiStageSidecars | None, *, keep_payload: bool = Fa
 
 
 def _opsi_sort_values_positions(values: np.ndarray, positions: np.ndarray) -> None:
-    try:
-        indexing_ext.keysort_values_positions(values, positions)
-    except (AttributeError, TypeError):
-        order = np.lexsort((positions, values))
-        values[...] = values[order]
-        positions[...] = positions[order]
+    values[:], positions[:], _ = blosc2.blosc2_ext._index_order(
+        values, positions, workers=_index_build_threads()
+    )
 
 
 def _opsi_write_block_boundaries(
@@ -3693,10 +2895,7 @@ def _opsi_block_pruning_score(stage: OpsiStageSidecars, dtype: np.dtype) -> tupl
     medians = _read_sidecar_span(stage.medians, 0, stage.nblocks)
     maxs = _read_sidecar_span(stage.maxs, 0, stage.nblocks)
     sample_count = min(129, stage.nblocks)
-    try:
-        samples = np.sort(medians, kind="stable")
-    except TypeError:
-        samples = medians
+    samples, _, _ = blosc2.blosc2_ext._index_order(medians)
     if sample_count < stage.nblocks:
         sample_ids = np.linspace(0, stage.nblocks - 1, sample_count, dtype=np.int64)
         samples = samples[sample_ids]
@@ -3737,12 +2936,7 @@ def _opsi_compute_block_order(stage: OpsiStageSidecars, key_kind: str, size: int
     else:
         raise ValueError(f"unsupported OPSI block-order key kind {key_kind!r}")
     keys = _read_sidecar_span(key_sidecar, 0, sortable_blocks)
-    block_ids = np.arange(sortable_blocks, dtype=np.int64)
-    try:
-        indexing_ext.keysort_keys_indices(keys, block_ids)
-    except (AttributeError, TypeError):
-        order = np.lexsort((block_ids, keys))
-        block_ids = block_ids[order]
+    _, block_ids, _ = blosc2.blosc2_ext._index_order(keys)
     if sortable_blocks != stage.nblocks:
         block_ids = np.concatenate((block_ids, np.asarray([stage.nblocks - 1], dtype=np.int64)))
     return block_ids
@@ -4884,16 +4078,9 @@ def _append_full_descriptor(
     full = descriptor.get("full")
     if full is None:
         raise RuntimeError("full-index metadata is not available")
-    appended_positions = np.arange(old_size, old_size + len(appended_values), dtype=np.int64)
-    order = np.lexsort((appended_positions, appended_values))
+    sorted_values, appended_positions = _keysort_values_with_positions(appended_values, old_size)
     run_id = int(full.get("next_run_id", 0))
-    run = _store_full_run_descriptor(
-        array,
-        descriptor,
-        run_id,
-        appended_values[order],
-        appended_positions[order],
-    )
+    run = _store_full_run_descriptor(array, descriptor, run_id, sorted_values, appended_positions)
     runs = list(full.get("runs", ()))
     runs.append(run)
     full["runs"] = runs
@@ -5183,50 +4370,8 @@ def _open_level_summary_handle(array: blosc2.NDArray, descriptor: dict, level: s
 
 
 def _candidate_units_from_summary_handle(summary_handle, op: str, value, dtype: np.dtype) -> np.ndarray:
-    length = int(summary_handle.shape[0])
-    if length == 0:
-        return np.zeros(0, dtype=bool)
-    chunk_len = int(summary_handle.chunks[0]) if hasattr(summary_handle, "chunks") else length
-    candidate = np.empty(length, dtype=bool)
-    for start in range(0, length, chunk_len):
-        stop = min(start + chunk_len, length)
-        candidate[start:stop] = _candidate_units_from_summary(
-            _read_sidecar_span(summary_handle, start, stop), op, value, dtype
-        )
-    return candidate
-
-
-def _candidate_units_from_exact_plan_handle(
-    summary_handle, dtype: np.dtype, plan: ExactPredicatePlan
-) -> np.ndarray:
-    length = int(summary_handle.shape[0])
-    candidate_units = np.ones(length, dtype=bool)
-    if plan.lower is not None:
-        lower_op = ">=" if plan.lower_inclusive else ">"
-        candidate_units &= _candidate_units_from_summary_handle(summary_handle, lower_op, plan.lower, dtype)
-    if plan.upper is not None:
-        upper_op = "<=" if plan.upper_inclusive else "<"
-        candidate_units &= _candidate_units_from_summary_handle(summary_handle, upper_op, plan.upper, dtype)
-    return candidate_units
-
-
-def _candidate_units_from_boundaries_handle(boundaries_handle, plan: ExactPredicatePlan) -> np.ndarray:
-    length = int(boundaries_handle.shape[0])
-    if length == 0:
-        return np.zeros(0, dtype=bool)
-    chunk_len = int(boundaries_handle.chunks[0]) if hasattr(boundaries_handle, "chunks") else length
-    candidate = np.empty(length, dtype=bool)
-    for start in range(0, length, chunk_len):
-        stop = min(start + chunk_len, length)
-        candidate[start:stop] = _candidate_units_from_boundaries(
-            _read_sidecar_span(boundaries_handle, start, stop), plan
-        )
-    return candidate
-
-
-def _read_offset_pair(offsets_handle, index: int) -> tuple[int, int]:
-    pair = _read_sidecar_span(offsets_handle, index, index + 2)
-    return int(pair[0]), int(pair[1])
+    value = _normalize_scalar(value, dtype)
+    return blosc2.blosc2_ext._summary_candidates(summary_handle, dtype, _comparison_bounds(op, value))
 
 
 def _full_merge_cache_key(array: blosc2.NDArray, token: str, name: str):
@@ -5315,14 +4460,6 @@ def _load_partial_sidecar_handles(array: blosc2.NDArray, descriptor: dict):
     return values_sidecar, positions_sidecar, l2_sidecar
 
 
-def _load_partial_offsets_handle(array: blosc2.NDArray, descriptor: dict):
-    partial = descriptor.get("partial")
-    if partial is None:
-        raise RuntimeError("partial-index metadata is not available")
-    token = descriptor["token"]
-    return _open_sidecar_handle(array, token, "partial_handle", "offsets", partial["offsets_path"])
-
-
 def _load_bucket_l1_handle(array: blosc2.NDArray, descriptor: dict):
     bucket = descriptor.get("bucket")
     if bucket is None:
@@ -5344,61 +4481,29 @@ def _load_bucket_sidecar_handles(array: blosc2.NDArray, descriptor: dict):
     return values_sidecar, bucket_sidecar, l2_sidecar
 
 
-def _load_bucket_offsets_handle(array: blosc2.NDArray, descriptor: dict):
-    bucket = descriptor.get("bucket")
-    if bucket is None:
-        raise RuntimeError("bucket index metadata is not available")
-    token = descriptor["token"]
-    return _open_sidecar_handle(array, token, "bucket_handle", "offsets", bucket["offsets_path"])
-
-
 def _normalize_scalar(value, dtype: np.dtype):
-    if isinstance(value, np.generic):
-        return value.item()
-    if dtype.kind == "f" and isinstance(value, float) and np.isnan(value):
+    if isinstance(value, np.generic) and dtype.kind not in "Mm":
+        value = value.item()
+    if isinstance(value, float) and np.isnan(value):
         raise ValueError("NaN comparisons are not indexable")
+    if dtype.kind in "biu" and isinstance(value, (int, float)):
+        # Bind fractional and out-of-range limits separately for each side.
+        return value
+    if (
+        dtype.kind in "SU"
+        and isinstance(value, (str, bytes))
+        and len(value) > dtype.itemsize // (4 if dtype.kind == "U" else 1)
+    ):
+        raise ValueError("Truncating a search key changes its ordering")
     return np.asarray(value, dtype=dtype)[()]
 
 
-def _candidate_units_from_summary(summaries: np.ndarray, op: str, value, dtype: np.dtype) -> np.ndarray:
-    mins = summaries["min"]
-    maxs = summaries["max"]
-    flags = summaries["flags"]
-    valid = (flags & FLAG_ALL_NAN) == 0
-    value = _normalize_scalar(value, dtype)
-    if op == "==":
-        return valid & (mins <= value) & (value <= maxs)
-    if op == "<":
-        return valid & (mins < value)
-    if op == "<=":
-        return valid & (mins <= value)
-    if op == ">":
-        return valid & (maxs > value)
-    if op == ">=":
-        return valid & (maxs >= value)
-    raise ValueError(f"unsupported comparison operator {op!r}")
-
-
-def _intervals_from_sorted(values: np.ndarray, op: str, value, dtype: np.dtype) -> list[tuple[int, int]]:
-    value = _normalize_scalar(value, dtype)
-    if op == "==":
-        lo = np.searchsorted(values, value, side="left")
-        hi = np.searchsorted(values, value, side="right")
-    elif op == "<":
-        lo = 0
-        hi = np.searchsorted(values, value, side="left")
-    elif op == "<=":
-        lo = 0
-        hi = np.searchsorted(values, value, side="right")
-    elif op == ">":
-        lo = np.searchsorted(values, value, side="right")
-        hi = len(values)
-    elif op == ">=":
-        lo = np.searchsorted(values, value, side="left")
-        hi = len(values)
-    else:
+def _comparison_bounds(op, value):
+    if op not in {"==", "<", "<=", ">", ">="}:
         raise ValueError(f"unsupported comparison operator {op!r}")
-    return [] if lo >= hi else [(int(lo), int(hi))]
+    lower = value if op in {"==", ">", ">="} else None
+    upper = value if op in {"==", "<", "<="} else None
+    return lower, op != ">", upper, op != "<"
 
 
 def _operand_target(operand) -> tuple[blosc2.NDArray, str | None] | None:
@@ -5645,54 +4750,11 @@ def _plan_exact_compare(
         value = _normalize_scalar(value, np.dtype(descriptor["dtype"]))
     except (RuntimeError, ValueError, TypeError):
         return None
-    if op == "==":
-        return ExactPredicatePlan(
-            base=base,
-            descriptor=descriptor,
-            target=target_info,
-            field=_target_field(target_info),
-            lower=value,
-            lower_inclusive=True,
-            upper=value,
-            upper_inclusive=True,
-        )
-    if op == ">":
-        return ExactPredicatePlan(
-            base=base,
-            descriptor=descriptor,
-            target=target_info,
-            field=_target_field(target_info),
-            lower=value,
-            lower_inclusive=False,
-        )
-    if op == ">=":
-        return ExactPredicatePlan(
-            base=base,
-            descriptor=descriptor,
-            target=target_info,
-            field=_target_field(target_info),
-            lower=value,
-            lower_inclusive=True,
-        )
-    if op == "<":
-        return ExactPredicatePlan(
-            base=base,
-            descriptor=descriptor,
-            target=target_info,
-            field=_target_field(target_info),
-            upper=value,
-            upper_inclusive=False,
-        )
-    if op == "<=":
-        return ExactPredicatePlan(
-            base=base,
-            descriptor=descriptor,
-            target=target_info,
-            field=_target_field(target_info),
-            upper=value,
-            upper_inclusive=True,
-        )
-    return None
+    if op not in {"==", "<", "<=", ">", ">="}:
+        return None
+    return ExactPredicatePlan(
+        base, descriptor, target_info, _target_field(target_info), *_comparison_bounds(op, value)
+    )
 
 
 def _same_base(left: ExactPredicatePlan, right: ExactPredicatePlan) -> bool:
@@ -5832,426 +4894,6 @@ def _range_is_empty(plan: ExactPredicatePlan) -> bool:
     return not (plan.lower_inclusive and plan.upper_inclusive)
 
 
-def _candidate_units_from_exact_plan(
-    summaries: np.ndarray, dtype: np.dtype, plan: ExactPredicatePlan
-) -> np.ndarray:
-    candidate_units = np.ones(len(summaries), dtype=bool)
-    if plan.lower is not None:
-        lower_op = ">=" if plan.lower_inclusive else ">"
-        candidate_units &= _candidate_units_from_summary(summaries, lower_op, plan.lower, dtype)
-    if plan.upper is not None:
-        upper_op = "<=" if plan.upper_inclusive else "<"
-        candidate_units &= _candidate_units_from_summary(summaries, upper_op, plan.upper, dtype)
-    return candidate_units
-
-
-def _search_bounds(values: np.ndarray, plan: ExactPredicatePlan) -> tuple[int, int]:
-    try:
-        return indexing_ext.index_search_bounds(
-            values, plan.lower, plan.lower_inclusive, plan.upper, plan.upper_inclusive
-        )
-    except TypeError:
-        lo = 0
-        hi = len(values)
-        if plan.lower is not None:
-            side = "left" if plan.lower_inclusive else "right"
-            lo = int(np.searchsorted(values, plan.lower, side=side))
-        if plan.upper is not None:
-            side = "right" if plan.upper_inclusive else "left"
-            hi = int(np.searchsorted(values, plan.upper, side=side))
-        return lo, hi
-
-
-def _candidate_units_from_boundaries(boundaries: np.ndarray, plan: ExactPredicatePlan) -> np.ndarray:
-    if len(boundaries) == 0:
-        return np.zeros(0, dtype=bool)
-    starts = boundaries["start"]
-    ends = boundaries["end"]
-    if ends.dtype.kind == "f":
-        nan_mask = np.isnan(ends)
-        if np.any(nan_mask):
-            ends = ends.copy()
-            ends[nan_mask] = np.inf
-        nan_mask_start = np.isnan(starts)
-        if np.any(nan_mask_start):
-            starts = starts.copy()
-            starts[nan_mask_start] = -np.inf
-    candidate = np.ones(len(boundaries), dtype=bool)
-    if plan.lower is not None:
-        candidate &= ends >= plan.lower if plan.lower_inclusive else ends > plan.lower
-    if plan.upper is not None:
-        candidate &= starts <= plan.upper if plan.upper_inclusive else starts < plan.upper
-    return candidate
-
-
-def _full_runs_need_bounded_fallback(descriptor: dict) -> bool:
-    full = descriptor.get("full")
-    if full is None:
-        return False
-    runs = tuple(full.get("runs", ()))
-    if not runs:
-        return False
-    if len(runs) >= FULL_RUN_BOUNDED_FALLBACK_RUNS:
-        return True
-    return sum(int(run["length"]) for run in runs) >= FULL_RUN_BOUNDED_FALLBACK_ITEMS
-
-
-def _full_query_mode_override() -> str:
-    mode = os.getenv("BLOSC2_FULL_EXACT_QUERY_MODE", "auto").strip().lower()
-    if mode not in {"auto", "selective-ooc", "whole-load"}:
-        return "auto"
-    return mode
-
-
-def _contiguous_true_runs(mask: np.ndarray) -> list[tuple[int, int]]:
-    true_ids = np.flatnonzero(mask)
-    if len(true_ids) == 0:
-        return []
-    breaks = np.nonzero(np.diff(true_ids) != 1)[0] + 1
-    runs = []
-    start = 0
-    for stop in (*breaks, len(true_ids)):
-        part = true_ids[start:stop]
-        runs.append((int(part[0]), int(part[-1]) + 1))
-        start = stop
-    return runs
-
-
-def _sorted_chunk_boundaries_from_handle(
-    array: blosc2.NDArray,
-    token: str,
-    category: str,
-    name: str,
-    values_sidecar,
-    dtype: np.dtype,
-) -> np.ndarray:
-    cache_key = _data_cache_key(array, token, category, name)
-    cached = _DATA_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-
-    size = int(values_sidecar.shape[0])
-    chunk_len = int(values_sidecar.chunks[0])
-    nchunks = math.ceil(size / chunk_len)
-    boundaries = np.empty(nchunks, dtype=_boundary_dtype(dtype))
-    start_value = np.empty(1, dtype=dtype)
-    end_value = np.empty(1, dtype=dtype)
-    for chunk_id in range(nchunks):
-        chunk_start = chunk_id * chunk_len
-        chunk_stop = min(chunk_start + chunk_len, size)
-        _read_ndarray_linear_span(values_sidecar, chunk_start, start_value)
-        _read_ndarray_linear_span(values_sidecar, chunk_stop - 1, end_value)
-        boundaries[chunk_id] = (start_value[0], end_value[0])
-    _DATA_CACHE[cache_key] = boundaries
-    return boundaries
-
-
-def _full_supports_selective_ooc_lookup(array: blosc2.NDArray, descriptor: dict) -> bool:
-    full = descriptor.get("full")
-    if full is None or full.get("runs"):
-        return False
-    try:
-        values_sidecar, positions_sidecar = _load_full_sidecar_handles(array, descriptor)
-        l1_sidecar, l2_sidecar = _load_full_navigation_handles(array, descriptor)
-    except Exception:
-        return False
-    if int(values_sidecar.chunks[0]) != int(full.get("sidecar_chunk_len", values_sidecar.chunks[0])):
-        return False
-    return (
-        _supports_block_reads(values_sidecar)
-        and _supports_block_reads(positions_sidecar)
-        and _supports_block_reads(l1_sidecar)
-        and _supports_block_reads(l2_sidecar)
-    )
-
-
-def _exact_positions_from_sorted_chunks(
-    values_sidecar,
-    positions_sidecar,
-    boundaries: np.ndarray,
-    plan: ExactPredicatePlan,
-    chunk_len: int,
-    dtype: np.dtype,
-) -> np.ndarray:
-    candidate_chunks = _candidate_units_from_boundaries(boundaries, plan)
-    if not np.any(candidate_chunks):
-        return np.empty(0, dtype=np.int64)
-
-    parts = []
-    size = int(values_sidecar.shape[0])
-    for chunk_id in np.flatnonzero(candidate_chunks):
-        chunk_start = int(chunk_id) * chunk_len
-        chunk_stop = min(chunk_start + chunk_len, size)
-        span_items = chunk_stop - chunk_start
-        span_values = np.empty(span_items, dtype=dtype)
-        _read_ndarray_linear_span(values_sidecar, chunk_start, span_values)
-        lo, hi = _search_bounds(span_values, plan)
-        if lo >= hi:
-            continue
-        matched = np.empty(hi - lo, dtype=np.int64)
-        _read_ndarray_linear_span(positions_sidecar, chunk_start + lo, matched)
-        parts.append(matched)
-
-    if not parts:
-        return np.empty(0, dtype=np.int64)
-    return np.concatenate(parts) if len(parts) > 1 else parts[0]
-
-
-def _exact_positions_from_compact_full_base(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    full = descriptor["full"]
-    l1_sidecar, l2_sidecar = _load_full_navigation_handles(array, descriptor)
-    candidate_chunks = _candidate_units_from_boundaries_handle(l1_sidecar, plan)
-    if not np.any(candidate_chunks):
-        return np.empty(0, dtype=np.int64)
-
-    candidate_blocks = _candidate_units_from_boundaries_handle(l2_sidecar, plan)
-    if not np.any(candidate_blocks):
-        return np.empty(0, dtype=np.int64)
-
-    values_sidecar, positions_sidecar = _load_full_sidecar_handles(array, descriptor)
-    dtype = np.dtype(descriptor["dtype"])
-    chunk_len = int(full["sidecar_chunk_len"])
-    block_len = int(full["sidecar_block_len"])
-    size = int(values_sidecar.shape[0])
-    parts = []
-    span_count = 0
-
-    for chunk_id in np.flatnonzero(candidate_chunks):
-        chunk_start = int(chunk_id) * chunk_len
-        chunk_stop = min(chunk_start + chunk_len, size)
-        first_block = chunk_start // block_len
-        nblocks = math.ceil((chunk_stop - chunk_start) / block_len)
-        block_mask = np.asarray(candidate_blocks[first_block : first_block + nblocks], dtype=bool)
-        if not np.any(block_mask):
-            continue
-        span_runs = _contiguous_true_runs(block_mask)
-        span_count += len(span_runs)
-        if span_count > FULL_SELECTIVE_OOC_MAX_SPANS:
-            raise RuntimeError("too many candidate spans for selective full lookup")
-
-        for block_start_idx, block_stop_idx in span_runs:
-            span_start = chunk_start + block_start_idx * block_len
-            span_stop = min(chunk_start + block_stop_idx * block_len, chunk_stop)
-            span_items = span_stop - span_start
-            span_values = np.empty(span_items, dtype=dtype)
-            _read_ndarray_linear_span(values_sidecar, span_start, span_values)
-            lo, hi = _search_bounds(span_values, plan)
-            if lo >= hi:
-                continue
-            matched = np.empty(hi - lo, dtype=np.int64)
-            _read_ndarray_linear_span(positions_sidecar, span_start + lo, matched)
-            parts.append(matched)
-
-    if not parts:
-        return np.empty(0, dtype=np.int64)
-    positions = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    return np.sort(positions.astype(np.int64, copy=False), kind="stable")
-
-
-def _exact_positions_from_full_runs_bounded(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    full = descriptor["full"]
-    dtype = np.dtype(descriptor["dtype"])
-    parts = []
-
-    base_descriptor = descriptor.copy()
-    base_full = full.copy()
-    base_full["runs"] = []
-    base_descriptor["full"] = base_full
-    if _full_supports_selective_ooc_lookup(array, base_descriptor):
-        base_positions = _exact_positions_from_compact_full_base(array, base_descriptor, plan)
-        if len(base_positions):
-            parts.append(base_positions)
-    else:
-        base_values_sidecar, base_positions_sidecar = _load_full_sidecar_handles(array, base_descriptor)
-        base_chunk_boundaries = _sorted_chunk_boundaries_from_handle(
-            array,
-            descriptor["token"],
-            "full_bounds",
-            "chunks",
-            base_values_sidecar,
-            dtype,
-        )
-        base_positions = _exact_positions_from_sorted_chunks(
-            base_values_sidecar,
-            base_positions_sidecar,
-            base_chunk_boundaries,
-            plan,
-            int(base_values_sidecar.chunks[0]),
-            dtype,
-        )
-        if len(base_positions):
-            parts.append(np.sort(base_positions.astype(np.int64, copy=False), kind="stable"))
-
-    for run in full.get("runs", ()):
-        run_values_sidecar, run_positions_sidecar = _load_full_run_sidecar_handles(array, descriptor, run)
-        chunk_boundaries = _sorted_chunk_boundaries_from_handle(
-            array,
-            descriptor["token"],
-            "full_run_bounds",
-            f"{int(run['id'])}.chunks",
-            run_values_sidecar,
-            dtype,
-        )
-        run_positions = _exact_positions_from_sorted_chunks(
-            run_values_sidecar,
-            run_positions_sidecar,
-            chunk_boundaries,
-            plan,
-            int(run_values_sidecar.chunks[0]),
-            dtype,
-        )
-        if len(run_positions):
-            parts.append(run_positions)
-
-    if not parts:
-        return np.empty(0, dtype=np.int64)
-    positions = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    return np.sort(positions.astype(np.int64, copy=False), kind="stable")
-
-
-def _exact_positions_from_full_selective_ooc(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    return _exact_positions_from_compact_full_base(array, descriptor, plan)
-
-
-def _opsi_block_boundaries_from_handles(
-    array: blosc2.NDArray, descriptor: dict, mins_sidecar, maxs_sidecar, dtype: np.dtype
-) -> np.ndarray:
-    cache_key = _data_cache_key(array, descriptor["token"], "opsi_bounds", "blocks")
-    cached = _DATA_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
-    nblocks = int(mins_sidecar.shape[0])
-    boundaries = np.empty(nblocks, dtype=_boundary_dtype(dtype))
-    if nblocks:
-        boundaries["start"] = _read_sidecar_span(mins_sidecar, 0, nblocks)
-        boundaries["end"] = _read_sidecar_span(maxs_sidecar, 0, nblocks)
-    _DATA_CACHE[cache_key] = boundaries
-    return boundaries
-
-
-def _exact_positions_from_opsi_block_nav(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    dtype = np.dtype(descriptor["dtype"])
-    opsi = descriptor["opsi"]
-    values_sidecar, positions_sidecar = _load_opsi_sidecar_handles(array, descriptor)
-    mins_sidecar, maxs_sidecar = _load_opsi_navigation_handles(array, descriptor)
-    boundaries = _opsi_block_boundaries_from_handles(array, descriptor, mins_sidecar, maxs_sidecar, dtype)
-    candidate_blocks = _candidate_units_from_boundaries(boundaries, plan)
-    if not np.any(candidate_blocks):
-        return np.empty(0, dtype=np.int64)
-
-    chunk_len = int(opsi.get("chunk_len", values_sidecar.chunks[0]))
-    block_len = int(opsi.get("block_len", values_sidecar.blocks[0]))
-    blocks_per_chunk = max(1, chunk_len // block_len)
-    size = int(values_sidecar.shape[0])
-    parts = []
-    span_count = 0
-
-    first_chunk = int(np.flatnonzero(candidate_blocks)[0]) // blocks_per_chunk
-    last_chunk = int(np.flatnonzero(candidate_blocks)[-1]) // blocks_per_chunk
-    for chunk_id in range(first_chunk, last_chunk + 1):
-        first_block = chunk_id * blocks_per_chunk
-        last_block = min(first_block + blocks_per_chunk, len(candidate_blocks))
-        block_mask = np.asarray(candidate_blocks[first_block:last_block], dtype=bool)
-        if not np.any(block_mask):
-            continue
-        for block_start_idx, block_stop_idx in _contiguous_true_runs(block_mask):
-            span_count += 1
-            span_start = (first_block + block_start_idx) * block_len
-            span_stop = min((first_block + block_stop_idx) * block_len, size)
-            if span_start >= span_stop:
-                continue
-            local_start = span_start - chunk_id * chunk_len
-            span_items = span_stop - span_start
-            span_values = np.empty(span_items, dtype=dtype)
-            _read_sidecar_chunk_span(values_sidecar, chunk_id, local_start, span_values)
-            lo, hi = _search_bounds(span_values, plan)
-            if lo >= hi:
-                continue
-            matched = np.empty(hi - lo, dtype=np.int64)
-            _read_ndarray_linear_span(positions_sidecar, span_start + lo, matched)
-            parts.append(matched)
-
-    if not parts:
-        return np.empty(0, dtype=np.int64)
-    positions = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    return np.sort(positions.astype(np.int64, copy=False), kind="stable")
-
-
-def _exact_positions_from_opsi(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    if _range_is_empty(plan):
-        return np.empty(0, dtype=np.int64)
-    try:
-        return _exact_positions_from_opsi_block_nav(array, descriptor, plan)
-    except Exception:
-        pass
-    dtype = np.dtype(descriptor["dtype"])
-    values_sidecar, positions_sidecar = _load_opsi_sidecar_handles(array, descriptor)
-    chunk_boundaries = _sorted_chunk_boundaries_from_handle(
-        array,
-        descriptor["token"],
-        "opsi_bounds",
-        "chunks",
-        values_sidecar,
-        dtype,
-    )
-    positions = _exact_positions_from_sorted_chunks(
-        values_sidecar,
-        positions_sidecar,
-        chunk_boundaries,
-        plan,
-        int(descriptor["opsi"].get("chunk_len", values_sidecar.chunks[0])),
-        dtype,
-    )
-    if len(positions) == 0:
-        return np.empty(0, dtype=np.int64)
-    return np.sort(positions.astype(np.int64, copy=False), kind="stable")
-
-
-def _exact_positions_from_full(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> np.ndarray:
-    if _range_is_empty(plan):
-        return np.empty(0, dtype=np.int64)
-    if _full_run_count(descriptor):
-        return _exact_positions_from_full_runs_bounded(array, descriptor, plan)
-    if _full_supports_selective_ooc_lookup(array, descriptor):
-        try:
-            return _exact_positions_from_full_selective_ooc(array, descriptor, plan)
-        except RuntimeError:
-            pass
-    dtype = np.dtype(descriptor["dtype"])
-    values_sidecar, positions_sidecar = _load_full_sidecar_handles(array, descriptor)
-    chunk_boundaries = _sorted_chunk_boundaries_from_handle(
-        array,
-        descriptor["token"],
-        "full_bounds",
-        "chunks",
-        values_sidecar,
-        dtype,
-    )
-    positions = _exact_positions_from_sorted_chunks(
-        values_sidecar,
-        positions_sidecar,
-        chunk_boundaries,
-        plan,
-        int(values_sidecar.chunks[0]),
-        dtype,
-    )
-    if len(positions) == 0:
-        return np.empty(0, dtype=np.int64)
-    return np.sort(positions.astype(np.int64, copy=False), kind="stable")
-
-
 def _chunk_nav_supports_selective_ooc_lookup(array: blosc2.NDArray, descriptor: dict, kind: str) -> bool:
     if descriptor.get("kind") != kind or not descriptor.get("persistent", False):
         return False
@@ -6288,72 +4930,6 @@ def _chunk_nav_supports_selective_ooc_lookup(array: blosc2.NDArray, descriptor: 
     )
 
 
-def _chunk_nav_candidate_runs(
-    l2_row: np.ndarray, segment_count: int, plan: ExactPredicatePlan
-) -> tuple[list[tuple[int, int]], int]:
-    segment_lo, segment_hi = _sorted_boundary_search_bounds(l2_row[:segment_count], plan)
-    if segment_lo >= segment_hi:
-        return [], 0
-    return [(segment_lo, segment_hi)], segment_hi - segment_lo
-
-
-def _index_query_thread_count(task_count: int) -> int:
-    if blosc2.IS_WASM:
-        return 1
-    if task_count < INDEX_QUERY_MIN_CHUNKS_PER_THREAD:
-        return 1
-    configured_threads = int(getattr(blosc2, "nthreads", 1) or 1)
-    return _python_executor_threads(min(configured_threads, task_count // INDEX_QUERY_MIN_CHUNKS_PER_THREAD))
-
-
-def _chunk_batches(chunk_ids: np.ndarray, thread_count: int) -> list[np.ndarray]:
-    if thread_count <= 1 or len(chunk_ids) == 0:
-        return [chunk_ids]
-    batch_size = max(1, math.ceil(len(chunk_ids) / thread_count))
-    return [chunk_ids[start : start + batch_size] for start in range(0, len(chunk_ids), batch_size)]
-
-
-def _downstream_query_thread_count(task_count: int, plan: IndexPlan) -> int:
-    if plan.lookup_path == "chunk-nav-ooc":
-        return 1
-    return _index_query_thread_count(task_count)
-
-
-def _merge_position_batches(position_batches: list[np.ndarray]) -> np.ndarray:
-    if not position_batches:
-        return np.empty(0, dtype=np.int64)
-    return np.concatenate(position_batches) if len(position_batches) > 1 else position_batches[0]
-
-
-def _run_position_batches(chunk_ids: np.ndarray, thread_count: int, process_batch) -> tuple[np.ndarray, int]:
-    if thread_count <= 1:
-        return process_batch(chunk_ids)
-    batches = _chunk_batches(chunk_ids, thread_count)
-    position_batches = []
-    total_candidate_segments = 0
-    with ThreadPoolExecutor(max_workers=thread_count) as executor:
-        for positions_part, batch_candidate_segments in executor.map(process_batch, batches):
-            total_candidate_segments += batch_candidate_segments
-            if len(positions_part) > 0:
-                position_batches.append(positions_part)
-    return _merge_position_batches(position_batches), total_candidate_segments
-
-
-def _bucket_batch_result_dtype(where_x) -> np.dtype:
-    return _where_output_dtype(where_x)
-
-
-def _bucket_worker_source(where_x):
-    if _supports_block_reads(where_x) and getattr(where_x, "urlpath", None) is not None:
-        urlpath = str(where_x.urlpath)
-        # Arrays opened from a b2z TreeStore/CTable are offset-backed leaves whose
-        # urlpath points at the outer bundle, not at a standalone .b2nd file.
-        # Reopening that path would materialize the whole TreeStore/CTable.
-        if not urlpath.endswith(".b2z"):
-            return blosc2.open(urlpath, mode="r", mmap_mode=_INDEX_MMAP_MODE)
-    return where_x
-
-
 def _gather_mmap_source(where_x):
     """Return a cached mmap handle for *where_x* for use in repeated gather operations.
 
@@ -6367,6 +4943,8 @@ def _gather_mmap_source(where_x):
         return where_x
     _purge_stale_persistent_caches()
     urlpath = str(urlpath)
+    if urlpath.endswith(".b2z") or where_x.schunk._has_postfilter:
+        return where_x
     # Drop the cached mapping if the file was overwritten in place since we mapped it.
     _refresh_persistent_caches(urlpath)
     handle = _GATHER_MMAP_HANDLES.get(urlpath)
@@ -6376,521 +4954,64 @@ def _gather_mmap_source(where_x):
     return handle
 
 
-def _bucket_match_from_span(span: np.ndarray, plan: IndexPlan) -> np.ndarray:
-    if plan.target is not None and plan.target.get("source") == "expression":
-        field_values = _values_from_numpy_target(span, plan.target)
-    else:
-        field_values = span if plan.field is None else span[plan.field]
-    match = np.ones(len(field_values), dtype=bool)
-    if plan.lower is not None:
-        match &= field_values >= plan.lower if plan.lower_inclusive else field_values > plan.lower
-    if plan.upper is not None:
-        match &= field_values <= plan.upper if plan.upper_inclusive else field_values < plan.upper
-    return match
-
-
-def _coalesce_spans(spans: list[tuple[int, int]], max_gap: int) -> list[tuple[int, int]]:
-    """Merge spans separated by fewer than *max_gap* elements.
-
-    A read decompresses whole blocks, so two spans landing in the same block pay
-    for it twice unless they are merged.  Widening a span only hands more rows to
-    the predicate, which rejects them; merged spans stay disjoint and ordered, so
-    positions remain unique and sorted.
-    """
-    if max_gap <= 0 or len(spans) < 2:
-        return spans
-    merged = [spans[0]]
-    for start, stop in spans[1:]:
-        last_start, last_stop = merged[-1]
-        if start - last_stop < max_gap:
-            merged[-1] = (last_start, max(last_stop, stop))
-        else:
-            merged.append((start, stop))
-    return merged
-
-
-def _process_bucket_chunk_batch(
-    chunk_ids: np.ndarray,
-    where_x,
-    plan: IndexPlan,
-    total_len: int,
-    return_positions: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    value_parts = []
-    position_parts = []
-    local_where_x = _bucket_worker_source(where_x)
-    blocks = getattr(local_where_x, "blocks", None)
-    block_len = int(blocks[0]) if blocks else 0
-    for chunk_id in chunk_ids:
-        bucket_mask = plan.bucket_masks[int(chunk_id)]
-        chunk_start = int(chunk_id) * plan.chunk_len
-        chunk_stop = min(chunk_start + plan.chunk_len, total_len)
-        spans = []
-        for run_start, run_stop in _contiguous_true_runs(np.asarray(bucket_mask, dtype=bool)):
-            start = chunk_start + run_start * plan.bucket_len
-            stop = min(chunk_start + run_stop * plan.bucket_len, chunk_stop)
-            if start < stop:
-                spans.append((start, stop))
-        for start, stop in _coalesce_spans(spans, block_len):
-            if _supports_block_reads(local_where_x):
-                span = np.empty(stop - start, dtype=local_where_x.dtype)
-                _read_ndarray_linear_span(local_where_x, start, span)
-            else:
-                span = local_where_x[start:stop]
-            match = _bucket_match_from_span(span, plan)
-            if np.any(match):
-                value_parts.append(np.require(span[match], requirements="C"))
-                if return_positions:
-                    position_parts.append(np.flatnonzero(match).astype(np.int64, copy=False) + start)
-    if return_positions:
-        return _merge_value_position_batches(
-            value_parts, position_parts, _bucket_batch_result_dtype(where_x)
-        )
-    if not value_parts:
-        return np.empty(0, dtype=_bucket_batch_result_dtype(where_x))
-    return np.concatenate(value_parts) if len(value_parts) > 1 else value_parts[0]
-
-
-def _merge_result_batches(parts: list[np.ndarray], dtype: np.dtype) -> np.ndarray:
-    parts = [part for part in parts if len(part) > 0]
-    if not parts:
-        return np.empty(0, dtype=dtype)
-    return np.concatenate(parts) if len(parts) > 1 else parts[0]
-
-
-def _merge_value_position_batches(
-    value_batches: list[np.ndarray], position_batches: list[np.ndarray], dtype: np.dtype
-) -> tuple[np.ndarray, np.ndarray]:
-    return _merge_result_batches(value_batches, dtype), _merge_position_batches(position_batches)
-
-
-def _merge_segment_query_batches(
-    parts: list[np.ndarray] | list[tuple[np.ndarray, np.ndarray]],
-    dtype: np.dtype,
-    *,
-    return_positions: bool,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    if return_positions:
-        value_batches = []
-        position_batches = []
-        for values, positions in parts:
-            if len(values) > 0:
-                value_batches.append(values)
-            if len(positions) > 0:
-                position_batches.append(positions)
-        return _merge_value_position_batches(value_batches, position_batches, dtype)
-
-    value_batches = [part for part in parts if len(part) > 0]
-    if value_batches:
-        return np.concatenate(value_batches) if len(value_batches) > 1 else value_batches[0]
-    return np.empty(0, dtype=dtype)
-
-
-def _process_segment_query_batch(
-    units: np.ndarray,
-    expression: str,
-    operands: dict,
-    eval_kwargs: dict,
-    where: dict,
-    plan: IndexPlan,
-    result_dtype: np.dtype,
-    return_positions: bool,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    from .lazyexpr import _get_result, evaluate_chunk
-    from .utils import get_chunk_operands
-
-    chunk_operands = {}
-    value_parts = []
-    position_parts = []
-    for unit in units:
-        start = int(unit) * plan.segment_len
-        stop = min(start + plan.segment_len, plan.base.shape[0])
-        cslice = (slice(start, stop, 1),)
-        get_chunk_operands(operands, cslice, chunk_operands, plan.base.shape)
-        if return_positions:
-            match = evaluate_chunk(expression, chunk_operands, **eval_kwargs)
-            if np.any(match):
-                value_parts.append(np.require(chunk_operands["_where_x"][match], requirements="C"))
-                absolute = np.arange(start, stop, dtype=np.int64)
-                position_parts.append(absolute[match])
-        else:
-            result, _ = _get_result(expression, chunk_operands, eval_kwargs, where)
-            if len(result) > 0:
-                value_parts.append(np.require(result, requirements="C"))
-    if return_positions:
-        return _merge_value_position_batches(value_parts, position_parts, result_dtype)
-    return _merge_result_batches(value_parts, result_dtype)
-
-
-def _reduced_positions_from_cython_batches(
-    candidate_chunk_ids: np.ndarray, thread_count: int, process_batch
-) -> tuple[np.ndarray, int]:
-    return _run_position_batches(candidate_chunk_ids, thread_count, process_batch)
-
-
-def _reduced_positions_from_python_batches(
-    candidate_chunk_ids: np.ndarray, thread_count: int, process_batch
-) -> tuple[list[np.ndarray], int]:
-    if thread_count <= 1:
-        return process_batch(candidate_chunk_ids)
-    parts = []
-    total_candidate_segments = 0
-    batches = _chunk_batches(candidate_chunk_ids, thread_count)
-    with ThreadPoolExecutor(max_workers=thread_count) as executor:
-        for batch_parts, batch_candidate_segments in executor.map(process_batch, batches):
-            total_candidate_segments += batch_candidate_segments
-            parts.extend(batch_parts)
-    return parts, total_candidate_segments
-
-
-def _sorted_boundary_search_bounds(boundaries: np.ndarray, plan: ExactPredicatePlan) -> tuple[int, int]:
-    if len(boundaries) == 0:
-        return 0, 0
-    starts = boundaries["start"]
-    ends = boundaries["end"]
-    try:
-        lo, hi = indexing_ext.index_search_boundary_bounds(
-            starts, ends, plan.lower, plan.lower_inclusive, plan.upper, plan.upper_inclusive
-        )
-    except TypeError:
-        lo = 0
-        hi = len(boundaries)
-        if plan.lower is not None:
-            lo = int(np.searchsorted(ends, plan.lower, side="left" if plan.lower_inclusive else "right"))
-        if plan.upper is not None:
-            hi = int(np.searchsorted(starts, plan.upper, side="right" if plan.upper_inclusive else "left"))
-    if lo < 0:
-        lo = 0
-    if hi > len(boundaries):
-        hi = len(boundaries)
-    return lo, hi
-
-
-def _bucket_search_plan(
-    plan: ExactPredicatePlan, dtype: np.dtype, value_lossy_bits: int
-) -> ExactPredicatePlan:
-    if value_lossy_bits <= 0 or plan.lower is None:
-        return plan
-    if dtype.kind in {"i", "u"}:
-        next_lower = plan.lower if plan.lower_inclusive else min(int(plan.lower) + 1, np.iinfo(dtype).max)
-    else:
-        next_lower = (
-            plan.lower
-            if plan.lower_inclusive
-            else np.nextafter(np.asarray(plan.lower, dtype=dtype)[()], np.inf)
-        )
-    return ExactPredicatePlan(
-        base=plan.base,
-        descriptor=plan.descriptor,
-        target=plan.target,
-        field=plan.field,
-        lower=_quantize_bucket_value_scalar(next_lower, dtype, value_lossy_bits),
-        lower_inclusive=True,
-        upper=plan.upper,
-        upper_inclusive=plan.upper_inclusive,
-    )
-
-
-def _bucket_masks_from_bucket_chunk_nav_ooc(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> tuple[np.ndarray, int, int]:
-    bucket = descriptor["bucket"]
-    dtype = np.dtype(descriptor["dtype"])
-    value_lossy_bits = int(bucket.get("value_lossy_bits", 0))
-    search_plan = _bucket_search_plan(plan, dtype, value_lossy_bits)
-    offsets_handle = _load_bucket_offsets_handle(array, descriptor)
-    l1_handle = _load_bucket_l1_handle(array, descriptor)
-    candidate_chunks = _candidate_units_from_boundaries_handle(l1_handle, search_plan)
-    bucket_masks = np.zeros((int(l1_handle.shape[0]), int(bucket["bucket_count"])), dtype=bool)
-    if not np.any(candidate_chunks):
-        return bucket_masks, 0, 0
-
-    values_sidecar, bucket_sidecar, l2_sidecar = _load_bucket_sidecar_handles(array, descriptor)
-    chunk_len = int(bucket["chunk_len"])
-    nav_segment_len = int(bucket["nav_segment_len"])
-    nsegments_per_chunk = int(bucket["nsegments_per_chunk"])
-    bucket_dtype = np.dtype(bucket.get("bucket_dtype", np.uint16))
-    total_candidate_segments = 0
-    candidate_chunk_ids = np.flatnonzero(candidate_chunks).astype(np.intp, copy=False)
-
-    def process_batch(chunk_ids: np.ndarray) -> tuple[list[tuple[int, np.ndarray]], int]:
-        if len(chunk_ids) == 0:
-            return [], 0
-        batch_values = (
-            values_sidecar
-            if bucket.get("values_path") is None
-            else _open_sidecar_file(bucket["values_path"], _INDEX_MMAP_MODE)
-        )
-        batch_buckets = (
-            bucket_sidecar
-            if bucket.get("bucket_positions_path") is None
-            else _open_sidecar_file(bucket["bucket_positions_path"], _INDEX_MMAP_MODE)
-        )
-        batch_l2 = (
-            l2_sidecar
-            if bucket.get("l2_path") is None
-            else _open_sidecar_file(bucket["l2_path"], _INDEX_MMAP_MODE)
-        )
-        batch_results = []
-        batch_candidate_segments = 0
-        l2_row = np.empty(nsegments_per_chunk, dtype=_boundary_dtype(dtype))
-        span_values = np.empty(chunk_len, dtype=dtype)
-        bucket_ids = np.empty(chunk_len, dtype=bucket_dtype)
-        for chunk_id in chunk_ids:
-            offset_start, offset_stop = _read_offset_pair(offsets_handle, int(chunk_id))
-            chunk_items = offset_stop - offset_start
-            segment_count = _segment_row_count(chunk_items, nav_segment_len)
-            _read_sidecar_chunk_span(batch_l2, int(chunk_id), 0, l2_row)
-            segment_runs, candidate_segments = _chunk_nav_candidate_runs(l2_row, segment_count, plan)
-            batch_candidate_segments += candidate_segments
-            if not segment_runs:
-                continue
-            matched_buckets = np.zeros(int(bucket["bucket_count"]), dtype=bool)
-            for seg_start_idx, seg_stop_idx in segment_runs:
-                local_start = seg_start_idx * nav_segment_len
-                local_stop = min(seg_stop_idx * nav_segment_len, chunk_items)
-                span_items = local_stop - local_start
-                values_view = span_values[:span_items]
-                _read_sidecar_chunk_span(batch_values, int(chunk_id), local_start, values_view)
-                lo, hi = _search_bounds(values_view, search_plan)
-                if lo >= hi:
-                    continue
-                bucket_view = bucket_ids[: hi - lo]
-                _read_sidecar_chunk_span(batch_buckets, int(chunk_id), local_start + lo, bucket_view)
-                matched_buckets[bucket_view.astype(np.intp, copy=False)] = True
-            if np.any(matched_buckets):
-                batch_results.append((int(chunk_id), matched_buckets))
-        return batch_results, batch_candidate_segments
-
-    thread_count = _index_query_thread_count(len(candidate_chunk_ids))
-    if thread_count <= 1:
-        batch_results, total_candidate_segments = process_batch(candidate_chunk_ids)
-        for chunk_id, matched_buckets in batch_results:
-            bucket_masks[chunk_id] = matched_buckets
-    else:
-        batches = _chunk_batches(candidate_chunk_ids, thread_count)
-        with ThreadPoolExecutor(max_workers=thread_count) as executor:
-            for batch_results, batch_candidate_segments in executor.map(process_batch, batches):
-                total_candidate_segments += batch_candidate_segments
-                for chunk_id, matched_buckets in batch_results:
-                    bucket_masks[chunk_id] = matched_buckets
-
-    return bucket_masks, int(np.count_nonzero(candidate_chunks)), total_candidate_segments
-
-
-def _exact_positions_from_partial_chunk_nav_ooc(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> tuple[np.ndarray, int, int]:
-    partial = descriptor["partial"]
-    offsets_handle = _load_partial_offsets_handle(array, descriptor)
-    l1_handle = _load_partial_l1_handle(array, descriptor)
-    candidate_chunks = _candidate_units_from_boundaries_handle(l1_handle, plan)
-    if not np.any(candidate_chunks):
-        return np.empty(0, dtype=np.int64), 0, 0
-
-    dtype = np.dtype(descriptor["dtype"])
-    chunk_len = int(partial["chunk_len"])
-    nav_segment_len = int(partial["nav_segment_len"])
-    nsegments_per_chunk = int(partial["nsegments_per_chunk"])
-    local_position_dtype = np.dtype(partial.get("position_dtype", np.uint32))
-    candidate_chunk_ids = np.flatnonzero(candidate_chunks).astype(np.intp, copy=False)
-    l2_boundary_dtype = _boundary_dtype(dtype)
-    values_sidecar, positions_sidecar, l2_sidecar = _load_partial_sidecar_handles(array, descriptor)
-    thread_count = _index_query_thread_count(len(candidate_chunk_ids))
-
-    if not isinstance(values_sidecar, blosc2.RemoteArray):
-        try:
-            positions, total_candidate_segments = _partial_chunk_nav_positions_cython(
-                partial,
-                offsets_handle,
-                candidate_chunk_ids,
-                thread_count,
-                dtype,
-                chunk_len,
-                nav_segment_len,
-                nsegments_per_chunk,
-                local_position_dtype,
-                l2_boundary_dtype,
-                plan,
-            )
-            if len(positions) == 0:
-                return np.empty(0, dtype=np.int64), int(candidate_chunk_ids.size), total_candidate_segments
-            return np.sort(positions, kind="stable"), int(candidate_chunk_ids.size), total_candidate_segments
-        except TypeError:
-            pass
-
-    parts, total_candidate_segments = _partial_chunk_nav_positions_python(
-        partial,
-        offsets_handle,
-        candidate_chunk_ids,
-        thread_count,
-        dtype,
-        chunk_len,
-        nav_segment_len,
-        nsegments_per_chunk,
-        local_position_dtype,
-        l2_boundary_dtype,
-        values_sidecar,
-        positions_sidecar,
-        l2_sidecar,
-        plan,
-    )
-
-    if not parts:
-        return np.empty(0, dtype=np.int64), int(candidate_chunk_ids.size), total_candidate_segments
-    positions = np.concatenate(parts) if len(parts) > 1 else parts[0]
-    return (
-        np.sort(positions, kind="stable"),
-        int(candidate_chunk_ids.size),
-        total_candidate_segments,
-    )
-
-
-def _partial_chunk_nav_positions_cython(
-    partial: dict,
-    offsets_handle,
-    candidate_chunk_ids: np.ndarray,
-    thread_count: int,
-    dtype: np.dtype,
-    chunk_len: int,
-    nav_segment_len: int,
-    nsegments_per_chunk: int,
-    local_position_dtype: np.dtype,
-    l2_boundary_dtype: np.dtype,
-    plan: ExactPredicatePlan,
-) -> tuple[np.ndarray, int]:
-    if partial.get("values_path") is None:
-        raise TypeError("cython chunk-nav path requires reopenable sidecars")
-
-    offsets = _read_sidecar_span(offsets_handle, 0, int(offsets_handle.shape[0]))
-
-    def process_cython_batch(chunk_ids: np.ndarray) -> tuple[np.ndarray, int]:
-        if len(chunk_ids) == 0:
-            return np.empty(0, dtype=np.int64), 0
-        batch_values = blosc2.open(partial["values_path"], mode="r", mmap_mode=_INDEX_MMAP_MODE)
-        batch_positions = blosc2.open(partial["positions_path"], mode="r", mmap_mode=_INDEX_MMAP_MODE)
-        batch_l2 = blosc2.open(partial["l2_path"], mode="r", mmap_mode=_INDEX_MMAP_MODE)
-        batch_l2_row = np.empty(nsegments_per_chunk, dtype=l2_boundary_dtype)
-        batch_span_values = np.empty(chunk_len, dtype=dtype)
-        batch_local_positions = np.empty(chunk_len, dtype=local_position_dtype)
-        return indexing_ext.index_collect_reduced_chunk_nav_positions(
-            offsets,
-            chunk_ids,
-            batch_values,
-            batch_positions,
-            batch_l2,
-            batch_l2_row,
-            batch_span_values,
-            batch_local_positions,
-            chunk_len,
-            nav_segment_len,
-            nsegments_per_chunk,
-            plan.lower,
-            plan.lower_inclusive,
-            plan.upper,
-            plan.upper_inclusive,
-        )
-
-    return _reduced_positions_from_cython_batches(candidate_chunk_ids, thread_count, process_cython_batch)
-
-
-def _partial_chunk_nav_positions_python(
-    partial: dict,
-    offsets_handle,
-    candidate_chunk_ids: np.ndarray,
-    thread_count: int,
-    dtype: np.dtype,
-    chunk_len: int,
-    nav_segment_len: int,
-    nsegments_per_chunk: int,
-    local_position_dtype: np.dtype,
-    l2_boundary_dtype: np.dtype,
-    values_sidecar,
-    positions_sidecar,
-    l2_sidecar,
-    plan: ExactPredicatePlan,
-) -> tuple[list[np.ndarray], int]:
-    def process_batch(chunk_ids: np.ndarray) -> tuple[list[np.ndarray], int]:
-        if len(chunk_ids) == 0:
-            return [], 0
-        batch_values = (
-            values_sidecar
-            if partial.get("values_path") is None
-            else _open_sidecar_file(partial["values_path"], _INDEX_MMAP_MODE)
-        )
-        batch_positions = (
-            positions_sidecar
-            if partial.get("positions_path") is None
-            else _open_sidecar_file(partial["positions_path"], _INDEX_MMAP_MODE)
-        )
-        batch_l2 = (
-            l2_sidecar
-            if partial.get("l2_path") is None
-            else _open_sidecar_file(partial["l2_path"], _INDEX_MMAP_MODE)
-        )
-        batch_parts = []
-        batch_candidate_segments = 0
-        l2_row = np.empty(nsegments_per_chunk, dtype=l2_boundary_dtype)
-        span_values = np.empty(chunk_len, dtype=dtype)
-        local_positions = np.empty(chunk_len, dtype=local_position_dtype)
-        for chunk_id in chunk_ids:
-            offset_start, offset_stop = _read_offset_pair(offsets_handle, int(chunk_id))
-            chunk_items = offset_stop - offset_start
-            segment_count = _segment_row_count(chunk_items, nav_segment_len)
-            _read_sidecar_chunk_span(batch_l2, int(chunk_id), 0, l2_row)
-            segment_runs, candidate_segments = _chunk_nav_candidate_runs(l2_row, segment_count, plan)
-            batch_candidate_segments += candidate_segments
-            if not segment_runs:
-                continue
-            for seg_start_idx, seg_stop_idx in segment_runs:
-                local_start = seg_start_idx * nav_segment_len
-                local_stop = min(seg_stop_idx * nav_segment_len, chunk_items)
-                span_items = local_stop - local_start
-                values_view = span_values[:span_items]
-                _read_sidecar_chunk_span(batch_values, int(chunk_id), local_start, values_view)
-                lo, hi = _search_bounds(values_view, plan)
-                if lo >= hi:
-                    continue
-                positions_view = local_positions[: hi - lo]
-                _read_sidecar_chunk_span(batch_positions, int(chunk_id), local_start + lo, positions_view)
-                batch_parts.append(chunk_id * chunk_len + positions_view.astype(np.int64, copy=False))
-        return batch_parts, batch_candidate_segments
-
-    return _reduced_positions_from_python_batches(candidate_chunk_ids, thread_count, process_batch)
-
-
 def _bit_count_sum(masks: np.ndarray) -> int:
     if masks.dtype == bool:
         return int(np.count_nonzero(masks))
     return sum(int(mask).bit_count() for mask in masks.tolist())
 
 
-def _bucket_masks_from_bucket(
-    array: blosc2.NDArray, descriptor: dict, plan: ExactPredicatePlan
-) -> tuple[np.ndarray, int, int]:
+def _lookup_index(plan: ExactPredicatePlan) -> tuple[np.ndarray, int, int]:
+    array, descriptor = plan.base, plan.descriptor
+    kind = descriptor["kind"]
     if _range_is_empty(plan):
-        return np.empty((0, 0), dtype=bool), 0, 0
-    return _bucket_masks_from_bucket_chunk_nav_ooc(array, descriptor, plan)
+        empty = np.empty((0, 0), dtype=bool) if kind == "bucket" else np.empty(0, dtype=np.int64)
+        return empty, 0, 0
 
-
-def _exact_positions_from_partial(
-    array: blosc2.NDArray, descriptor: dict, dtype: np.dtype, plan: ExactPredicatePlan
-) -> tuple[np.ndarray, int, int]:
-    if _range_is_empty(plan):
-        return np.empty(0, dtype=np.int64), 0, 0
-    return _exact_positions_from_partial_chunk_nav_ooc(array, descriptor, plan)
+    meta = descriptor[kind]
+    buckets = 0
+    if kind == "full":
+        values, ids = _load_full_sidecar_handles(array, descriptor)
+        chunk = int(meta.get("sidecar_chunk_len", values.chunks[0]))
+        block = int(meta.get("sidecar_block_len", values.blocks[0]))
+        # A non-aligned block grid can cross a chunk. Search those chunks directly.
+        if "l1_path" in meta and "l2_path" in meta:
+            bounds, segments = _load_full_navigation_handles(array, descriptor)
+        else:
+            bounds = segments = None
+        if chunk % block:
+            segments = None
+        runs = [(values, ids, bounds, None, segments, chunk, block if segments is not None else 0)]
+        for run in meta.get("runs", ()):
+            values, ids = _load_full_run_sidecar_handles(array, descriptor, run)
+            runs.append((values, ids, None, None, None, int(values.chunks[0]), 0))
+    elif kind == "opsi":
+        values, ids = _load_opsi_sidecar_handles(array, descriptor)
+        starts, ends = _load_opsi_navigation_handles(array, descriptor)
+        block = int(meta.get("block_len", values.blocks[0]))
+        runs = [(values, ids, starts, ends, None, block, 0)]
+    else:
+        if kind == "bucket":
+            buckets = int(meta["bucket_count"])
+            bounds = _load_bucket_l1_handle(array, descriptor)
+            values, ids, segments = _load_bucket_sidecar_handles(array, descriptor)
+        else:
+            bounds = _load_partial_l1_handle(array, descriptor)
+            values, ids, segments = _load_partial_sidecar_handles(array, descriptor)
+        runs = [(values, ids, bounds, None, segments, int(meta["chunk_len"]), int(meta["nav_segment_len"]))]
+    workers = 1 if blosc2.IS_WASM else blosc2.nthreads
+    return blosc2.blosc2_ext._index_lookup(
+        runs,
+        plan,
+        local=kind == "partial",
+        buckets=buckets,
+        workers=workers,
+        lossy_bits=int(meta.get("value_lossy_bits", 0)) if buckets else 0,
+    )[:3]
 
 
 def _exact_positions_from_plan(plan: ExactPredicatePlan) -> np.ndarray | None:
-    kind = plan.descriptor["kind"]
-    if kind == "full":
-        return _exact_positions_from_full(plan.base, plan.descriptor, plan)
-    if kind == "opsi":
-        return _exact_positions_from_opsi(plan.base, plan.descriptor, plan)
-    if kind == "partial":
-        return _exact_positions_from_partial(
-            plan.base, plan.descriptor, np.dtype(plan.descriptor["dtype"]), plan
-        )[0]
+    if plan.descriptor["kind"] in {"full", "opsi", "partial"}:
+        return _lookup_index(plan)[0]
     return None
 
 
@@ -7044,11 +5165,7 @@ def _bucket_block_fraction(bucket_masks: np.ndarray, bucket: dict) -> float:
 def _plan_single_exact_query(exact_plan: ExactPredicatePlan) -> IndexPlan:
     kind = exact_plan.descriptor["kind"]
     if kind in {"full", "opsi"}:
-        exact_positions = (
-            _exact_positions_from_full(exact_plan.base, exact_plan.descriptor, exact_plan)
-            if kind == "full"
-            else _exact_positions_from_opsi(exact_plan.base, exact_plan.descriptor, exact_plan)
-        )
+        exact_positions = _lookup_index(exact_plan)[0]
         return IndexPlan(
             True,
             f"{kind} index selected",
@@ -7062,10 +5179,7 @@ def _plan_single_exact_query(exact_plan: ExactPredicatePlan) -> IndexPlan:
             exact_positions=exact_positions,
         )
     if kind == "partial":
-        dtype = np.dtype(exact_plan.descriptor["dtype"])
-        exact_positions, candidate_chunks, candidate_nav_segments = _exact_positions_from_partial(
-            exact_plan.base, exact_plan.descriptor, dtype, exact_plan
-        )
+        exact_positions, candidate_chunks, candidate_nav_segments = _lookup_index(exact_plan)
         return IndexPlan(
             True,
             f"{kind} index selected",
@@ -7084,9 +5198,7 @@ def _plan_single_exact_query(exact_plan: ExactPredicatePlan) -> IndexPlan:
             if _chunk_nav_supports_selective_ooc_lookup(exact_plan.base, exact_plan.descriptor, "partial")
             else "chunk-nav",
         )
-    bucket_masks, candidate_chunks, candidate_nav_segments = _bucket_masks_from_bucket(
-        exact_plan.base, exact_plan.descriptor, exact_plan
-    )
+    bucket_masks, candidate_chunks, candidate_nav_segments = _lookup_index(exact_plan)
     bucket = exact_plan.descriptor["bucket"]
     total_units = bucket_masks.size
     selected_units = _bit_count_sum(bucket_masks)
@@ -7195,221 +5307,90 @@ def plan_query(
     )
 
 
-def _where_output_dtype(where_x) -> np.dtype:
-    return where_x.dtype if hasattr(where_x, "dtype") else np.asarray(where_x).dtype
+def segment_query_positions(
+    expression: str, operands: dict, plan: IndexPlan, execution=None
+) -> np.ndarray | None:
+    """Refine candidate segments or individual rows in one C selection."""
+    from .native_graph import compute_filtered_source
 
-
-def evaluate_segment_query(
-    expression: str,
-    operands: dict,
-    eval_kwargs: dict,
-    where: dict,
-    plan: IndexPlan,
-    *,
-    return_positions: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    if plan.base is None or plan.candidate_units is None or plan.segment_len is None:
-        raise ValueError("segment evaluation requires a segment-based plan")
-
-    candidate_units = np.flatnonzero(plan.candidate_units).astype(np.intp, copy=False)
-    result_dtype = _where_output_dtype(where["_where_x"])
-
-    thread_count = _downstream_query_thread_count(len(candidate_units), plan)
-    if thread_count <= 1:
-        parts = [
-            _process_segment_query_batch(
-                candidate_units,
-                expression,
-                operands,
-                eval_kwargs,
-                where,
-                plan,
-                result_dtype,
-                return_positions=return_positions,
-            )
-        ]
+    if plan.base is None:
+        raise ValueError("Segment evaluation requires an indexed array")
+    items = int(plan.base.shape[0])
+    if plan.partial_exact_positions is not None:
+        candidate_units = np.ascontiguousarray(plan.partial_exact_positions, dtype=np.int64)
+        candidate_units = candidate_units[: np.searchsorted(candidate_units, items)]
+        length = 1
+    elif plan.bucket_masks is not None:
+        if not plan.chunk_len or not plan.bucket_len:
+            raise ValueError("Missing bucket geometry")
+        length = int(plan.bucket_len)
+        # A table sidecar can cover reserved rows beyond the exposed column.
+        rows = (items + plan.chunk_len - 1) // plan.chunk_len
+        columns = (plan.chunk_len + length - 1) // length
+        candidate_units = blosc2.blosc2_ext._candidate_segments(
+            plan.bucket_masks.reshape(-1)[: rows * columns], plan.chunk_len, length, items
+        )
+    elif plan.candidate_units is not None and plan.segment_len is not None:
+        length = int(plan.segment_len)
+        units = plan.candidate_units[: (items + length - 1) // length]
+        candidate_units = np.flatnonzero(units).astype(np.int64, copy=False)
     else:
-        batches = _chunk_batches(candidate_units, thread_count)
-        with ThreadPoolExecutor(max_workers=thread_count) as executor:
-            parts = list(
-                executor.map(
-                    _process_segment_query_batch,
-                    batches,
-                    [expression] * len(batches),
-                    [operands] * len(batches),
-                    [eval_kwargs] * len(batches),
-                    [where] * len(batches),
-                    [plan] * len(batches),
-                    [result_dtype] * len(batches),
-                    [return_positions] * len(batches),
-                )
-            )
+        return None
+    if not len(candidate_units):
+        return candidate_units
 
-    return _merge_segment_query_batches(parts, result_dtype, return_positions=return_positions)
-
-
-def evaluate_bucket_query(
-    expression: str,
-    operands: dict,
-    eval_kwargs: dict,
-    where: dict,
-    plan: IndexPlan,
-    *,
-    return_positions: bool = False,
-) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
-    del expression, operands, eval_kwargs
-
-    if plan.base is None or plan.bucket_masks is None or plan.chunk_len is None or plan.bucket_len is None:
-        raise ValueError("bucket evaluation requires bucket masks and chunk geometry")
-
-    total_len = int(plan.base.shape[0])
-    where_x = where["_where_x"]
-    candidate_chunk_ids = np.flatnonzero(np.any(plan.bucket_masks, axis=1)).astype(np.intp, copy=False)
-    result_dtype = _where_output_dtype(where["_where_x"])
-
-    thread_count = _downstream_query_thread_count(len(candidate_chunk_ids), plan)
-    if thread_count <= 1:
-        parts = [
-            _process_bucket_chunk_batch(candidate_chunk_ids, where_x, plan, total_len, return_positions)
-        ]
-    else:
-        batches = _chunk_batches(candidate_chunk_ids, thread_count)
-        with ThreadPoolExecutor(max_workers=thread_count) as executor:
-            parts = list(
-                executor.map(
-                    _process_bucket_chunk_batch,
-                    batches,
-                    [where_x] * len(batches),
-                    [plan] * len(batches),
-                    [total_len] * len(batches),
-                    [return_positions] * len(batches),
-                )
-            )
-
-    if return_positions:
-        value_batches = []
-        position_batches = []
-        for values, positions in parts:
-            if len(values) > 0:
-                value_batches.append(values)
-            if len(positions) > 0:
-                position_batches.append(positions)
-        return _merge_value_position_batches(value_batches, position_batches, result_dtype)
-
-    return _merge_result_batches(parts, result_dtype)
+    expr = blosc2.LazyExpr(None)
+    expr.expression, expr.operands = expression, operands
+    expr._where_args, expr._indices = {"_where_x": plan.base}, True
+    if execution is None:
+        policy = blosc2.jit_config.execution_options()
+        execution = policy["jit"], policy["jit_backend"], policy["fp_accuracy"]
+    return compute_filtered_source(
+        expr,
+        (),
+        {"_use_index": False, "_getitem": True},
+        *execution,
+        segments=(candidate_units, length, items),
+    )
 
 
-def _gather_positions(where_x, positions: np.ndarray) -> np.ndarray:
-    if len(positions) == 0:
-        return np.empty(0, dtype=_where_output_dtype(where_x))
-
-    positions = np.asarray(positions, dtype=np.int64)
-    breaks = np.nonzero(np.diff(positions) != 1)[0] + 1
-    runs = np.split(positions, breaks)
-    parts = []
-    for run in runs:
-        start = int(run[0])
-        stop = int(run[-1]) + 1
-        parts.append(where_x[start:stop])
-    return np.concatenate(parts) if len(parts) > 1 else parts[0]
-
-
-def _gather_positions_by_chunk(where_x, positions: np.ndarray, chunk_len: int) -> np.ndarray:
-    if len(positions) == 0:
-        return np.empty(0, dtype=_where_output_dtype(where_x))
-
-    positions = np.asarray(positions, dtype=np.int64)
-    output = np.empty(len(positions), dtype=_where_output_dtype(where_x))
-    chunk_ids = positions // chunk_len
-    breaks = np.nonzero(np.diff(chunk_ids) != 0)[0] + 1
-    start_idx = 0
-    for stop_idx in (*breaks, len(positions)):
-        chunk_positions = positions[start_idx:stop_idx]
-        chunk_id = int(chunk_ids[start_idx])
-        chunk_start = chunk_id * chunk_len
-        chunk_stop = chunk_start + chunk_len
-        chunk_values = where_x[chunk_start:chunk_stop]
-        local_positions = chunk_positions - chunk_start
-        output[start_idx:stop_idx] = chunk_values[local_positions]
-        start_idx = stop_idx
-    return output
+def gather_positions(where_x, positions: np.ndarray) -> np.ndarray:
+    positions = np.ascontiguousarray(positions, dtype=np.int64)
+    if isinstance(where_x, blosc2.NDField):
+        return _gather_mmap_source(where_x.ndarr)._take_sparse_normalized(positions)[where_x.field]
+    if isinstance(where_x, blosc2.NDArray):
+        return _gather_mmap_source(where_x)._take_sparse_normalized(positions)
+    return where_x[positions]
 
 
 def _supports_block_reads(where_x) -> bool:
     return isinstance(where_x, blosc2.NDArray) and hasattr(where_x, "get_1d_span_numpy")
 
 
-def _gather_positions_by_block(
-    where_x, positions: np.ndarray, chunk_len: int, block_len: int, total_len: int
-) -> np.ndarray:
-    if len(positions) == 0:
-        return np.empty(0, dtype=_where_output_dtype(where_x))
-    if not _supports_block_reads(where_x):
-        return _gather_positions_by_chunk(where_x, positions, chunk_len)
-
-    positions = np.asarray(positions, dtype=np.int64)
-    output = np.empty(len(positions), dtype=_where_output_dtype(where_x))
-    chunk_ids = positions // chunk_len
-    chunk_breaks = np.nonzero(np.diff(chunk_ids) != 0)[0] + 1
-    chunk_start_idx = 0
-    for chunk_stop_idx in (*chunk_breaks, len(positions)):
-        chunk_positions = positions[chunk_start_idx:chunk_stop_idx]
-        chunk_id = int(chunk_ids[chunk_start_idx])
-        chunk_origin = chunk_id * chunk_len
-        local_positions = chunk_positions - chunk_origin
-        if np.any(np.diff(local_positions) < 0):
-            order = np.argsort(local_positions, kind="stable")
-            sorted_local_positions = local_positions[order]
-        else:
-            order = None
-            sorted_local_positions = local_positions
-
-        sorted_output = (
-            output[chunk_start_idx:chunk_stop_idx]
-            if order is None
-            else np.empty(len(chunk_positions), dtype=output.dtype)
-        )
-        block_ids = sorted_local_positions // block_len
-        block_breaks = np.nonzero(np.diff(block_ids) != 0)[0] + 1
-        block_start_idx = 0
-        for block_stop_idx in (*block_breaks, len(sorted_local_positions)):
-            block_positions = sorted_local_positions[block_start_idx:block_stop_idx]
-            span_start = int(block_positions[0])
-            span_stop = int(block_positions[-1]) + 1
-            span_items = span_stop - span_start
-            span_values = np.empty(span_items, dtype=output.dtype)
-            where_x.get_1d_span_numpy(span_values, chunk_id, span_start, span_items)
-            sorted_output[block_start_idx:block_stop_idx] = span_values[block_positions - span_start]
-            block_start_idx = block_stop_idx
-
-        if order is None:
-            output[chunk_start_idx:chunk_stop_idx] = sorted_output
-        else:
-            inverse = np.empty(len(order), dtype=np.intp)
-            inverse[order] = np.arange(len(order), dtype=np.intp)
-            output[chunk_start_idx:chunk_stop_idx] = sorted_output[inverse]
-        chunk_start_idx = chunk_stop_idx
-    return output
-
-
-def evaluate_full_query(where: dict, plan: IndexPlan) -> np.ndarray:
-    if plan.exact_positions is None:
-        raise ValueError("full evaluation requires positional matches")
-    if plan.base is not None:
-        # Use a cached mmap handle when available so blosc2_schunk_get_lazychunk can return
-        # a zero-copy pointer into the mapped region instead of malloc+pread per block.
-        gather_source = _gather_mmap_source(where["_where_x"])
-        block_gather_threshold = int(plan.base.blocks[0])
-        if len(plan.exact_positions) <= block_gather_threshold:
-            return _gather_positions_by_block(
-                gather_source,
-                plan.exact_positions,
-                int(plan.base.chunks[0]),
-                int(plan.base.blocks[0]),
-                int(plan.base.shape[0]),
-            )
-        return _gather_positions_by_chunk(gather_source, plan.exact_positions, int(plan.base.chunks[0]))
-    return _gather_positions(where["_where_x"], plan.exact_positions)
+def indexed_positions(expr, order, tokens, execution):
+    """Consult the coordinate cache first and reuse a single index plan."""
+    expression, operands, where = expr.expression, expr.operands, expr._where_args
+    target = where["_where_x"]
+    cached = get_cached_coords(target, expression, tokens, order)
+    if cached is not None:
+        # Cache entries use unsigned 32- or 64-bit row IDs.
+        return np.ascontiguousarray(cached, dtype=np.int64), "cached-selection"
+    if order:
+        coords = ordered_query_indices(expression, operands, where, order)
+        if coords is None and is_expression_order(target, order):
+            raise ValueError("expression order requires a matching full expression index")
+    else:
+        plan = plan_query(expression, operands, where)
+        if not plan.usable or plan.base is None or plan.base.shape != target.shape:
+            return None
+        coords = plan.exact_positions
+        if coords is None:
+            coords = segment_query_positions(expression, operands, plan, execution)
+    if coords is None:
+        return None
+    coords = np.ascontiguousarray(coords, dtype=np.int64)
+    store_cached_coords(target, expression, tokens, order, coords)
+    return coords, "indexed-selection"
 
 
 def _normalize_primary_order_target(array: blosc2.NDArray, order: str | None) -> tuple[dict, str | None]:
@@ -7524,215 +5505,22 @@ def _full_descriptor_for_order(array: blosc2.NDArray, target: dict) -> dict | No
     return descriptor
 
 
-def _equal_primary_values(left, right, dtype: np.dtype) -> bool:
-    return _scalar_compare(left, right, dtype) == 0
-
-
-def _refine_secondary_order(
-    array: blosc2.NDArray,
-    positions: np.ndarray,
-    primary_values: np.ndarray,
-    primary_dtype: np.dtype,
-    secondary_fields: list[str],
-) -> np.ndarray:
-    if not secondary_fields or len(positions) <= 1:
-        return positions
-
-    refined = positions.copy()
-    start = 0
-    while start < len(refined):
-        stop = start + 1
-        while stop < len(refined) and _equal_primary_values(
-            primary_values[start], primary_values[stop], primary_dtype
-        ):
-            stop += 1
-        if stop - start > 1:
-            tied_positions = refined[start:stop]
-            tied_rows = array[tied_positions]
-            tie_order = np.argsort(tied_rows, order=secondary_fields, kind="stable")
-            refined[start:stop] = tied_positions[tie_order]
-        start = stop
-    return refined
-
-
-def _concat_order_parts(parts: list[np.ndarray], dtype: np.dtype) -> np.ndarray:
-    if not parts:
-        return np.empty(0, dtype=dtype)
-    return np.concatenate(parts) if len(parts) > 1 else np.asarray(parts[0], dtype=dtype)
-
-
-def _ordered_selection_filter(
-    exact_positions: np.ndarray, total_rows: int
-) -> tuple[np.ndarray | None, set[int] | None]:
-    normalized = np.asarray(exact_positions, dtype=np.int64)
-    if len(normalized) == 0:
-        return np.empty(0, dtype=np.int64), set()
-    unique_positions = np.unique(normalized)
-    if len(unique_positions) == total_rows:
-        return None, None
-    return unique_positions, set(unique_positions.tolist())
-
-
-def _ordered_positions_from_single_sorted_handle(
-    values_handle,
-    positions_handle,
-    dtype: np.dtype,
-    exact_positions: np.ndarray,
-    total_rows: int,
-    need_values: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    selected_positions, _ = _ordered_selection_filter(exact_positions, total_rows)
-    length = int(positions_handle.shape[0])
-    chunk_len = int(positions_handle.chunks[0]) if hasattr(positions_handle, "chunks") else length
-    position_parts = []
-    value_parts = [] if need_values else None
-
-    for start in range(0, length, chunk_len):
-        stop = min(start + chunk_len, length)
-        chunk_positions = _read_sidecar_span(positions_handle, start, stop).astype(np.int64, copy=False)
-        if selected_positions is None:
-            mask = None
-            kept_positions = chunk_positions
-        else:
-            mask = np.isin(chunk_positions, selected_positions, assume_unique=True)
-            if not np.any(mask):
-                continue
-            kept_positions = chunk_positions[mask]
-        position_parts.append(kept_positions)
-        if need_values:
-            chunk_values = _read_sidecar_span(values_handle, start, stop)
-            value_parts.append(chunk_values if mask is None else chunk_values[mask])
-
-    positions = _concat_order_parts(position_parts, np.dtype(np.int64))
-    if not need_values:
-        return positions, np.empty(0, dtype=dtype)
-    return positions, _concat_order_parts(value_parts, dtype)
-
-
-class _SortedSidecarCursor:
-    def __init__(self, values_handle, positions_handle, dtype: np.dtype):
-        self.values_handle = values_handle
-        self.positions_handle = positions_handle
-        self.dtype = np.dtype(dtype)
-        self.length = int(values_handle.shape[0])
-        self.chunk_len = int(values_handle.chunks[0]) if hasattr(values_handle, "chunks") else self.length
-        self.offset = 0
-        self.local_index = 0
-        self.values_chunk = np.empty(0, dtype=self.dtype)
-        self.positions_chunk = np.empty(0, dtype=np.int64)
-        self._fill_chunk()
-
-    def _fill_chunk(self) -> None:
-        if self.offset >= self.length:
-            self.values_chunk = np.empty(0, dtype=self.dtype)
-            self.positions_chunk = np.empty(0, dtype=np.int64)
-            self.local_index = 0
-            return
-        stop = min(self.offset + self.chunk_len, self.length)
-        self.values_chunk = _read_sidecar_span(self.values_handle, self.offset, stop)
-        self.positions_chunk = _read_sidecar_span(self.positions_handle, self.offset, stop).astype(
-            np.int64, copy=False
-        )
-        self.offset = stop
-        self.local_index = 0
-
-    @property
-    def exhausted(self) -> bool:
-        return len(self.values_chunk) == 0
-
-    def current_value(self):
-        return self.values_chunk[self.local_index]
-
-    def current_position(self) -> int:
-        return int(self.positions_chunk[self.local_index])
-
-    def advance(self) -> None:
-        self.local_index += 1
-        if self.local_index >= len(self.values_chunk):
-            self._fill_chunk()
-
-
-def _ordered_positions_from_stream_merge(
+def _ordered_positions_from_exact_positions(
     array: blosc2.NDArray,
     descriptor: dict,
-    exact_positions: np.ndarray,
-    need_values: bool,
-) -> tuple[np.ndarray, np.ndarray]:
-    dtype = np.dtype(descriptor["dtype"])
-    total_rows = int(array.shape[0])
-    selected_positions, remaining = _ordered_selection_filter(exact_positions, total_rows)
-    full = descriptor["full"]
-    streams = [_load_full_sidecar_handles(array, descriptor)]
-    for run in full.get("runs", ()):
-        streams.append(_load_full_run_sidecar_handles(array, descriptor, run))
-
-    if len(streams) == 1:
-        return _ordered_positions_from_single_sorted_handle(
-            streams[0][0],
-            streams[0][1],
-            dtype,
-            exact_positions,
-            total_rows,
-            need_values,
-        )
-
-    cursors = [
-        _SortedSidecarCursor(values_handle, positions_handle, dtype)
-        for values_handle, positions_handle in streams
-    ]
-    cursors = [cursor for cursor in cursors if not cursor.exhausted]
-    if not cursors:
-        return np.empty(0, dtype=np.int64), np.empty(0, dtype=dtype)
-
-    positions = []
-    values = [] if need_values else None
-
-    while cursors:
-        best_idx = 0
-        best_cursor = cursors[0]
-        best_value = best_cursor.current_value()
-        best_position = best_cursor.current_position()
-        for idx in range(1, len(cursors)):
-            candidate = cursors[idx]
-            candidate_value = candidate.current_value()
-            candidate_position = candidate.current_position()
-            if _pair_le(candidate_value, candidate_position, best_value, best_position, dtype):
-                best_idx = idx
-                best_cursor = candidate
-                best_value = candidate_value
-                best_position = candidate_position
-
-        if selected_positions is None or best_position in remaining:
-            positions.append(best_position)
-            if need_values:
-                values.append(best_value)
-            if remaining is not None:
-                remaining.remove(best_position)
-                if not remaining:
-                    break
-
-        best_cursor.advance()
-        if best_cursor.exhausted:
-            cursors.pop(best_idx)
-
-    ordered_positions = np.asarray(positions, dtype=np.int64)
-    if not need_values:
-        return ordered_positions, np.empty(0, dtype=dtype)
-    return ordered_positions, np.asarray(values, dtype=dtype)
-
-
-def _ordered_positions_from_exact_positions(
-    array: blosc2.NDArray, descriptor: dict, exact_positions: np.ndarray, order_fields: list[str | None]
+    exact_positions: np.ndarray | None,
+    order_fields: list[str | None],
 ) -> np.ndarray:
-    secondary_fields = [field for field in order_fields[1:] if field is not None]
-    selected_positions, selected_values = _ordered_positions_from_stream_merge(
-        array, descriptor, exact_positions, need_values=bool(secondary_fields)
+    streams = [_load_full_sidecar_handles(array, descriptor)]
+    for run in descriptor["full"].get("runs", ()):
+        streams.append(_load_full_run_sidecar_handles(array, descriptor, run))
+    secondary = [field for field in order_fields[1:] if field is not None]
+    positions = blosc2.blosc2_ext._native_order_indices(
+        array, secondary, True, subset=exact_positions, streams=streams
     )
-    if secondary_fields:
-        selected_positions = _refine_secondary_order(
-            array, selected_positions, selected_values, np.dtype(descriptor["dtype"]), secondary_fields
-        )
-    return selected_positions
+    if positions is None:
+        raise TypeError("Unsupported secondary index key")
+    return positions
 
 
 def _shortcut_ordered_indices(
@@ -7820,9 +5608,7 @@ def ordered_indices(
     if shortcut is not None:
         return shortcut
 
-    positions = _ordered_positions_from_exact_positions(
-        array, descriptor, np.arange(total_rows, dtype=np.int64), order_fields
-    )
+    positions = _ordered_positions_from_exact_positions(array, descriptor, None, order_fields)
     return _positions_in_input_order(positions, start, stop, step)
 
 
@@ -7859,6 +5645,7 @@ def plan_ordered_query(
         total_rows=int(base.shape[0]),
         selected_rows=len(filter_plan.exact_positions),
         secondary_refinement=base_order_plan.secondary_refinement,
+        filter_positions=filter_plan.exact_positions,
     )
 
 
@@ -7875,13 +5662,9 @@ def ordered_query_indices(
     ordered_plan = plan_ordered_query(expression, operands, where, order)
     if not ordered_plan.usable:
         return None
-    base = ordered_plan.base
-    order_fields = ordered_plan.order_fields
-    descriptor = ordered_plan.descriptor
-
-    plan = plan_query(expression, operands, where, use_index=True)
-
-    positions = _ordered_positions_from_exact_positions(base, descriptor, plan.exact_positions, order_fields)
+    positions = _ordered_positions_from_exact_positions(
+        ordered_plan.base, ordered_plan.descriptor, ordered_plan.filter_positions, ordered_plan.order_fields
+    )
     return _positions_in_input_order(positions, start, stop, step)
 
 
@@ -7899,9 +5682,7 @@ def read_sorted(
     )
     if positions is None:
         return None
-    return _gather_positions_by_block(
-        array, positions, int(array.chunks[0]), int(array.blocks[0]), int(array.shape[0])
-    )
+    return gather_positions(array, positions)
 
 
 def iter_sorted(
@@ -7920,14 +5701,7 @@ def iter_sorted(
         raise ValueError("batch_size must be positive")
 
     for idx in range(0, len(positions), batch_size):
-        batch = _gather_positions_by_block(
-            array,
-            positions[idx : idx + batch_size],
-            int(array.chunks[0]),
-            int(array.blocks[0]),
-            int(array.shape[0]),
-        )
-        yield from batch
+        yield from gather_positions(array, positions[idx : idx + batch_size])
 
 
 def will_use_index(expr) -> bool:

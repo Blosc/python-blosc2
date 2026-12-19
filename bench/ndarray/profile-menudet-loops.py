@@ -1,9 +1,4 @@
-"""Qualify loop materialization against an explicitly internal legacy control.
-
-The legacy SourceKernel fixture reuses normalized author source solely to select
-the old engine. It is not supported authoring or source-recipe persistence.
-Kernel bodies, float64 intermediates and float32 output are never rewritten.
-"""
+"""Compare Menudet and LazyUDF on matching loops, inputs and storage."""
 
 import argparse
 import cProfile
@@ -16,7 +11,6 @@ from time import perf_counter
 import numpy as np
 
 import blosc2
-from blosc2.dsl_kernel import SourceKernel
 
 
 def main():
@@ -25,7 +19,7 @@ def main():
     parser.add_argument("--threads", type=int, default=blosc2.nthreads)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--compiler", choices=("tcc", "cc"), default="tcc")
-    parser.add_argument("--route", choices=("menudet", "legacy"), nargs="+", default=("menudet", "legacy"))
+    parser.add_argument("--route", choices=("menudet", "lazyudf"), nargs="+", default=("menudet", "lazyudf"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", type=Path)
     args = parser.parse_args()
@@ -73,10 +67,9 @@ def main():
                     inferred = str(kernel.inferred_dtype)
                     partitionable = kernel.native_partitionable
                 else:
-                    # Deliberately internal old-engine fixture, not a Menudet migration shortcut.
-                    fixture = SourceKernel.from_source(author._author.dsl_source)
-                    lazy = blosc2.lazyudf(fixture, (x, y), np.float32, jit=True, jit_backend=args.compiler)
-                    lazy._legacy_source_recipe = True
+                    lazy = blosc2.lazyudf(
+                        author._author, (x, y), np.float32, jit=True, jit_backend=args.compiler
+                    )
                 preparation = perf_counter() - start
                 start = perf_counter()
                 result = lazy.compute(**storage)
@@ -86,8 +79,8 @@ def main():
                 np.testing.assert_allclose(
                     result[:], expected, rtol=1e-5, atol=32 * np.finfo(np.float32).eps
                 )
-                if route == "legacy":
-                    has_jit = x._dsl_jit_status(fixture.dsl_source, inputs)
+                if route == "lazyudf":
+                    has_jit = lazy._native_execution_report["jit"]
                 del result
                 samples = []
                 for _ in range(args.repeat):
@@ -95,7 +88,9 @@ def main():
                     result = lazy.compute(**storage)
                     samples.append(perf_counter() - start)
                     del result
-                report = getattr(lazy, "_source_execution_report", None)
+                report = getattr(lazy, "_source_execution_report", None) or getattr(
+                    lazy, "_native_execution_report", None
+                )
                 row = {
                     "case": name,
                     "route": route,

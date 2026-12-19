@@ -193,7 +193,7 @@ def test_cache_isolation_does_not_configure_auto_route(qualification, monkeypatc
 
 
 @HOST_WORKER_TESTS
-def test_auto_and_configured_routes_are_distinct(qualification, tmp_path, automatic_native_runtime):
+def test_auto_and_configured_routes_are_distinct(qualification, tmp_path, native_graph_runtime):
     request = {
         "case_id": "evaluate-polynomial-auto-new",
         "arm": "candidate",
@@ -319,7 +319,7 @@ def test_manifest_revisions(qualification, tmp_path):
 
 
 @HOST_WORKER_TESTS
-def test_real_worker_smoke(qualification, tmp_path, automatic_native_runtime):
+def test_real_worker_smoke(qualification, tmp_path, native_graph_runtime):
     # Interpreter-independent numerical semantics remain native tests' concern.
     # Here a missing required compiler is a recorded failure, never a skip/pass.
     request = {
@@ -434,7 +434,7 @@ def test_pair_records_failed_process_and_artifacts(qualification, monkeypatch, t
     ],
 )
 @HOST_WORKER_TESTS
-def test_curated_route_smoke(qualification, tmp_path, case_id, automatic_native_runtime):
+def test_curated_route_smoke(qualification, tmp_path, case_id, native_graph_runtime):
     row = qualification.worker(
         {
             "case_id": case_id,
@@ -442,7 +442,7 @@ def test_curated_route_smoke(qualification, tmp_path, case_id, automatic_native_
             "block_id": 0,
             "order_index": 0,
             "local_control": True,
-            "size": 65536,
+            "size": 262144 if "slabs-compressed" in case_id else 65536,
             "seed": 42,
             "threads": 2,
             "settings": {"warmups": 0, "samples": 1, "target_ms": 0.001},

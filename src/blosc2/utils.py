@@ -74,19 +74,6 @@ def canonicalize_miniexpr_functions(source):
     return text.encode("utf-8") if binary else text
 
 
-# Set this to False if miniexpr should not be tried out
-try_miniexpr = not blosc2.IS_WASM or getattr(blosc2, "_WASM_MINIEXPR_ENABLED", False)
-
-
-def _toggle_miniexpr(FLAG):
-    global try_miniexpr
-    try_miniexpr = FLAG
-    for module_name in ("blosc2.lazyexpr", "blosc2.linalg"):
-        module = sys.modules.get(module_name)
-        if module is not None:
-            module.try_miniexpr = FLAG
-
-
 # NumPy version and a convenient boolean flag
 NUMPY_GE_2_0 = np.__version__ >= "2.0"
 # handle different numpy versions
@@ -111,7 +98,10 @@ else:  # not array-api compliant
     npcumprod = np.cumprod
 
     def npvecdot(a, b, axis=-1):
-        return np.einsum("...i,...i->...", np.moveaxis(np.conj(a), axis, -1), np.moveaxis(b, axis, -1))
+        # np.conj(bool) promotes to int8, changing a Boolean dot into a count.
+        if np.iscomplexobj(a):
+            a = np.conj(a)
+        return np.einsum("...i,...i->...", np.moveaxis(a, axis, -1), np.moveaxis(b, axis, -1))
 
 
 def _string_contains(a, b):
@@ -821,6 +811,9 @@ class ShapeInferencer(ast.NodeVisitor):
         right = self.visit(node.right)
         return elementwise(left, right)
 
+    def visit_BoolOp(self, node):
+        return elementwise(*(self.visit(item) for item in node.values))
+
     def visit_UnaryOp(self, node):
         return self.visit(node.operand)
 
@@ -1184,47 +1177,6 @@ def is_called_from(names) -> bool:
             return True
         frame = frame.f_back
     return False
-
-
-def is_inside_evaluate_chunk() -> bool:
-    """
-    Whether execution is inside the chunk evaluator.
-    """
-    return is_called_from(("evaluate_chunk",))
-
-
-def is_inside_ne_evaluate() -> bool:
-    """
-    Whether the current code is being executed from an ne_evaluate call
-    """
-    return is_called_from(("evaluate_chunk", "ne_evaluate"))
-
-
-def incomplete_lazyfunc(func) -> None:
-    """Decorator for lazy functions requiring explicit NumPy fallback coverage.
-
-    This function will force eager execution when called from evaluate_chunk.
-
-    Returns
-    -------
-    out: None
-
-    Examples
-    --------
-    .. code-block:: python
-
-        @incomplete_lazyfunc()
-        def filler(inputs_tuple, output, offset):
-            output[:] = inputs_tuple[0] - inputs_tuple[1]
-
-    """
-
-    def wrapper(*args, **kwargs):
-        if is_inside_evaluate_chunk():  # haven't been able to use miniexpr so use numpy
-            return safe_numpy_globals[func.__name__](*args, **kwargs)
-        return func(*args, **kwargs)
-
-    return wrapper
 
 
 def check_smaller_shape(value_shape, shape, slice_shape, slice_):

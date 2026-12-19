@@ -6,7 +6,7 @@
 #######################################################################
 
 """
-Compare miniexpr and non-miniexpr paths for string ops.
+Check fixed-width string operations against NumPy.
 """
 
 import time
@@ -14,7 +14,6 @@ import time
 import numpy as np
 
 import blosc2
-from blosc2.utils import _toggle_miniexpr
 
 # nparr = np.random.randint(low=0, high=128, size=(N, 10), dtype=np.uint32)
 # nparr = nparr.view('S40').astype('U10')
@@ -32,18 +31,17 @@ print(f"cratio with filter: {arr1.cratio}")
 
 arr2 = blosc2.full(arr1.shape, "francisco", blocks=arr1.blocks, chunks=arr1.chunks)
 
-names = ["==", "contains", "startswith", "endswith"]
-functuple = (lambda a, b: a == b, blosc2.contains, blosc2.startswith, blosc2.endswith)
-for name, func in zip(names, functuple):
+for name, func, reference in (
+    ("==", np.equal, np.equal),
+    ("contains", blosc2.contains, lambda a, b: np.char.find(a, b) >= 0),
+    ("startswith", blosc2.startswith, np.char.startswith),
+    ("endswith", blosc2.endswith, np.char.endswith),
+):
     expr = func(arr1, arr2)
-    dtic = time.time()
+    start = time.perf_counter()
     res = expr[()]
-    dtoc = time.time()
-    print(f"{name} took {round(dtoc - dtic, 3)}s for miniexpr")
-    _toggle_miniexpr(False)
-    expr = func(arr1, arr2)
-    dtic = time.time()
-    res = expr[()]
-    dtoc = time.time()
-    print(f"{name} took {round(dtoc - dtic, 3)}s for normal fast path")
-    _toggle_miniexpr(True)
+    print(f"{name} took {time.perf_counter() - start:.3f}s for MiniExpr")
+    start = time.perf_counter()
+    expected = reference(nparr, "francisco")
+    print(f"{name} took {time.perf_counter() - start:.3f}s for NumPy")
+    np.testing.assert_array_equal(res, expected)

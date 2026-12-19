@@ -11,6 +11,17 @@ import blosc2
 from blosc2.graph_plan import NativeGraph
 
 
+@pytest.mark.parametrize("mode", ["safe", "full"])
+def test_constant_call_and_platform_integer_selection(mode):
+    out = np.empty(())
+    x = np.arange(12.0)[::2]
+    with blosc2.expression_evaluation(mode):
+        assert blosc2.evaluate("sin(0.5)", out=out) is out
+        np.testing.assert_allclose(out, np.sin(0.5))
+        selected = blosc2.evaluate("where(x > 5, 0, 1)", local_dict={"x": x})
+        np.testing.assert_array_equal(selected, np.where(x > 5, 0, 1), strict=True)
+
+
 @pytest.mark.parametrize("shape", [(0,), (2, 0, 3)])
 @pytest.mark.parametrize("expression", ["x", "x + 1", "copy(x)", "ones_like(x)", "where(x > 0, x, -x)"])
 def test_empty_destination_identity(shape, expression):
@@ -52,7 +63,7 @@ def test_layout_does_not_select_numexpr(mode, order):
     assert result.strides == expected.strides
 
 
-def test_explicit_c_order_retains_native_admission(monkeypatch, automatic_native_runtime):
+def test_explicit_c_order_retains_native_admission(monkeypatch, native_graph_runtime):
     import blosc2.native_graph as native
 
     if blosc2.IS_WASM:
@@ -186,6 +197,20 @@ def test_complex_constructor_preserves_infinite_components():
     assert result is output
     np.testing.assert_array_equal(result.real, real)
     np.testing.assert_array_equal(result.imag, imag)
+
+
+def test_complex_components_bind_independent_grids():
+    real = np.arange(345, dtype="f2")[:, None]
+    imag = np.array([-0.5, -0.0, 1.5, 2.5], dtype="f4")
+    x = blosc2.asarray(real, chunks=(51, 1), blocks=(7, 1))
+    y = blosc2.asarray(imag, chunks=(3,), blocks=(2,))
+    expr = blosc2.lazyexpr("round(complex(x, y))", {"x": x, "y": y})
+    result = expr.compute()[:]
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
+    assert result.dtype == np.complex128
+    np.testing.assert_array_equal(result.real, np.broadcast_to(real, result.shape))
+    np.testing.assert_array_equal(result.imag, np.broadcast_to(np.round(imag), result.shape))
+    assert np.signbit(result.imag[:, :2]).all()
 
 
 def test_output_cache_does_not_retain_destination(monkeypatch):

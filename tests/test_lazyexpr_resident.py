@@ -5,13 +5,10 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import typed_graph_route
 
 
 @pytest.fixture(autouse=True)
-def runtime(automatic_native_runtime):
-    if not hasattr(blosc2.blosc2_ext.NativeGraphHandle, "resident_artifact"):
-        pytest.skip("Requires borrowed graph artifact binding")
+def runtime(native_graph_runtime):
     previous = blosc2.nthreads
     blosc2.set_nthreads(4)
     yield
@@ -39,7 +36,7 @@ def test_native_graph_parallel(parallel_runtime, dtype, expression):
     with blosc2.jit_options(jit=True):
         np.testing.assert_array_equal(expr[:], expected)
     report = expr._native_execution_report
-    assert report["route"] == typed_graph_route("parallel-resident")
+    assert report["route"] == "c-blosc2-typed-resident"
     assert report["backend"] == "menudet-jit"
     assert report["threads"] == 4
     assert report["input_materialization_bytes"] == 0
@@ -63,10 +60,8 @@ def test_original_graph_execution_retained(case):
         kwargs["_native_tile_items"] = 64
     result = expr.compute(item=item, **kwargs)
     np.testing.assert_array_equal(result, (x + (y - 1))[item])
-    if case not in {"strided", "broadcast"} and not (
-        case == "typed-capture" and getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    ):
-        assert expr._native_execution_report.get("route") != "parallel-resident"
+    if case != "partial":
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
 
 
 def test_reduction_and_staged_graph_retained():
@@ -82,10 +77,6 @@ def test_threadless_runtime_keeps_native_graph_values(monkeypatch):
     expr = blosc2.lazyexpr("x + (x - 1)", {"x": x})
     monkeypatch.setattr(blosc2, "IS_WASM", True)
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Threadless runtime scheduled graph workers")
-
-    monkeypatch.setattr("blosc2.resident_execution.resident_pool", forbidden)
     result = expr.compute(_require_native=True, jit=True, _getitem=True)
     np.testing.assert_array_equal(result, x + (x - 1))
     assert expr._native_execution_report.get("route") != "parallel-resident"
@@ -110,7 +101,7 @@ def test_lazy_map_participation_mask_preserved(parallel_runtime):
     expected = expr.compute(_require_native=True, jit=True, _native_tile_items=1023, _getitem=True)
     result = expr.compute(_require_native=True, jit=True, _getitem=True)
     np.testing.assert_array_equal(result, expected)
-    assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident")
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
     assert expr._native_execution_report["fp_flags"] == 0
 
 
@@ -118,22 +109,17 @@ def test_graph_execution_failure_never_replays(parallel_runtime, monkeypatch):
     def fail(*args, **kwargs):
         raise ArithmeticError("Parallel graph failed")
 
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail)
-    else:
-        monkeypatch.setattr("blosc2.native_graph._parallel_resident_map", fail)
-        monkeypatch.setattr("blosc2.native_graph.prepare_resident", lambda *args, **kwargs: None)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail)
     x = np.ones(600_003)
     expr = blosc2.lazyexpr("x + 1", {"x": x})
     with pytest.raises(ArithmeticError, match="Parallel graph failed"):
         expr[:]
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_borrowed_artifact_retains_native_owner(parallel_runtime):
     from blosc2.graph_plan import NativeGraph
 
-    plan = NativeGraph.from_expression("x + 1", {"x": np.dtype("float64")}, jit=True, _executor="adapter")
+    plan = NativeGraph.from_expression("x + 1", {"x": np.dtype("float64")}, jit=True)
     borrowed = plan._handle.resident_artifact()
     assert borrowed is not None
     del plan
@@ -145,10 +131,9 @@ def test_borrowed_artifact_retains_native_owner(parallel_runtime):
     gc.collect()
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_borrowed_artifact_collected_with_unreachable_cycle():
     def make_cycle():
-        plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=False, _executor="adapter")
+        plan = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=False)
         borrowed = plan._handle.resident_artifact()
         assert borrowed is not None
         cycle = [borrowed]
@@ -162,6 +147,8 @@ def test_borrowed_artifact_collected_with_unreachable_cycle():
 
 
 def test_resident_kernel_retains_plan_without_reimport(runtime, monkeypatch):
+    import json
+
     from blosc2.native_graph import resident_map_kernel
 
     plan = NativeGraph.from_expression("x + (y - 1)", {"x": "float64", "y": "float64"})
@@ -170,8 +157,13 @@ def test_resident_kernel_retains_plan_without_reimport(runtime, monkeypatch):
         pytest.fail("Resident map reimported a validated graph artifact")
 
     monkeypatch.setattr(blosc2.MenudetKernel, "from_json", forbidden)
+    monkeypatch.setattr(blosc2.MenudetKernel, "from_recipe", forbidden)
     kernel = resident_map_kernel(plan)
     assert kernel.to_json() == plan.map_json()
+    manifest = json.loads(kernel.to_json())
+    assert kernel.schema_version == manifest["schema_version"]
+    assert kernel.source == manifest["source"]
+    assert kernel.entry_point == manifest["entry_point"]
     resident_map_kernel.cache_clear()
     del plan
     gc.collect()

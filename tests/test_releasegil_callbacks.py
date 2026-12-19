@@ -123,8 +123,6 @@ def read(schunk):
 
 
 def test_native_ramp_with_python_codec_or_filter(python_cparams):
-    if not getattr(blosc2.blosc2_ext, "_generator_available", lambda: False)():
-        pytest.skip("Requires the native generator writer")
     cparams, encode, decode = python_cparams
     lazy = blosc2.arange(4096, dtype=np.int64, lazy=True, jit=False)
     options = {

@@ -38,8 +38,8 @@ def test_native_materializer_preserves_coordinates_and_storage(benchmark):
         result, report = benchmark["materialize_ramp"](kernel, shape, storage)
     assert result.chunks == storage["chunks"]
     assert result.blocks == storage["blocks"]
-    assert report["route"] == "menudet-prefilter"
-    assert report["evaluated_blocks"] > 1
+    assert report["route"] == "c-blosc2-logical-partitions"
+    assert report["evaluated_groups"] > 1
     benchmark["check_result"](result, expected)
 
 

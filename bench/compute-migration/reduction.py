@@ -77,7 +77,11 @@ def main():
     expected = getattr(mapped, args.operation)()
     del mapped
     cparams = blosc2.CParams(
-        codec=blosc2.Codec.BLOSCLZ, clevel=5, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA]
+        codec=blosc2.Codec.BLOSCLZ,
+        clevel=5,
+        typesize=arrays["x"].itemsize,
+        nthreads=args.workers,
+        filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA],
     )
     inputs = (
         {
@@ -141,6 +145,8 @@ def main():
                 *(str(p) for p in paths),
             ]
             native = json.loads(subprocess.check_output(command, text=True))
+            if args.storage == "compressed":
+                assert native["input_cbytes"] == [a.schunk.cbytes for a in inputs.values()]
             native_result = np.frombuffer(
                 bytes.fromhex(native["result_hex"]), dtype=np.asarray(expected).dtype
             )[0]

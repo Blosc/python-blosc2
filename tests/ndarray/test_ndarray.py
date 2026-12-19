@@ -513,7 +513,7 @@ def test_complex_menudet_ramps(dtype, constructor, monkeypatch):
     np.testing.assert_allclose(lazy[1::2, 2::3], expected[1::2, 2::3], rtol=tolerance, atol=tolerance)
     result = lazy.compute(chunks=(2, 5), blocks=(1, 3))
     np.testing.assert_allclose(result[:], expected, rtol=tolerance, atol=tolerance)
-    if not blosc2.IS_WASM and getattr(blosc2.blosc2_ext, "_generator_available", lambda: False)():
+    if not blosc2.IS_WASM:
         assert lazy._source_execution_report["route"] == "c-blosc2-generator"
     if constructor == "linspace":
         assert eager[-1, -1] == result[-1, -1] == expected[-1, -1]
@@ -708,8 +708,6 @@ def test_eye_dtype_and_empty(dtype):
 
 @pytest.mark.parametrize("dtype", ["float16", ">f2", ">i4", "complex64", ">c16"])
 def test_extended_native_eye(dtype, tmp_path, monkeypatch):
-    if not getattr(blosc2.blosc2_ext, "_extended_eye_available", lambda: False)():
-        pytest.skip("Requires the extended native diagonal constructor")
 
     def forbidden(*args, **kwargs):
         pytest.fail("Diagonal used a Python callback or prepared generator")
@@ -726,8 +724,6 @@ def test_native_last_axis_argsort(tmp_path, monkeypatch):
     import importlib
 
     monkeypatch.setattr(importlib.import_module("blosc2.ndarray"), "_CHUNKWISE_MAX_NBYTES", 0)
-    if not getattr(blosc2.blosc2_ext, "_native_order_rows_available", lambda: False)():
-        pytest.skip("Requires the C row sort")
     values = np.resize([5.0, np.nan, -0.0, 0.0, 5.0, 1.0, -3.0], (4, 9, 17))
     expected = np.argsort(values, kind="stable")
     source = blosc2.asarray(values, chunks=(2, 7, 9), blocks=(1, 3, 5))
@@ -806,6 +802,7 @@ def test_fromiter_single_pass_corder_false():
     a = blosc2.fromiter(
         it, dtype=np.int32, shape=(3, 4, 5), chunks=(2, 2, 3), blocks=(1, 1, 2), c_order=False
     )
+    assert a.shape == (3, 4, 5)
     assert it.call_count == total, f"Expected {total} __next__ calls, got {it.call_count}"
 
 

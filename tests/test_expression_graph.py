@@ -260,29 +260,17 @@ def test_proxy_wrapper_does_not_hide_custom_source():
         blosc2.lazyexpr("sqrt(x)", {"x": wrapper})
 
 
-def test_centering_reduces_once_per_evaluation_across_chunks(monkeypatch):
-    module = importlib.import_module("blosc2.native_graph")
+def test_centering_reduces_once_per_evaluation_across_chunks():
     data = np.arange(1000.0)
     x = blosc2.asarray(data, chunks=(100,), blocks=(20,))
     expr = blosc2.lazyexpr("x - mean(x)", {"x": x})
-    original = module.compute_native_graph
-    calls = []
-
-    def counted(*args, **kwargs):
-        prepared = kwargs.get("prepared")
-        if prepared is not None:
-            reduction = prepared[0].reduction_info()
-            if reduction is not None:
-                calls.append(reduction["op"])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(module, "compute_native_graph", counted)
-    np.testing.assert_allclose(expr[:], data - data.mean())
-    assert calls == ([] if _NUMPY_VALUE_PROMOTION else ["mean"])
-    calls.clear()
-    x[:] = data * 2
-    np.testing.assert_allclose(expr[:], 2 * (data - data.mean()))
-    assert calls == ([] if _NUMPY_VALUE_PROMOTION else ["mean"])
+    for factor in (1, 2):
+        x[:] = factor * data
+        np.testing.assert_allclose(expr[:], factor * (data - data.mean()))
+        report = expr._native_execution_report
+        assert report["entered_stages"] == 2
+        assert report["intermediate_bytes"] == data.itemsize
+        assert report["stage_reports"][0]["read_items"] == data.size
 
 
 def test_metadata_refreshes_after_rebinding_before_first_compute():
@@ -531,7 +519,7 @@ def test_data_free_metadata_does_not_execute_reduction(monkeypatch):
     module = importlib.import_module("blosc2.lazyexpr")
     x = blosc2.asarray(np.arange(24.0).reshape(2, 3, 4))
     monkeypatch.setattr(
-        module, "reduce_slices", lambda *a, **k: pytest.fail("Executed a reduction to infer metadata")
+        module, "chunked_eval", lambda *a, **k: pytest.fail("Executed a reduction to infer metadata")
     )
     expr = blosc2.lazyexpr("x.std(axis=(0, 2), ddof=2, keepdims=True)", {"x": x})
     assert expr.shape == (1, 3, 1)

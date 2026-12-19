@@ -10,17 +10,7 @@ from blosc2.graph_plan import NativeGraph
 from conftest import requires_compressed_prefilter_sink, requires_fp_observation, requires_jit
 
 
-def _exec_available():
-    return bool(getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)())
-
-
-def _adapter_available():
-    return bool(getattr(blosc2.blosc2_ext, "menudet_legacy_adapter_available", lambda: False)())
-
-
 def test_m8_math_environment_precedence(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     from blosc2.typed_graph import typed_graph_policy
 
     monkeypatch.setenv("ME_SIMD_MATH_BACKEND", "system")
@@ -35,6 +25,10 @@ def test_m8_math_environment_precedence(monkeypatch):
     assert imported.info()["math_backend"] == "system"
     np.testing.assert_allclose(plan.evaluate({"x": np.arange(5.0)}), np.sin(np.arange(5.0)))
 
+    monkeypatch.setenv("ME_SIMD_MATH_BACKEND", "unknown")
+    with blosc2.compute_options(math_backend="system"):
+        assert typed_graph_policy(False, False)[3] == 2
+
     # These are environment values, not accepted compute_options values.
     for backend, code in (("auto", 1), ("scalar", 5)):
         monkeypatch.setenv("ME_SIMD_MATH_BACKEND", backend)
@@ -46,8 +40,6 @@ def test_m8_math_environment_precedence(monkeypatch):
 
 
 def test_m8_native_auto_policy(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     from blosc2.typed_graph import typed_graph_policy
 
     for name in ("BLOSC_ME_JIT", "ME_DSL_JIT", "ME_DSL_JIT_COMPILER"):
@@ -63,8 +55,6 @@ def test_m8_native_auto_policy(monkeypatch):
 
 @requires_jit
 def test_m8_direct_handle_auto_jit(monkeypatch):
-    if not _exec_available() or _adapter_available():
-        pytest.skip("Requires artifact-off typed handle delegation")
     from blosc2.blosc2_ext import NativeGraphHandle
 
     monkeypatch.delenv("BLOSC_ME_JIT", raising=False)
@@ -88,8 +78,6 @@ def test_m8_direct_handle_auto_jit(monkeypatch):
 
 
 def test_m8_default_executor_selects_c_blosc2(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
 
     class _ForbidAdapter:
         def __new__(cls, *args, **kwargs):
@@ -99,7 +87,7 @@ def test_m8_default_executor_selects_c_blosc2(monkeypatch):
         def from_expression(cls, *args, **kwargs):
             raise AssertionError("adapter forbidden for admitted M8 path")
 
-    monkeypatch.setattr(blosc2.graph_plan, "NativeGraphHandle", _ForbidAdapter)
+    monkeypatch.setattr(blosc2.blosc2_ext, "NativeGraphHandle", _ForbidAdapter)
 
     x = np.arange(1, 13, dtype=np.float64).reshape(3, 4)
     y = np.arange(4, dtype=np.float64)
@@ -144,22 +132,9 @@ def test_m8_default_executor_selects_c_blosc2(monkeypatch):
     np.testing.assert_array_equal(lazy_res, np.arange(8, dtype=np.int64) ** 3 + 1)
 
 
-def test_m8_fallback_and_explicit_executor_modes():
-    if _adapter_available():
-        x = np.arange(8, dtype=np.float64)
-        explicit_adapter = NativeGraph.from_expression("x + 1", {"x": "float64"}, _executor="adapter")
-        assert explicit_adapter.info()["executor"] == "adapter"
-        np.testing.assert_array_equal(explicit_adapter.evaluate({"x": x}), x + 1)
-
-    if not _exec_available():
-        if _adapter_available():
-            plan = NativeGraph.from_expression("x + 1", {"x": "float64"})
-            assert plan.info()["executor"] == "adapter"
-            with pytest.raises(NotImplementedError):
-                NativeGraph.from_expression("x + 1", {"x": "float64"}, _executor="c-blosc2")
-        return
-
-    # Accuracy preferences now remain on the typed route, including artifact-off.
+def test_m8_explicit_executor_modes():
+    with pytest.raises(NotImplementedError, match="adapter"):
+        NativeGraph.from_expression("x + 1", {"x": "float64"}, _executor="adapter")
     with blosc2.compute_options(fp_accuracy=blosc2.FPAccuracy.HIGH):
         auto_plan = NativeGraph.from_expression("sin(x)", {"x": "float64"})
         assert auto_plan.info()["executor"] == "c-blosc2"
@@ -175,8 +150,6 @@ def test_m8_fallback_and_explicit_executor_modes():
 @pytest.mark.parametrize("fp", ["strict", "contract", "fast", "relaxed"])
 @pytest.mark.parametrize("accuracy", [blosc2.FPAccuracy.HIGH, blosc2.FPAccuracy.MEDIUM])
 def test_m8_fp_policy_remains_typed(monkeypatch, fp, accuracy):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     monkeypatch.setenv("ME_DSL_FP_MODE", fp)
     x = np.linspace(0.1, 1, 24).reshape(6, 4)
     with blosc2.compute_options(fp_accuracy=accuracy, jit_backend="cc"):
@@ -200,8 +173,6 @@ def test_m8_fp_policy_remains_typed(monkeypatch, fp, accuracy):
 
 
 def test_m8_accuracy_preference_fallback_and_cache(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     import blosc2.typed_graph as typed
 
     monkeypatch.setattr(typed, "_typed_sleef_available", lambda: False)
@@ -221,8 +192,6 @@ def test_m8_accuracy_preference_fallback_and_cache(monkeypatch):
 @requires_fp_observation
 @requires_jit
 def test_m8_fp_policy_required_system_jit(monkeypatch, fp):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     monkeypatch.setenv("ME_DSL_FP_MODE", fp)
     with blosc2.compute_options(jit_backend="cc", math_backend="system", fp_accuracy=blosc2.FPAccuracy.HIGH):
         plan = NativeGraph.from_expression("sqrt(x) + 1", {"x": "float64"}, require_jit=True)
@@ -238,8 +207,6 @@ def test_m8_fp_policy_required_system_jit(monkeypatch, fp):
 
 @pytest.mark.parametrize("accuracy", [blosc2.FPAccuracy.HIGH, blosc2.FPAccuracy.MEDIUM])
 def test_m8_explicit_sleef_accuracy(monkeypatch, accuracy):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     import blosc2.typed_graph as typed
 
     if not typed._typed_sleef_available():
@@ -254,15 +221,13 @@ def test_m8_explicit_sleef_accuracy(monkeypatch, accuracy):
 
 
 def test_m8_non_strict_tcc_fails_without_adapter_replay(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
 
     class ForbidAdapter:
         @classmethod
         def from_expression(cls, *args, **kwargs):
             raise AssertionError("Invalid compiler/FP policy must not replay the adapter")
 
-    monkeypatch.setattr(blosc2.graph_plan, "NativeGraphHandle", ForbidAdapter)
+    monkeypatch.setattr(blosc2.blosc2_ext, "NativeGraphHandle", ForbidAdapter)
     monkeypatch.setenv("ME_DSL_FP_MODE", "fast")
     with blosc2.compute_options(jit_backend="tcc", math_backend="system"):
         with pytest.raises(blosc2.MenudetError, match="supports strict floating point only"):
@@ -270,8 +235,6 @@ def test_m8_non_strict_tcc_fails_without_adapter_replay(monkeypatch):
 
 
 def test_m8_auto_preserves_admission_error_without_adapter(monkeypatch):
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
     from blosc2.typed_graph import TypedGraphHandle
 
     graph = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=False).to_json()
@@ -283,8 +246,7 @@ def test_m8_auto_preserves_admission_error_without_adapter(monkeypatch):
     def forbid(*args, **kwargs):
         raise AssertionError("missing adapter must not be entered")
 
-    monkeypatch.setattr(blosc2.graph_plan, "_adapter_available", lambda: False)
-    monkeypatch.setattr(blosc2.graph_plan, "NativeGraphHandle", forbid)
+    monkeypatch.setattr(blosc2.blosc2_ext, "NativeGraphHandle", forbid)
     monkeypatch.setattr(TypedGraphHandle, "from_json", reject)
     monkeypatch.setattr(TypedGraphHandle, "__init__", reject)
     for prepare in (
@@ -297,8 +259,6 @@ def test_m8_auto_preserves_admission_error_without_adapter(monkeypatch):
 
 
 def test_m8_core_array_accumulator_and_mask():
-    if not _exec_available():
-        pytest.skip("Requires C-Blosc2 typed executor")
 
     @blosc2.menudet(jit=False)
     def root(x):
@@ -342,9 +302,6 @@ def test_m8_retires_single_case_pilots():
         assert not hasattr(blosc2.blosc2_ext, attr)
     assert not hasattr(blosc2.NDArray, "_evaluate_b2nd_kernel_pilot")
 
-    if not _exec_available():
-        pytest.skip("Requires opt-in C-Blosc2 typed executor")
-
     data = np.arange(1024, dtype=np.int64)[::-1].copy()
     assert blosc2.lazyexpr("min(x)", {"x": data}).compute() == 0
 
@@ -362,8 +319,6 @@ def test_m8_retires_single_case_pilots():
 
 @requires_compressed_prefilter_sink
 def test_m8_core_menudet_v1_parity_and_execution():
-    if not _exec_available():
-        pytest.skip("Requires opt-in C-Blosc2 core executor")
 
     from blosc2 import blosc2_ext
 
@@ -457,7 +412,7 @@ def test_m8_core_menudet_v1_parity_and_execution():
     assert err_info.value.status == "invalid_source"
     assert err_info.value.line <= 2
 
-    # 4. Resident prefilter works through core handles when eligible.
-    res_np = np.empty(16, dtype=np.float64)
-    recipe_kernel._handle.evaluate_prefilter({"x": src}, numpy_out=res_np)
+    # 4. Compressed output uses the same prepared recipe.
+    lazy = recipe_kernel.lazy({"x": src})
+    res_np = lazy.compute()[:]
     np.testing.assert_array_equal(res_np, np.arange(16, dtype=np.float64) * 1.5 + 2.0)

@@ -1809,39 +1809,13 @@ def test_numpy_funcs(array_fixture, func):
         pytest.skip("NumPy version has no cumulative_sum function.")
 
 
-def test_unary_negative_literal_matches_sub(monkeypatch):
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
-
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    captured = {"calls": 0, "exprs": []}
-
-    def wrapped_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        expr = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        captured["exprs"].append(expr)
-        return original_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
-
-    try:
-        na = np.arange(32 * 32, dtype=np.int64).reshape(32, 32)
-        a = blosc2.asarray(na, chunks=(16, 16), blocks=(8, 8))
-
-        left = blosc2.lazyexpr("-1 + a", operands={"a": a}).compute()
-        right = blosc2.lazyexpr("a - 1", operands={"a": a}).compute()
-
-        np.testing.assert_equal(left[...], right[...])
-        np.testing.assert_equal(left[...], na - 1)
-        # Fast-path coverage here is intentionally best-effort only; this test's primary
-        # goal is semantic equivalence of unary-negative literals and subtraction.
-        if captured["calls"] >= 1:
-            assert any("-1" in expr for expr in captured["exprs"])
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+def test_unary_negative_literal_matches_sub():
+    na = np.arange(32 * 32, dtype=np.int64).reshape(32, 32)
+    a = blosc2.asarray(na, chunks=(16, 16), blocks=(8, 8))
+    left = blosc2.lazyexpr("-1 + a", operands={"a": a}).compute()
+    right = blosc2.lazyexpr("a - 1", operands={"a": a}).compute()
+    np.testing.assert_equal(left[...], right[...])
+    np.testing.assert_equal(left[...], na - 1)
 
 
 # Test the LazyExpr when some operands are missing (e.g. removed file)
@@ -2512,28 +2486,22 @@ def test_lazyexpr_subscript_slice_and_shape_inference():
         np.testing.assert_array_equal(lexpr2.compute()[:], npa[2:5, 1:4, 0:3])
 
 
-@pytest.mark.parametrize("engine", ["fast_eval", "slices_eval"])
+@pytest.mark.parametrize("sliced", [False, True])
 @pytest.mark.parametrize("blocks", [(2, 1, 4), (1, 2, 4)])
-def test_evaluation_block_layout(monkeypatch, engine, blocks):
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    monkeypatch.setattr(lazyexpr_mod, "try_miniexpr", False)
+def test_evaluation_block_layout(sliced, blocks):
     data = np.arange(16 * 8 * 4, dtype=np.float64).reshape(16, 8, 4)
     chunks = (8, 8, 4)
     assert blosc2.are_partitions_behaved(data.shape, chunks, blocks) is (blocks == (1, 2, 4))
     a = blosc2.asarray(data, chunks=chunks, blocks=blocks)
-    evaluate = lazyexpr_mod.slices_eval if engine == "slices_eval" else lazyexpr_mod.fast_eval
-    result = evaluate("a + 1", {"a": a}, getitem=False, chunks=chunks, blocks=blocks)
-    np.testing.assert_array_equal(result[:], data + 1)
+    item = slice(1, 10) if sliced else ()
+    expr = a + 1
+    result = expr.compute(item, chunks=chunks, blocks=blocks)
+    np.testing.assert_array_equal(result[:], data[item] + 1)
+    assert expr._native_execution_report["route"].startswith("c-blosc2-")
 
 
 @pytest.mark.parametrize("blocks", [(2, 1, 4), (1, 2, 4)])
-def test_cumulative_block_layout(monkeypatch, blocks):
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    monkeypatch.setattr(lazyexpr_mod, "try_miniexpr", False)
+def test_cumulative_block_layout(blocks):
     data = (np.arange(16 * 8 * 4).reshape(16, 8, 4) % 3 + 1).astype(np.int64)
     chunks = (8, 8, 4)
     a = blosc2.asarray(data, chunks=chunks, blocks=blocks)
@@ -2543,37 +2511,6 @@ def test_cumulative_block_layout(monkeypatch, blocks):
     expected = np.cumsum(data, axis=0)
     np.testing.assert_array_equal(result[:], expected)
     np.testing.assert_array_equal(out[:], expected)
-
-
-def _record_miniexpr(monkeypatch):
-    """Force miniexpr on, and return the list the expressions it compiles get appended to."""
-    import importlib
-
-    monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "try_miniexpr", True)
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    compiled = []
-
-    def wrapped_set_pref_expr(self, expression, inputs, *args, **kwargs):
-        res = original_set_pref_expr(self, expression, inputs, *args, **kwargs)
-        compiled.append(expression)
-        return res
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
-    return compiled
-
-
-def _record_typed_prefilter(monkeypatch):
-    """Record artifacts scheduled through the typed Menudet prefilter."""
-    original = blosc2.NDArray._execute_menudet_prefilter
-    calls = []
-
-    def wrapped(self, kernel, inputs, *args, **kwargs):
-        res = original(self, kernel, inputs, *args, **kwargs)
-        calls.append(True)
-        return res
-
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", wrapped)
-    return calls
 
 
 @pytest.mark.parametrize(
@@ -2587,8 +2524,7 @@ def _record_typed_prefilter(monkeypatch):
     ],
 )
 @pytest.mark.parametrize("getitem", [False, True])
-def test_where_scalar_uses_miniexpr(monkeypatch, dtype, x, y, getitem):
-    compiled = _record_miniexpr(monkeypatch)
+def test_where_scalar_typing(dtype, x, y, getitem):
     na = np.arange(40 * 30, dtype=dtype).reshape(40, 30)
     nb = (na // 3).astype(dtype)
     a = blosc2.asarray(na, chunks=(16, 30), blocks=(4, 30))
@@ -2599,16 +2535,14 @@ def test_where_scalar_uses_miniexpr(monkeypatch, dtype, x, y, getitem):
     res = expr[:] if getitem else expr.compute()[:]
     assert res.dtype == expected.dtype
     np.testing.assert_array_equal(res, expected)
-    assert not compiled
 
 
 @pytest.mark.parametrize(
     "case", ["mask", "mask_and_threshold", "labels", "labels_arrays", "wider_output", "int16"]
 )
 @pytest.mark.parametrize("getitem", [False, True])
-def test_where_mixed_dtypes_use_miniexpr(monkeypatch, case, getitem):
+def test_where_mixed_dtypes(case, getitem):
     # Conditions whose operands cast safely to the output dtype stay on miniexpr
-    compiled = _record_miniexpr(monkeypatch)
     rng = np.random.default_rng(1)
     na = rng.normal(100, 50, (40, 30)).astype(np.float32)
     nb = rng.normal(size=(40, 30)).astype(np.float32)
@@ -2629,7 +2563,6 @@ def test_where_mixed_dtypes_use_miniexpr(monkeypatch, case, getitem):
     res = expr[:] if getitem else expr.compute()[:]
     assert res.dtype == expected.dtype
     np.testing.assert_array_equal(res, expected)
-    assert not compiled
 
 
 def test_where_float32_condition_inexact_literal():
@@ -2660,8 +2593,7 @@ def test_where_large_uint64_scalar():
 
 @pytest.mark.parametrize("scalar_array", [False, True])
 @pytest.mark.parametrize("case", ["compare", "fused_compare", "reverse_compare", "add", "maximum"])
-def test_strong_scalar_survives_expression_fusion(monkeypatch, scalar_array, case):
-    compiled = _record_miniexpr(monkeypatch)
+def test_strong_scalar_survives_expression_fusion(scalar_array, case):
     na = np.full((4, 6), 0.1, dtype=np.float32)
     a = blosc2.asarray(na, chunks=(2, 6), blocks=(1, 3))
     scalar = np.array(0.1, dtype=np.float64) if scalar_array else np.float64(0.1)
@@ -2682,7 +2614,6 @@ def test_strong_scalar_survives_expression_fusion(monkeypatch, scalar_array, cas
         assert result.dtype == expected.dtype
         np.testing.assert_array_equal(result, expected[:2] if result.shape == (2, 6) else expected)
     np.testing.assert_array_equal(expr.sum(), expected.sum())
-    assert not compiled
 
 
 def test_python_scalar_remains_weak():
@@ -2816,29 +2747,22 @@ def test_where_arithmetic_condition_matches_numpy(cond, branches):
 
 
 @pytest.mark.parametrize(
-    ("shape", "chunks", "blocks", "direct"),
+    ("shape", "chunks", "blocks"),
     [
-        ((100, 100), (100, 100), (25, 100), True),
-        ((10_000,), (3000,), (1000,), True),  # partial last chunk
-        ((5,), (8,), (4,), True),  # a single, partial chunk
-        ((37, 50, 60), (5, 50, 60), (1, 25, 60), True),
-        ((4, 12, 30), (1, 4, 30), (1, 2, 30), True),
-        ((1, 10, 30), (1, 4, 30), (1, 2, 30), True),  # partial, but the very last chunk
-        ((4, 10, 30), (1, 4, 30), (1, 2, 30), False),  # partial chunks inside the array
-        ((40, 30), (16, 30), (4, 10), False),  # blocks not contiguous in their chunk
-        ((40, 30), (16, 15), (4, 15), False),  # chunks not contiguous in the array
-        ((24, 20, 18), (8, 10, 9), (4, 5, 9), False),
+        ((100, 100), (100, 100), (25, 100)),
+        ((10_000,), (3000,), (1000,)),  # partial last chunk
+        ((5,), (8,), (4,)),  # a single, partial chunk
+        ((37, 50, 60), (5, 50, 60), (1, 25, 60)),
+        ((4, 12, 30), (1, 4, 30), (1, 2, 30)),
+        ((1, 10, 30), (1, 4, 30), (1, 2, 30)),  # partial, but the very last chunk
+        ((4, 10, 30), (1, 4, 30), (1, 2, 30)),  # partial chunks inside the array
+        ((40, 30), (16, 30), (4, 10)),  # blocks not contiguous in their chunk
+        ((40, 30), (16, 15), (4, 15)),  # chunks not contiguous in the array
+        ((24, 20, 18), (8, 10, 9), (4, 5, 9)),
     ],
 )
 @pytest.mark.parametrize("dtype", [np.float32, np.int16, np.complex128])
-def test_getitem_into_numpy_layouts(monkeypatch, shape, chunks, blocks, direct, dtype):
-    # getitem writes the miniexpr results straight into the NumPy result when the chunks tile it
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    monkeypatch.setattr(lazyexpr_mod, "try_miniexpr", True)
-    typed_sources = _record_typed_prefilter(monkeypatch)
-    assert lazyexpr_mod._chunks_tile_flat(shape, chunks, blocks) is direct
+def test_getitem_into_numpy_layouts(shape, chunks, blocks, dtype):
     rng = np.random.default_rng(1)
     na = (rng.random(shape) * 100).astype(dtype)
     nb = (rng.random(shape) * 10).astype(dtype)
@@ -2850,7 +2774,6 @@ def test_getitem_into_numpy_layouts(monkeypatch, shape, chunks, blocks, direct, 
         second = ((a - b) > 40, (na - nb) > 40)
     for expr, expected in [(a + b * 2, na + nb * 2), second]:
         for accessor in (slice(None), ()):
-            typed_sources.clear()
             res = expr[accessor]
             assert res.dtype == expected.dtype
             assert res.flags.c_contiguous
@@ -2859,17 +2782,10 @@ def test_getitem_into_numpy_layouts(monkeypatch, shape, chunks, blocks, direct, 
             base = res
             while isinstance(getattr(base, "base", None), np.ndarray):
                 base = base.base
-            # The typed prefilter writes directly into an exact-sized NumPy array.
+            # The typed executor writes directly into an exact-sized NumPy array.
             assert base is res
-            if (
-                dtype is not np.complex128
-                and not blosc2.IS_WASM
-                and getattr(blosc2.blosc2_ext, "menudet_prefilter_flat_chunks_available", lambda: False)()
-            ):
-                if getattr(expr, "_native_execution_report", {}).get("route") == "c-blosc2-typed-storage":
-                    assert not typed_sources
-                else:
-                    assert bool(typed_sources) is (direct and not _NUMPY_VALUE_PROMOTION)
+            if not blosc2.IS_WASM and not _NUMPY_VALUE_PROMOTION:
+                assert expr._native_execution_report["input_materialization_bytes"] == 0
 
 
 @pytest.mark.parametrize("source", ["contiguous", "cframe"])
@@ -2905,6 +2821,10 @@ def test_str_linspace_int_and_pow():
     assert expr_big.dtype == np.float64
     expected_head = np.sin(np.arange(5, dtype=np.float64) / (1_000_000_000 - 1))
     np.testing.assert_allclose(expr_big[:5], expected_head)
+    expected_tail = np.sin(
+        np.arange(1_000_000_000 - 3, 1_000_000_000, dtype=np.float64) / (1_000_000_000 - 1)
+    )
+    np.testing.assert_allclose(expr_big[:-4:-1], expected_tail[::-1])
 
     assert infer_shape("zeros(int(1e3))", {}) == (1000,)
     assert infer_shape("arange(int(1e2))", {}) == (100,)

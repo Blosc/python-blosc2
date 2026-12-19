@@ -28,8 +28,10 @@ Cover sizes 100K, 1M, 8M and 100M; int32, mixed int32/uint32 and float64; one
 worker and the host allowance; resident and compressed inputs; and all six
 listed reducers. `--random` selects less compressible fixed-seed inputs.
 `--chunk` and `--block` select a second storage layout. Compressed inputs use
-BloscLZ level 5 with SHUFFLE then BYTEDELTA. Input generation, compression and
-reference evaluation stay outside measured intervals.
+BloscLZ level 5 with SHUFFLE then BYTEDELTA. Both clients set the BYTEDELTA
+width from the input dtype and compare the compressed size of each input.
+Input generation, compression and reference evaluation stay outside measured
+intervals.
 
 These commands produce observations. Independent A/A calibration, interleaved
 process blocks and confidence bounds are still required by the migration plan;
@@ -43,6 +45,19 @@ Python executables for the two installed wheels, followed by a temporary output
 path. On Linux arm64 in Lima, run both executables in the same guest. Run
 `--sample --new-kernels` in the candidate environment to measure saturating
 means and mapped exponentials separately.
+
+Use `--reductions` with the paired runner to check vectorized variance and
+standard deviation, plus sum, extrema and mean. It runs one worker on
+resident inputs and up to 12 on irregular compressed grids. Run the
+baseline against itself first to check local variability.
+
+For the historical integer checks, use `--integer-throughput` with
+`c3bc165b` and the candidate. It measures 8M-element extrema and a
+100M-element mixed sum with one and twelve workers. Run `--integer-moments`
+against the guarded Python prototype for the two 8M-element variance and
+standard deviation cases. The unmodified historical wheel cannot execute
+these moments with twelve workers. Record the prototype diff and its
+checksum if reconstructing it. Use the same filter and grid in both arms.
 
 Use `--array-specialized` with the same paired runner for the mixed slice,
 persistent row argsort, binary16 diagonal, integer matmul, seeded uniform
@@ -58,17 +73,27 @@ Run baseline against itself first to check local variability.
 The `--ordering-groups` subset permits the historical comparison without
 timing the old compatibility reducer's incorrect reverse-slice means.
 
+Use `--cutover` for strided broadcasting, masked extrema, a permutation and
+diagonal, mixed and complex products, a multi-axis contraction, text grouping
+and Poisson sampling. Each case checks its reference result before timing.
+The paired driver records the upper 95% bound for both the median time
+ratio and the paired latency difference. For calls below 1 ms the budget
+is 25 µs, otherwise 5%. Qualify each case against its own baseline control.
+On Unix the CMake build above also produces `compute-selection` and
+`compute-linalg_views` for direct C measurements.
+
 Use `--selection-only` against `e114ded1` for the historical two-input selection
-gate. `selection.py` reports warm public-call latency, native resource counters
+gate. `selection.py` reports cold and warm latency, native resource counters
 and whole-process peak RSS. The RSS includes imports, inputs and allocator
 caches. It is not a measurement of executor scratch alone.
 Build `selection.c` with the installed C headers/library and run it with the
 same worker allowance and block extent reported by `selection.py`, for example
-`./selection 12 8192`.
-It checks exact selected values and decode counts, and measures the public C
-call including destination creation. Use `/usr/bin/time -v` on Linux or
-`/usr/bin/time -l` on macOS to capture its process peak RSS. Keep the output in
-temporary storage. Run all measurements without simultaneous builds or tests.
+`./compute-selection 12 8192`.
+It checks selected values and decode counts and includes destination creation
+in the timing. Check that `input_cbytes` matches between clients. The C
+client reports `peak_rss` in the units of `getrusage` (bytes on macOS,
+KiB on Linux). Keep the output in temporary storage and run measurements
+without simultaneous builds or tests.
 The public/C resource scripts both request interpreter execution. The paired
 historical guard retains ordinary default dispatch.
 

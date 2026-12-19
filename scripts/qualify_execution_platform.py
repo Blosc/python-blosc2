@@ -11,7 +11,6 @@ import os
 import platform
 import subprocess
 import sys
-import sysconfig
 from pathlib import Path
 
 
@@ -70,7 +69,7 @@ def wasm_options(toolchain):
     ]
 
 
-def main():  # noqa: C901 - sequential build phases share the invocation's isolated paths
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sources", type=Path, required=True)
     parser.add_argument("--work", type=Path, required=True)
@@ -178,22 +177,13 @@ def main():  # noqa: C901 - sequential build phases share the invocation's isola
         "-DMINIEXPR_BUILD_TESTS=" + ("OFF" if args.wasm_toolchain else "ON"),
     ]
 
-    def core(log, artifact):
-        build(
-            sources / "miniexpr",
-            "core-" + artifact,
-            core_options
-            + [
-                "-DMINIEXPR_BUILD_ARTIFACT=" + artifact.upper(),
-            ],
-            log,
-            test=not args.wasm_toolchain,
-        )
+    def core(log):
+        build(sources / "miniexpr", "core", core_options, log, test=not args.wasm_toolchain)
 
-    def wheel(log, kind):
-        directory = work / ("wheel-" + kind)
-        wheels = work / ("wheels-" + kind)
-        package = work / ("package-" + kind)
+    def wheel(log):
+        directory = work / "wheel"
+        wheels = work / "wheels"
+        package = work / "package"
         link_options = ["-Ccmake.define.CMAKE_MODULE_LINKER_FLAGS=/MAP"] if os.name == "nt" else []
         run(
             [
@@ -207,9 +197,6 @@ def main():  # noqa: C901 - sequential build phases share the invocation's isola
                 "-w",
                 wheels,
                 "-Cbuild-dir=" + str(directory),
-                "-Ccmake.define.B2_EXPERIMENTAL_SHARED_MINIEXPR_CORE="
-                + ("OFF" if kind == "standard" else "ON"),
-                "-Ccmake.define.MINIEXPR_BUILD_ARTIFACT=" + ("OFF" if kind == "off" else "ON"),
                 "-Ccmake.define.FETCHCONTENT_SOURCE_DIR_MINIEXPR=" + str(sources / "miniexpr"),
                 "-Ccmake.define.FETCHCONTENT_SOURCE_DIR_BLOSC2=" + str(sources / "c-blosc2"),
                 *link_options,
@@ -230,57 +217,34 @@ def main():  # noqa: C901 - sequential build phases share the invocation's isola
             ],
             log,
         )
-        if kind != "standard":
-            run(
-                [
-                    sys.executable,
-                    sources / "python-blosc2/scripts/audit_execution_wheel.py",
-                    "--package",
-                    package,
-                    "--build",
-                    directory,
-                    "--results",
-                    results / ("wheel-" + kind + "-audit"),
-                    "--artifact",
-                    kind,
-                ],
-                log,
-            )
-            run(
-                [
-                    sys.executable,
-                    sources / "python-blosc2/scripts/qualify_execution_migration.py",
-                    "--package",
-                    package,
-                    "--artifact",
-                    kind,
-                    "--junit",
-                    results / ("wheel-" + kind + ".xml"),
-                    "--capabilities",
-                    results / ("wheel-" + kind + "-capabilities.json"),
-                ],
-                log,
-                sources / "python-blosc2",
-            )
-        else:
-            roots = [str(package), sysconfig.get_path("purelib"), sysconfig.get_path("platlib")]
-            code = f"""
-import sys
-sys.path[:0] = {roots!r}
-from pathlib import Path
-import blosc2, pytest
-assert Path(blosc2.__file__).is_relative_to({str(package)!r})
-assert Path(blosc2.blosc2_ext.__file__).is_relative_to({str(package)!r})
-assert not blosc2.blosc2_ext._b2nd_exec_available()
-assert blosc2.blosc2_ext.menudet_legacy_adapter_available()
-raise SystemExit(pytest.main(["-n", "0", "--override-ini=addopts=", "--tb=short", "-q",
-    "tests/test_b2nd_exec_m8.py", "tests/test_menudet_decorator.py",
-    "tests/test_menudet_artifact.py", "tests/test_menudet_native_graph.py",
-    "tests/test_native_expression_ingestion.py", "tests/test_native_graph_output.py"]))
-"""
-            run([sys.executable, "-S", "-c", code], log, sources / "python-blosc2")
-        if kind == "off":
-            run(["cmake", "--install", directory, "--prefix", work / "prefix"], log)
+        run(
+            [
+                sys.executable,
+                sources / "python-blosc2/scripts/audit_execution_wheel.py",
+                "--package",
+                package,
+                "--build",
+                directory,
+                "--results",
+                results / "wheel-audit",
+            ],
+            log,
+        )
+        run(
+            [
+                sys.executable,
+                sources / "python-blosc2/scripts/qualify_execution_migration.py",
+                "--package",
+                package,
+                "--junit",
+                results / "wheel.xml",
+                "--capabilities",
+                results / "wheel-capabilities.json",
+            ],
+            log,
+            sources / "python-blosc2",
+        )
+        run(["cmake", "--install", directory, "--prefix", work / "prefix"], log)
 
     def native(log, name):
         source = "installed-miniexpr" if name == "consumers" else name.removeprefix("san-")
@@ -357,7 +321,6 @@ raise SystemExit(pytest.main(["-n", "0", "--override-ini=addopts=", "--tb=short"
             "native-core",
             core_options
             + [
-                "-DMINIEXPR_BUILD_ARTIFACT=OFF",
                 "-DMINIEXPR_INSTALL_CORE=ON",
                 "-DMINIEXPR_BUILD_SHARED=OFF",
                 "-DCMAKE_POSITION_INDEPENDENT_CODE=ON",
@@ -423,11 +386,8 @@ raise SystemExit(pytest.main(["-n", "0", "--override-ini=addopts=", "--tb=short"
 
     phases = {
         "public-api": public_api,
-        "core-on": lambda log: core(log, "on"),
-        "core-off": lambda log: core(log, "off"),
-        "wheel-off": lambda log: wheel(log, "off"),
-        "wheel-on": lambda log: wheel(log, "on"),
-        "wheel-standard": lambda log: wheel(log, "standard"),
+        "core": core,
+        "wheel": wheel,
         **{
             name: lambda log, name=name: native(log, name)
             for name in ("consumers", "san-exec-plan", "san-exec-storage", "san-exec-stages")

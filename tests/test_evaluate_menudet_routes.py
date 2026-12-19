@@ -8,7 +8,7 @@ from blosc2.graph_plan import NativeGraph
 
 
 @pytest.fixture(autouse=True)
-def execution_threads(automatic_native_runtime):
+def execution_threads(native_graph_runtime):
     if blosc2.IS_WASM:
         pytest.skip("These automatic map routes require host JIT/thread/prefilter support")
     probe = NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True)
@@ -27,11 +27,7 @@ def execution_threads(automatic_native_runtime):
 @pytest.mark.parametrize("output", ["new", "numpy", "blosc2"])
 @pytest.mark.parametrize("recipe", ["integer", "math"])
 def test_evaluate_native_array_routes(inputs, output, recipe, native_graph_runtime, monkeypatch):
-    import blosc2.native_graph as native
 
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_MAP_ITEMS", 1)
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
-    monkeypatch.setattr("blosc2.resident_execution.MINIMUM_WORKER_ITEMS", 64)
     dtype = "int64" if recipe == "integer" else "float64"
     x = np.arange(1027, dtype=dtype) % 3 + 1
     y = np.ones_like(x)
@@ -164,7 +160,6 @@ def test_evaluate_configured_resident_cache_policy(monkeypatch):
 
 
 def test_evaluate_configured_resident_failure_never_replays(monkeypatch):
-    import blosc2.native_graph as native
 
     def fail(*args, **kwargs):
         raise ArithmeticError("Configured resident execution failed")
@@ -172,7 +167,7 @@ def test_evaluate_configured_resident_failure_never_replays(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Failed configured resident evaluation was replayed")
 
-    monkeypatch.setattr(native._ConfiguredResidentSchedule, "execute", fail)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute", fail)
     monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
     with blosc2.jit_options(jit=True, jit_backend="cc"):
         with pytest.raises(ArithmeticError, match="Configured resident execution failed"):
@@ -191,11 +186,16 @@ def test_configured_resident_respects_graph_rejection(monkeypatch):
         assert native.prepare_resident("x + 1", {"x": np.ones(600_003)}) is None
 
 
-def test_evaluate_configured_resident_weak_scalar_error():
-    expected = OverflowError if int(np.__version__.split(".")[0]) >= 2 else blosc2.MenudetError
+def test_evaluate_configured_resident_weak_scalar():
+    x = np.ones(33, dtype="uint8")
     with blosc2.jit_options(jit=True, jit_backend="cc"):
-        with pytest.raises(expected):
-            blosc2.evaluate("x + 256", {"x": np.ones(33, dtype="uint8")})
+        if np.lib.NumpyVersion(np.__version__) >= "2.0.0":
+            with pytest.raises(OverflowError):
+                blosc2.evaluate("x + 256", {"x": x})
+        else:
+            result = blosc2.evaluate("x + 256", {"x": x})
+            assert result.dtype == np.uint16
+            np.testing.assert_array_equal(result, x + 256)
 
 
 def test_configured_resident_fp_status(monkeypatch):

@@ -11,11 +11,6 @@ from blosc2.expression_graph import _NUMPY_VALUE_PROMOTION
 from blosc2.graph_plan import NativeGraph
 from conftest import admitted_tasks, requires_fp_observation, requires_parallel_threads
 
-pytestmark = pytest.mark.skipif(
-    _NUMPY_VALUE_PROMOTION or not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires opt-in C-Blosc2 typed executor on NumPy >= 2",
-)
-
 
 def descriptor(dtype="int64"):
     return [
@@ -161,7 +156,6 @@ def test_typed_partition_proof_rejects_checked_weak_conversion():
         np.testing.assert_array_equal(out_i64, np.full(4, -77, dtype=np.int64))
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_named_typed_facade_large_tile_and_gather_at_workers_1():
     n = 16384
     x = np.arange(n, dtype="float64")
@@ -169,19 +163,16 @@ def test_named_typed_facade_large_tile_and_gather_at_workers_1():
     typed = NativeGraph.from_expression(
         "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
     )
-    adapter = NativeGraph.from_expression(
-        "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="adapter"
-    )
     # 16384 * 8 = 128 KiB mapped tile (> 64 KiB) must work at workers=1 on NativeGraph facade.
     actual, report = typed.evaluate({"x": x, "y": y}, tile_items=n, return_report=True, workers=1)
-    assert actual == adapter.evaluate({"x": x, "y": y}, tile_items=n)
+    assert actual == np.min(x + y)
     assert report["temporary_bytes"] == n * 8
     # Strided inputs needing > 64 KiB per-job gather scratch must also work at workers=1.
     strided_x = np.arange(n * 2, dtype="float64")[::2]
     actual_s, report_s = typed.evaluate(
         {"x": strided_x, "y": y}, tile_items=n, return_report=True, workers=1
     )
-    assert actual_s == actual
+    assert actual_s == np.min(strided_x + y)
     assert report_s["gather_bytes"] == n * 8
 
 
@@ -364,7 +355,10 @@ def test_typed_contiguous_ranked_domains(shape):
             actual = expr.compute(_native_tile_items=4) if expression.startswith("min") else expr[()]
         np.testing.assert_array_equal(actual, expected)
         assert actual.shape == expected.shape
-        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+        route = (
+            "c-blosc2-typed-sources" if _NUMPY_VALUE_PROMOTION and not shape else "c-blosc2-typed-resident"
+        )
+        assert expr._native_execution_report["route"] == route
 
 
 def test_typed_output_identity_and_real_allocation_extents():
@@ -403,9 +397,9 @@ def test_typed_public_disjoint_output():
 
 @pytest.mark.parametrize("reducer", ["sum", "prod", "max"])
 def test_typed_serial_reducers_and_accumulator_dtype(reducer):
-    x = np.array([-2, 5, 7], dtype="int16")
+    x = np.array([32767, 5, 7], dtype="int16")  # The mapped addition wraps before reduction.
     expression = f"{reducer}(x + 1)"
-    expected = NativeGraph.from_expression(expression, {"x": "int16"}, jit=False).evaluate({"x": x})
+    expected = getattr(x + 1, reducer)()
     with blosc2.expression_evaluation("safe"):
         expr = blosc2.lazyexpr(expression, {"x": x})
     actual = expr.compute(jit=False, _native_tile_items=2)
@@ -413,7 +407,9 @@ def test_typed_serial_reducers_and_accumulator_dtype(reducer):
     assert actual.tobytes() == expected.tobytes()
     report = expr._native_execution_report
     assert report["route"] == "c-blosc2-typed-resident"
-    assert report["temporary_bytes"] == 4  # Map int16, even when the accumulator is int64.
+    # On a 32-bit host the explicit platform accumulator casts the mapped tile.
+    tile_width = expected.dtype.itemsize if np.dtype(np.intp).itemsize == 4 else x.itemsize
+    assert report["temporary_bytes"] == 2 * tile_width
 
 
 def test_typed_sum_order_and_empty_identities():
@@ -437,14 +433,13 @@ def test_typed_sum_order_and_empty_identities():
 @pytest.mark.parametrize(
     "expression", ["x + .5", "x + 1.", "x * -0.0", "min(x + y * 3)", "sum(x)", "prod(x)", "max(x)"]
 )
-@pytest.mark.usefixtures("legacy_graph_adapter")
-def test_named_typed_graph_matches_explicit_adapter(expression):
+def test_named_typed_graph_roundtrip(expression):
     inputs = {"x": np.arange(1, 7, dtype="float64").reshape(2, 3), "y": np.full((2, 3), 2, dtype="float64")}
     if "y" not in expression:
         inputs.pop("y")
     dtypes = dict.fromkeys(inputs, "float64")
-    baseline = NativeGraph.from_expression(expression, dtypes, jit=False, _executor="adapter")
     typed = NativeGraph.from_expression(expression, dtypes, jit=False, _executor="c-blosc2")
+    baseline = NativeGraph.from_json(typed.to_json(), jit=False)
     assert typed.input_dtypes == baseline.input_dtypes
     assert typed.inferred_dtype == baseline.inferred_dtype
     assert typed.reduction_info() == baseline.reduction_info()
@@ -496,21 +491,17 @@ def test_named_typed_backend_policy_and_cache_separation():
 
 
 def test_named_typed_graph_has_no_adapter_prepare(monkeypatch):
-    from blosc2 import graph_plan
     from blosc2.typed_exec import prepare_typed_plan
 
     def forbidden(*args, **kwargs):
         pytest.fail("typed metadata/execution reached the adapter")
 
-    monkeypatch.setattr(graph_plan, "NativeGraphHandle", forbidden)
+    monkeypatch.setattr(blosc2.blosc2_ext, "NativeGraphHandle", forbidden)
     plan = NativeGraph.from_expression("sum(x * 2)", {"x": "int16"}, jit=False, _executor="c-blosc2")
     assert plan._handle.resident_artifact() is None
     artifact = plan._handle.reduction_artifact()
-    if getattr(blosc2.blosc2_ext, "_b2nd_map_borrow_available", lambda: False)():
-        assert artifact is not None
-        assert artifact.descriptor_info()["output_dtype"] == np.dtype("int16")
-    else:
-        assert artifact is None
+    assert artifact is not None
+    assert artifact.descriptor_info()["output_dtype"] == np.dtype("int16")
     assert plan.info()["map_dtype"] == np.dtype("int16")
     schedule = plan.specialize({"x": ("int16", (3,))}, 2)
     prepare_typed_plan.cache_clear()
@@ -542,37 +533,33 @@ def test_typed_frontend_scope_restores_after_parser_exception():
     assert plan.inferred_dtype == np.dtype("int64")
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_named_typed_graph_rejects_unreachable_signature():
-    for executor in ("adapter", "c-blosc2"):
-        with pytest.raises(ValueError, match="unreachable"):
-            NativeGraph.from_expression(
-                "x + 1", {"x": "int64", "unused": "int64"}, jit=False, _executor=executor
-            )
+    with pytest.raises(ValueError, match="unreachable"):
+        NativeGraph.from_expression(
+            "x + 1", {"x": "int64", "unused": "int64"}, jit=False, _executor="c-blosc2"
+        )
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 @requires_fp_observation
-def test_named_typed_graph_fp_raise_parity():
+def test_named_typed_graph_fp_raise():
     from blosc2.menudet_kernel import MenudetError
 
     x = np.array([np.finfo("float64").max, np.finfo("float64").max, 1.0])
-    failures = []
-    for executor in ("adapter", "c-blosc2"):
-        graph = NativeGraph.from_expression("sum(x)", {"x": "float64"}, jit=False, _executor=executor)
-        with pytest.raises(MenudetError) as caught:
-            graph.evaluate({"x": x}, tile_items=1, raise_mask=4)
-        failures.append((caught.value.status, caught.value.fp_status))
-    assert failures[0] == failures[1] == ("evaluation_error", {"flags": 4, "supported": True})
+    graph = NativeGraph.from_expression("sum(x)", {"x": "float64"}, jit=False, _executor="c-blosc2")
+    with pytest.raises(MenudetError) as caught:
+        graph.evaluate({"x": x}, tile_items=1, raise_mask=4)
+    assert caught.value.status == "evaluation_error"
+    assert caught.value.fp_status == {"flags": 4, "supported": True}
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_parallel_jobs_preserve_values_and_bound_scratch():
     values = np.random.default_rng(7).integers(-(2**40), 2**40, size=200_003)
-    for expression in ("min(x + 1)", "max(x)", "x * 2 + 1"):
+    for expression, expected in (
+        ("min(x + 1)", np.min(values + 1)),
+        ("max(x)", values.max()),
+        ("x * 2 + 1", values * 2 + 1),
+    ):
         typed = NativeGraph.from_expression(expression, {"x": "int64"}, jit=False, _executor="c-blosc2")
-        adapter = NativeGraph.from_expression(expression, {"x": "int64"}, jit=False, _executor="adapter")
-        expected = adapter.evaluate({"x": values}, tile_items=1024)
         for workers in (1, 3, 12):
             result, report = typed.evaluate(
                 {"x": values}, tile_items=1024, return_report=True, workers=workers
@@ -586,29 +573,27 @@ def test_typed_parallel_jobs_preserve_values_and_bound_scratch():
     assert report["tasks"] * report["temporary_bytes"] <= 65536
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
-def test_typed_ordered_reduction_rejects_partitioning():
+def test_typed_integer_reduction_partitioning():
     values = np.arange(4096, dtype="int64")
-    for expression in ("sum(x)", "prod(x + 1)"):
+    for expression, expected in (("sum(x)", values.sum()), ("prod(x + 1)", (values + 1).prod())):
         plan = NativeGraph.from_expression(expression, {"x": "int64"}, jit=False, _executor="c-blosc2")
         schedule = plan.specialize({"x": ("int64", values.shape)}, 64)
-        with pytest.raises(NotImplementedError, match="Ordered reductions"):
-            schedule.execute({"x": values}, workers=2)
-        serial, _ = schedule.execute({"x": values}, workers=1)
-        assert serial == NativeGraph.from_expression(
-            expression, {"x": "int64"}, jit=False, _executor="adapter"
-        ).evaluate({"x": values})
+        assert schedule.execute({"x": values}, workers=1)[0] == expected
+        if expression.startswith("sum"):
+            assert schedule.execute({"x": values}, workers=2)[0] == expected
+        else:
+            with pytest.raises(NotImplementedError, match="Ordered reductions"):
+                schedule.execute({"x": values}, workers=2)
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_parallel_float_min_unions_flags():
     values = np.array([1.0, np.nan] * 4096, dtype="float64")
     typed = NativeGraph.from_expression("min(x)", {"x": "float64"}, jit=False, _executor="c-blosc2")
-    adapter = NativeGraph.from_expression("min(x)", {"x": "float64"}, jit=False, _executor="adapter")
-    reference, reference_report = adapter.evaluate({"x": values}, tile_items=1024, return_report=True)
+    reference, reference_report = typed.evaluate({"x": values}, tile_items=1024, return_report=True)
     for workers in (1, 4):
         result, report = typed.evaluate({"x": values}, tile_items=1024, return_report=True, workers=workers)
-        assert (result == result) == (reference == reference)  # NaN propagation matches.
+        assert np.isnan(reference)
+        assert np.isnan(result)
         assert report["fp_flags"] == reference_report["fp_flags"]
 
 
@@ -633,14 +618,13 @@ def test_typed_resident_rejects_mixed_storage_before_prepare(monkeypatch):
         ("sum(x)", np.ones(300, dtype="uint8")),
         ("sum(x)", np.ones(256, dtype="bool")),
         ("sum(x)", np.ones(40000, dtype="int16")),
+        ("sum(x)", np.array([2**31 - 1, 1], dtype="int32")),
+        ("sum(x)", np.array([2**32 - 1, 1], dtype="uint32")),
         ("prod(x)", np.full(10, 2, dtype="int8")),
     ],
 )
-@pytest.mark.usefixtures("legacy_graph_adapter")
-def test_typed_narrow_sum_prod_overflow_matches_adapter(expression, values):
-    expected = NativeGraph.from_expression(
-        expression, {"x": values.dtype.name}, jit=False, _executor="adapter"
-    ).evaluate({"x": values}, tile_items=64)
+def test_typed_narrow_sum_prod_promote(expression, values):
+    expected = values.sum() if expression == "sum(x)" else values.prod()
     with blosc2.expression_evaluation("safe"):
         expr = blosc2.lazyexpr(expression, {"x": values})
     actual = expr.compute(jit=False, _native_tile_items=64)
@@ -651,17 +635,15 @@ def test_typed_narrow_sum_prod_overflow_matches_adapter(expression, values):
 
 @pytest.mark.parametrize("reducer", ["any", "all"])
 @pytest.mark.parametrize("dtype", ["bool", "int8", "int64", "float32", "float64"])
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_truth_reductions_and_empty_domains(reducer, dtype):
     values = (np.arange(15) % 3).astype(dtype).reshape(3, 5)
     expression = f"{reducer}(x * 2)"
     typed = NativeGraph.from_expression(expression, {"x": dtype}, jit=False, _executor="c-blosc2")
-    adapter = NativeGraph.from_expression(expression, {"x": dtype}, jit=False, _executor="adapter")
+    expected = getattr(np, reducer)(values * 2)
     # Weak capture `2` fits in all tested dtypes including `int8`, so partitionable is True.
     assert typed.info()["partitionable"] is True
     for workers in (1, 3):
         actual, report = typed.evaluate({"x": values}, tile_items=4, return_report=True, workers=workers)
-        expected = adapter.evaluate({"x": values}, tile_items=4)
         assert actual.dtype == expected.dtype == np.dtype("bool")
         assert actual.tobytes() == expected.tobytes()
         assert report["tasks"] <= workers
@@ -681,7 +663,6 @@ def test_typed_truth_reductions_and_empty_domains(reducer, dtype):
     assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 @requires_fp_observation
 def test_typed_truth_non_short_circuit_fp_flags():
     for reducer, init_val in (("any", 1.0), ("all", 0.0)):
@@ -692,16 +673,13 @@ def test_typed_truth_non_short_circuit_fp_flags():
         typed = NativeGraph.from_expression(
             f"{reducer}(x * y)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
         )
-        adapter = NativeGraph.from_expression(
-            f"{reducer}(x * y)", {"x": "float64", "y": "float64"}, jit=False, _executor="adapter"
-        )
-        expected, exp_report = adapter.evaluate({"x": x, "y": y}, tile_items=4, return_report=True)
+        with np.errstate(invalid="ignore"):
+            expected = getattr(np, reducer)(x * y)
         for workers in (1, 4):
             actual, report = typed.evaluate(
                 {"x": x, "y": y}, tile_items=4, return_report=True, workers=workers
             )
             assert actual.tobytes() == expected.tobytes()
-            assert report["fp_flags"] == exp_report["fp_flags"]
             assert report["fp_flags"] & 1
 
 
@@ -709,18 +687,18 @@ def test_typed_truth_non_short_circuit_fp_flags():
     ("shape_a", "shape_b"),
     [((), (2, 3)), ((3, 1), (1, 5)), ((2, 0, 3), (3,))],
 )
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_resident_broadcast_maps_and_reductions(shape_a, shape_b):
     a = np.arange(np.prod(shape_a, dtype=int), dtype="int64").reshape(shape_a)
     b = (np.arange(np.prod(shape_b, dtype=int), dtype="int64") + 1).reshape(shape_b)
-    for expression in ("a + b * 2", "sum(a + b * 2)", "any(a + b * 2)"):
+    mapped = a + b * 2
+    for expression, expected in (
+        ("a + b * 2", mapped),
+        ("sum(a + b * 2)", mapped.sum()),
+        ("any(a + b * 2)", mapped.any()),
+    ):
         typed = NativeGraph.from_expression(
             expression, {"a": "int64", "b": "int64"}, jit=False, _executor="c-blosc2"
         )
-        adapter = NativeGraph.from_expression(
-            expression, {"a": "int64", "b": "int64"}, jit=False, _executor="adapter"
-        )
-        expected = adapter.evaluate({"a": a, "b": b}, tile_items=4)
         actual, report = typed.evaluate({"a": a, "b": b}, tile_items=4, return_report=True)
         assert actual.shape == expected.shape
         assert actual.dtype == expected.dtype
@@ -731,10 +709,12 @@ def test_typed_resident_broadcast_maps_and_reductions(shape_a, shape_b):
         with blosc2.compute_options(jit=False):
             lazy_res = expr.compute(_native_tile_items=4) if expression != "a + b * 2" else expr[:]
         assert lazy_res.tobytes() == expected.tobytes()
-        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
+        route = (
+            "c-blosc2-typed-sources" if _NUMPY_VALUE_PROMOTION and not shape_a else "c-blosc2-typed-resident"
+        )
+        assert expr._native_execution_report["route"] == route
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_strided_unaligned_and_non_native_views():
     base_x = np.arange(24, dtype=">f8").reshape(4, 6)
     raw = bytearray(1 + 24 * 4)
@@ -742,11 +722,14 @@ def test_typed_strided_unaligned_and_non_native_views():
     unaligned[:] = np.arange(24, dtype="<i4").reshape(4, 6)
     vx = base_x[::-1, ::2].T  # shape (3, 4), reversed, strided, transposed, big-endian!
     vy = unaligned[:, 1::2].T  # shape (3, 4), unaligned + strided + transposed!
-    for expression in ("x + y", "min(x + y)", "sum(x)", "all(x + y)"):
+    mapped = vx + vy
+    for expression, expected in (
+        ("x + y", mapped),
+        ("min(x + y)", mapped.min()),
+        ("sum(x)", vx.sum()),
+        ("all(x + y)", mapped.all()),
+    ):
         case_inputs = {"x": vx} if "y" not in expression else {"x": vx, "y": vy}
-        case_dtypes = {name: arr.dtype.newbyteorder("=").name for name, arr in case_inputs.items()}
-        adapter = NativeGraph.from_expression(expression, case_dtypes, jit=False, _executor="adapter")
-        expected = adapter.evaluate(case_inputs, tile_items=4)
         with blosc2.expression_evaluation("safe"):
             expr = blosc2.lazyexpr(expression, case_inputs)
         with blosc2.compute_options(jit=False):
@@ -769,26 +752,22 @@ def test_typed_strided_unaligned_and_non_native_views():
     np.testing.assert_array_equal(out, -11)
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_axes_keepdims_and_empty_reductions():
     x = np.arange(24, dtype="int32").reshape(2, 3, 4)
+    # NativeGraph uses C-Blosc2's fixed-width accumulator, including on wasm32.
     cases = [
-        ("sum(x, axis=1)", x),
-        ("sum(x, axis=0, keepdims=True)", x),
-        ("prod(x, axis=(0, 2), keepdims=True)", x),
-        ("min(x, axis=-1)", x),
-        ("sum(x, axis=())", x),
+        ("sum(x, axis=1)", x.sum(axis=1, dtype="int64")),
+        ("sum(x, axis=0, keepdims=True)", x.sum(axis=0, keepdims=True, dtype="int64")),
+        ("prod(x, axis=(0, 2), keepdims=True)", x.prod(axis=(0, 2), keepdims=True, dtype="int64")),
+        ("min(x, axis=-1)", x.min(axis=-1)),
+        ("sum(x, axis=())", x.sum(axis=(), dtype="int64")),
     ]
-    for expression, arr in cases:
+    for expression, expected in cases:
         typed = NativeGraph.from_expression(expression, {"x": "int32"}, jit=False, _executor="c-blosc2")
-        adapter = NativeGraph.from_expression(expression, {"x": "int32"}, jit=False, _executor="adapter")
-        assert typed.reduction_info() == adapter.reduction_info()
-        ts = typed.specialize({"x": ("int32", arr.shape)}, tile_items=3)
-        as_ = adapter.specialize({"x": ("int32", arr.shape)}, tile_items=3)
-        assert ts.info()["shape"] == as_.info()["shape"]
-        assert ts.info()["map_shape"] == as_.info()["map_shape"]
-        actual, treport = ts.execute({"x": arr}, workers=1)
-        expected = as_.execute({"x": arr})[0]
+        ts = typed.specialize({"x": ("int32", x.shape)}, tile_items=3)
+        assert ts.info()["shape"] == expected.shape
+        assert ts.info()["map_shape"] == x.shape
+        actual, treport = ts.execute({"x": x}, workers=1)
         assert actual.shape == expected.shape
         assert actual.dtype == expected.dtype
         assert actual.tobytes() == expected.tobytes()
@@ -798,26 +777,20 @@ def test_typed_axes_keepdims_and_empty_reductions():
     typed_e = NativeGraph.from_expression(
         "sum(x, axis=(0, 2))", {"x": "int32"}, jit=False, _executor="c-blosc2"
     )
-    adapter_e = NativeGraph.from_expression(
-        "sum(x, axis=(0, 2))", {"x": "int32"}, jit=False, _executor="adapter"
-    )
-    assert typed_e.evaluate({"x": empty}).tobytes() == adapter_e.evaluate({"x": empty}).tobytes()
+    np.testing.assert_array_equal(typed_e.evaluate({"x": empty}), empty.sum(axis=(0, 2)))
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_initial_values_and_runtime_conversion():
     x = np.array([[1, 2], [3, 4]], dtype="int16")
-    for expression in (
-        "sum(x, initial=10)",
-        "sum(x, axis=0, keepdims=True, initial=5)",
-        "min(x, initial=-2.0)",
-        "max(x, initial=100)",
+    for expression, expected in (
+        ("sum(x, initial=10)", x.sum(initial=10, dtype="int64")),
+        ("sum(x, axis=0, keepdims=True, initial=5)", x.sum(axis=0, keepdims=True, initial=5, dtype="int64")),
+        ("min(x, initial=-2.0)", x.min(initial=-2)),
+        ("max(x, initial=100)", x.max(initial=100)),
     ):
         typed = NativeGraph.from_expression(expression, {"x": "int16"}, jit=False, _executor="c-blosc2")
-        adapter = NativeGraph.from_expression(expression, {"x": "int16"}, jit=False, _executor="adapter")
-        assert typed.reduction_info() == adapter.reduction_info()
+        assert typed.reduction_info()["initial"]
         actual = typed.evaluate({"x": x}, tile_items=1)
-        expected = adapter.evaluate({"x": x}, tile_items=1)
         assert actual.dtype == expected.dtype
         assert actual.shape == expected.shape
         assert actual.tobytes() == expected.tobytes()
@@ -826,10 +799,7 @@ def test_typed_initial_values_and_runtime_conversion():
     typed_min = NativeGraph.from_expression(
         "min(x, axis=0, initial=7.5)", {"x": "float64"}, jit=False, _executor="c-blosc2"
     )
-    adapter_min = NativeGraph.from_expression(
-        "min(x, axis=0, initial=7.5)", {"x": "float64"}, jit=False, _executor="adapter"
-    )
-    assert typed_min.evaluate({"x": empty}).tobytes() == adapter_min.evaluate({"x": empty}).tobytes()
+    np.testing.assert_array_equal(typed_min.evaluate({"x": empty}), empty.min(axis=0, initial=7.5))
 
     bad = NativeGraph.from_expression("min(x, initial=-1)", {"x": "uint8"}, jit=False, _executor="c-blosc2")
     sched = bad.specialize({"x": ("uint8", (1,))})
@@ -838,14 +808,10 @@ def test_typed_initial_values_and_runtime_conversion():
     assert failure.value.status == "evaluation_error"
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
 def test_typed_pairwise_sum_opt_in_invariance():
     values = (np.arange(1, 301, dtype="float64") * 0.1) + 1e-7
     for expression in ("sum(x)", "sum(x, initial=0.25)"):
         plan = NativeGraph.from_expression(expression, {"x": "float64"}, jit=False, _executor="c-blosc2")
-        adapter = NativeGraph.from_expression(expression, {"x": "float64"}, jit=False, _executor="adapter")
-        with pytest.raises(NotImplementedError):
-            adapter.specialize({"x": ("float64", values.shape)}, pairwise_sum=True)
         refs = []
         for tile in (1, 7, 128, 300):
             sched = plan.specialize({"x": ("float64", values.shape)}, tile_items=tile, pairwise_sum=True)

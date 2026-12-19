@@ -8,11 +8,6 @@ import blosc2
 from blosc2 import blosc2_ext
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
 
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "menudet_descriptor_available", lambda: False)(),
-    reason="Installed runtime has no draft descriptor ABI",
-)
-
 
 def test_authoring_typed_snapshots(monkeypatch, tmp_path):
     validate = blosc2.validate_menudet
@@ -128,6 +123,10 @@ def test_authoring_typed_snapshots(monkeypatch, tmp_path):
 
 
 def test_table_native_row_contract_roundtrip(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        blosc2.MenudetKernel, "evaluate_block", lambda *a, **k: pytest.fail("Python row dispatch")
+    )
+
     @dataclass
     class Row:
         x: int = 0
@@ -212,6 +211,9 @@ def test_table_native_row_contract_roundtrip(tmp_path, monkeypatch):
     vector_table.refresh_generated_column("total")
     restored = blosc2.ctable_from_cframe(vector_table.to_cframe())
     np.testing.assert_array_equal(restored["total"][:], [12, 24, 36])
+    vector_table.delete(1)
+    vector_table.refresh_generated_column("total")
+    np.testing.assert_array_equal(vector_table["total"][:], [12, 36])
 
 
 @pytest.mark.parametrize("generated", [False, True])

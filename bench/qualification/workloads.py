@@ -233,7 +233,7 @@ for case in [
         frontend="authored",
         storage="slabs",
         compressed_output=True,
-        route="menudet-prefilter",
+        route="c-blosc2-typed-storage-sink",
     ),
     Case(
         "authored-slabs-numpy",
@@ -252,7 +252,7 @@ for case in [
         frontend="lazyexpr",
         storage="slabs",
         compressed_output=True,
-        route="menudet-prefilter",
+        route="c-blosc2-typed-storage-sink",
     ),
     Case(
         "authored-loop-interpreter",
@@ -296,7 +296,7 @@ for case in [
         frontend="lazyexpr",
         storage="compressed",
         compressed_output=True,
-        route="menudet-prefilter",
+        route="c-blosc2-typed-storage-sink",
         fixed_size=65536,
     ),
     Case(

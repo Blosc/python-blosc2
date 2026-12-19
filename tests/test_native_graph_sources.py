@@ -5,13 +5,9 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import orthogonal_cases, typed_graph_route
+from conftest import orthogonal_cases
 
-
-@pytest.fixture(autouse=True)
-def graph_sources_runtime(native_graph_runtime):
-    if not getattr(blosc2.blosc2_ext, "native_graph_sources_available", lambda: False)():
-        pytest.skip("Installed extension does not implement graph storage readers")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 @pytest.fixture
@@ -80,7 +76,7 @@ def test_required_compressed_graph_is_serial_and_bounded(monkeypatch):
     result = expr.sum(_require_native=True, jit=True)
     np.testing.assert_allclose(result, np.sum(values + 1), rtol=1e-12)
     report = expr._native_execution_report
-    assert report["route"] == typed_graph_route("graph-bounded-readers", storage=True)
+    assert report["route"] == "c-blosc2-typed-storage"
     assert report["input_materialization_bytes"] == 0
     assert report["maximum_reader_items"] <= report["tile_items"]
 
@@ -91,10 +87,8 @@ def test_required_compressed_graph_is_serial_and_bounded(monkeypatch):
 def test_automatic_compressed_graph_parallel_sum(
     backend, mixed, keepdims, monkeypatch, parallel_sources_runtime
 ):
-    import blosc2.native_graph as native
     from blosc2.storage_readers import StorageReader
 
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 4_000_000)
     monkeypatch.setenv("ME_DSL_JIT_COMPILER", backend)
     values = np.linspace(0, 1, 4_200_003)
     x = blosc2.asarray(values, chunks=(1_000_000,), blocks=(6250,))
@@ -148,26 +142,34 @@ def test_graph_sources_reader_failure_is_not_replayed(monkeypatch):
         raise OSError("Storage read failed")
 
     monkeypatch.setattr(StorageReader, "read", failure)
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        from blosc2.typed_graph import TypedGraphSchedule
+    from blosc2.typed_graph import TypedGraphSchedule
 
-        monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", failure)
+    monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", failure)
     expr = blosc2.lazyexpr("x + 1", {"x": blosc2.asarray(np.ones(20))})
     with pytest.raises(OSError, match="Storage read failed"):
         expr.sum(_require_native=True)
     assert calls == [True]
 
 
-def test_graph_sources_staged_rejects_before_reads(monkeypatch):
+def test_graph_sources_staged_use_native_readers(monkeypatch):
     from blosc2.storage_readers import StorageReader
 
     def forbidden(*args, **kwargs):
-        pytest.fail("Unsupported staged graph read storage")
+        pytest.fail("Staged native graph used a Python storage reader")
 
     monkeypatch.setattr(StorageReader, "read", forbidden)
     plan = NativeGraph.from_expression("x - sum(x)", {"x": "float64"})
-    with pytest.raises(ValueError, match="single-region"):
-        plan.evaluate_sources({"x": blosc2.asarray(np.ones(8))})
+    x = blosc2.asarray(np.arange(16.0), chunks=(5,), blocks=(3,))
+    out = np.empty(32)[::2]
+    result, report = plan.evaluate_sources({"x": x}, tile_items=3, out=out, return_report=True)
+    assert result is out
+    np.testing.assert_array_equal(result, np.arange(16.0) - 120)
+    assert report["input_materialization_bytes"] == 0
+    assert report["source_chunk_decodes"]["x"] > 0
+    assert report["reader_bytes"] == 16 * 8
+    assert 0 < report["maximum_reader_items"] <= 3
+    with pytest.raises(blosc2.MenudetError, match="budget"):
+        plan.evaluate_sources({"x": x}, max_gather_bytes=0)
 
 
 def test_graph_sources_mismatched_partitions_and_initial(monkeypatch):
@@ -188,10 +190,8 @@ def test_graph_sources_mismatched_partitions_and_initial(monkeypatch):
 def test_automatic_compressed_graph_persisted_native_readers(
     tmp_path, monkeypatch, parallel_sources_runtime
 ):
-    import blosc2.native_graph as native
     from blosc2.storage_readers import StorageReader
 
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 4_000_000)
     values = np.linspace(0, 1, 4_200_003)
     x = blosc2.asarray(values, chunks=(1_000_000,), blocks=(6250,), urlpath=tmp_path / "x.b2nd")
     expr = blosc2.lazyexpr("x + 1", {"x": x})
@@ -205,9 +205,7 @@ def test_automatic_compressed_graph_persisted_native_readers(
         monkeypatch.setattr(StorageReader, "read", forbidden)
         for _ in range(2):
             np.testing.assert_allclose(expr.sum(), np.sum(values + 1), rtol=1e-12)
-        assert expr._native_execution_report["route"] == typed_graph_route(
-            "parallel-graph-bounded-readers", storage=True
-        )
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
         assert expr._native_execution_report["input_materialization_bytes"] == 0
     finally:
         blosc2.set_nthreads(previous)
@@ -256,29 +254,13 @@ def test_graph_sources_empty_domain_does_not_read(monkeypatch):
 
 
 def test_automatic_compressed_worker_failure_is_not_replayed(monkeypatch, parallel_sources_runtime):
-    import blosc2.native_graph as native
-    import blosc2.resident_execution as resident
-
-    class FailedPool:
-        def submit(self, *args, **kwargs):
-            from concurrent.futures import Future
-
-            result = Future()
-            result.set_exception(OSError("Compressed worker failed"))
-            return result
-
     def forbidden(*args, **kwargs):
         pytest.fail("Failed compressed graph replayed legacy execution")
 
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 4_000_000)
-    monkeypatch.setattr(resident, "resident_pool", lambda: FailedPool())
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)():
-        from blosc2.typed_graph import TypedGraphSchedule
+    def fail(*args, **kwargs):
+        raise OSError("Compressed worker failed")
 
-        def fail(*args, **kwargs):
-            raise OSError("Compressed worker failed")
-
-        monkeypatch.setattr(TypedGraphSchedule, "execute_arrays", fail)
+    monkeypatch.setattr("blosc2.typed_graph.TypedGraphSchedule.execute_arrays", fail)
     monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
     x = blosc2.asarray(np.ones(4_200_003), chunks=(1_000_000,), blocks=(6250,))
     previous = blosc2.set_nthreads(2)
@@ -293,7 +275,6 @@ def test_native_compressed_readers_acquire_gil_for_postfilters(monkeypatch, para
     import blosc2.native_graph as native
 
     size = 4 * 128 * 1024
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", size)
     values = (np.arange(size) % 3).astype("int32")
     x = blosc2.asarray(values, chunks=(128 * 1024,), blocks=(8192,))
     x.schunk.dparams = blosc2.DParams(nthreads=1)
@@ -306,12 +287,12 @@ def test_native_compressed_readers_acquire_gil_for_postfilters(monkeypatch, para
     try:
         expr = blosc2.lazyexpr("all(x)", {"x": x})
         assert bool(native.compute_native_graph(expr, jit=True, parallel_reductions=True, _getitem=True))
-        assert expr._native_execution_report["route"] == "parallel-graph-bounded-readers"
+        assert expr._native_execution_report["route"] == "graph-bounded-readers"
     finally:
         blosc2.set_nthreads(previous)
 
 
-def test_native_span_unaligned_block_sized_requests(graph_sources_runtime):
+def test_native_span_unaligned_block_sized_requests():
     from blosc2.storage_readers import ReaderState, StorageReader
 
     values = np.arange(1024, dtype=np.float64)

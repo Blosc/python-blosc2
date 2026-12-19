@@ -9,18 +9,12 @@ import pytest
 import blosc2
 from blosc2.dsl_kernel import SourceKernel
 
-pytestmark = pytest.mark.skipif(
-    not blosc2.blosc2_ext.menudet_descriptor_available(),
-    reason="Menudet runtime required",
-)
-
 
 @pytest.fixture
 def forbid_legacy(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("Supported DSL execution entered the legacy evaluator")
 
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", forbidden)
     monkeypatch.setattr(importlib.import_module("blosc2.lazyexpr"), "chunked_eval", forbidden)
 
 
@@ -37,6 +31,15 @@ def test_dsl_udf_compute_slice_and_out(forbid_legacy, tmp_path):
     assert result.chunks == (3, 4)
     np.testing.assert_array_equal(result[:], values + 3)
     assert lazy._native_execution_report["route"] == "menudet-lazyudf"
+
+
+def test_explicit_js_reaches_backend_validation(monkeypatch):
+    source = SourceKernel.from_source("def k(x):\n    return x + 1\n")
+    x = blosc2.asarray(np.arange(8))
+    lazy = blosc2.lazyudf(source, (x,), dtype=x.dtype)
+    monkeypatch.setattr(blosc2, "IS_WASM", True)
+    with pytest.raises(ValueError, match="floating-point output"):
+        lazy.compute(jit_backend="js")
 
 
 def test_dsl_input_free_and_jit_wrapper(forbid_legacy):
@@ -67,10 +70,7 @@ def test_small_constructors_use_menudet_without_jit(monkeypatch):
 
     monkeypatch.setattr(blosc2.MenudetKernel, "from_recipe", load)
     np.testing.assert_array_equal(blosc2.arange(31)[:], np.arange(31))
-    if getattr(blosc2.blosc2_ext, "_integer_affine_available", lambda: False)():
-        assert observed == []
-    else:
-        assert observed == [False]
+    assert observed == []
     observed.clear()
     np.testing.assert_allclose(blosc2.linspace(0, 1, 31)[:], np.linspace(0, 1, 31))
     assert all(jit is False for jit in observed)
@@ -110,8 +110,6 @@ def test_padded_groups_and_scalar_broadcast(forbid_legacy, scalar_return):
 def test_menudet_loader_options(forbid_legacy, tmp_path, capfd):
     if blosc2.IS_WASM or sys.platform == "win32":
         pytest.skip("No host compiler backend on WASM/Windows")
-    if not blosc2.blosc2_ext.menudet_artifact_options_available():
-        pytest.skip("Requires the native artifact options API")
     kernel = SourceKernel.from_source("def k(x):\n    return x + 1\n")
     lazy = blosc2.lazyudf(kernel, (np.arange(31.0),), dtype="float64")
     with blosc2.jit_options(jit_backend="cc", compiler="/no/compiler", cache_dir=tmp_path, trace=True):

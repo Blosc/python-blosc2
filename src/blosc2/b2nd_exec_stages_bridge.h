@@ -13,10 +13,9 @@ typedef struct {
     b2_exec_callback_report stages[32];
     size_t entered_stages, intermediate_bytes, live_intermediate_bytes;
     size_t failed_stage, failed_node;
-    me_fp_status fp;
+    b2_exec_report total;
 } b2_st_report;
 
-#ifdef B2_HAVE_B2ND_EXEC
 static int b2_st_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                          uint32_t root, int execution, int compiler, int math_backend,
                          int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out,
@@ -204,8 +203,7 @@ static void b2_st_fill_report(b2_st_report *report, const b2nd_exec_report_t *pu
     memset(report, 0, sizeof(*report));
     report->failed_stage = pub->failed_stage;
     report->failed_node = pub->failed_node;
-    report->fp.flags = pub->fp.flags;
-    report->fp.supported = pub->fp.supported;
+    b2_exec_fill_report(&report->total, pub);
     if (pub->entered_stages > 0) {
         size_t lim = pub->entered_stages <= B2ND_EXEC_MAX_STAGES
             ? pub->entered_stages : B2ND_EXEC_MAX_STAGES;
@@ -275,75 +273,4 @@ static int b2_st_execute_into(const void *schedule, const b2_exec_source *source
     return b2_st_execute_common(schedule, sources, views, ninputs, &out_op,
                                 raise_mask, gather, report, error);
 }
-#else
-static int b2_st_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
-                         uint32_t root, int execution, int compiler, int math_backend,
-                         int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out, b2_st_diag *diag, me_error *error) {
-    (void)nodes; (void)count; (void)ninputs; (void)root; (void)execution;
-    (void)compiler; (void)math_backend; (void)integer_powers; (void)error; (void)jit;
-    (void)fp_mode; (void)accuracy;
-    if (diag) {
-        diag->stage = (size_t)-1;
-        diag->node = (uint32_t)-1;
-    }
-    *out = NULL; return ME_ERR_UNSUPPORTED;
-}
-static void b2_st_free(void *plan) { (void)plan; }
-static void b2_st_schedule_free(void *schedule) { (void)schedule; }
-static size_t b2_st_count(const void *plan) { (void)plan; return 0; }
-static int b2_st_describe(const void *plan, b2_exec_info *out) {
-    (void)plan; (void)out; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_assemble(const void *const *children, const int *bindings, const size_t *offsets,
-                          size_t count, size_t ninputs, void **out, b2_st_diag *diag,
-                          me_error *error) {
-    (void)children; (void)bindings; (void)offsets; (void)count; (void)ninputs;
-    (void)error;
-    if (diag) {
-        diag->stage = (size_t)-1;
-        diag->node = (uint32_t)-1;
-    }
-    *out = NULL; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_child_info(const void *plan, size_t stage, b2_exec_info *out, int *bindings,
-                            size_t *count, size_t *node) {
-    (void)plan; (void)stage; (void)out; (void)bindings; (void)count; (void)node;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_source(const char *version, const char *source, const me_signature *signature,
-                        int execution, int compiler, int math_backend, int fp_mode, int accuracy,
-                        const me_jit_options *jit, void **out, me_error *error) {
-    (void)version; (void)source; (void)signature; (void)execution;
-    (void)compiler; (void)math_backend; (void)fp_mode; (void)accuracy; (void)jit;
-    (void)error; *out = NULL; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
-                            size_t tile, size_t mapped, size_t intermediate,
-                            void **out, b2_st_diag *diag, me_error *error) {
-    (void)plan; (void)inputs; (void)ninputs; (void)tile; (void)mapped; (void)intermediate;
-    (void)error;
-    if (diag) {
-        diag->stage = (size_t)-1;
-        diag->node = (uint32_t)-1;
-    }
-    *out = NULL; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_stage(const void *schedule, size_t stage, b2_st_info *out) {
-    (void)schedule; (void)stage; (void)out; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_execute(const void *schedule, const b2_exec_source *sources,
-                         const b2_exec_view *views, size_t ninputs,
-                         void *output, size_t capacity, unsigned raise_mask,
-                         size_t gather, b2_st_report *report, me_error *error) {
-    (void)schedule; (void)sources; (void)views; (void)ninputs; (void)output; (void)capacity;
-    (void)raise_mask; (void)gather; (void)report; (void)error; return ME_ERR_UNSUPPORTED;
-}
-static int b2_st_execute_into(const void *schedule, const b2_exec_source *sources,
-                              const b2_exec_view *views, size_t ninputs,
-                              const b2_exec_output_view *output, unsigned raise_mask,
-                              size_t gather, b2_st_report *report, me_error *error) {
-    (void)schedule; (void)sources; (void)views; (void)ninputs; (void)output;
-    (void)raise_mask; (void)gather; (void)report; (void)error; return ME_ERR_UNSUPPORTED;
-}
-#endif
 #endif

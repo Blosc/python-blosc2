@@ -1,4 +1,4 @@
-"""Compare automatic identity-map bypass with the mapped prefilter baseline.
+"""Compare automatic identity-map bypass with multiplication by one.
 
 Run with conda Python, e.g.:
     python bench/ndarray/sum_identity.py --size 1e9 --repeats 5
@@ -11,13 +11,13 @@ import time
 import numpy as np
 
 import blosc2
-from blosc2.graph_plan import NativeGraph
 
 
 def benchmark(array, repeats):
-    plan = NativeGraph.from_expression("sum(a)", {"a": array.dtype}, jit=False)
-    kernel = plan._handle.reduction_artifact()
-    result = np.empty((), dtype=array.dtype)
+    exprs = {
+        mode: blosc2.lazyexpr(source, {"a": array})
+        for mode, source in (("identity", "a"), ("mapped", "a * 1.0"))
+    }
     timings = {mode: [] for mode in ("mapped", "identity")}
     expected = None
     reports = {}
@@ -27,30 +27,24 @@ def benchmark(array, repeats):
         shift = iteration % len(modes)
         for mode in modes[shift:] + modes[:shift]:
             start = time.perf_counter()
-            value, report = kernel.evaluate_prefilter(
-                {"a": array},
-                _reduction_op="sum",
-                _reduction_out=result,
-                _pairwise_sum=True,
-                _skip_identity=mode == "identity",
-            )
+            value = exprs[mode].sum()
             elapsed = time.perf_counter() - start
             if expected is None:
                 expected = value.tobytes()
             assert value.tobytes() == expected, f"{mode} changed sum bits"
             if iteration:
                 timings[mode].append(elapsed)
-            reports[mode] = report
+            reports[mode] = exprs[mode]._native_execution_report
     baseline = statistics.median(timings["mapped"])
     print(f"shape={array.shape} chunks={array.chunks} blocks={array.blocks} ratio={array.cratio:.1f}")
-    print(f"{'mode':12} {'median ms':>12} {'speedup':>9} {'extra input bytes':>17}")
+    print(f"{'mode':12} {'median ms':>12} {'speedup':>9} {'decoded bytes':>17}")
     for mode, samples in timings.items():
         median = statistics.median(samples)
         print(
             f"{mode:12} {median * 1000:12.3f} {baseline / median:8.2f}x "
-            f"{reports[mode]['input_buffer_bytes']:17,d}"
+            f"{reports[mode]['decoded_bytes']:17,d}"
         )
-    print(f"sum={result[()]!r}; all paths bit-identical", flush=True)
+    print(f"sum={value[()]!r}; all paths bit-identical", flush=True)
 
 
 def main():

@@ -1,5 +1,13 @@
 # Complete the Python-to-C compute migration
 
+**Current status.** Python `next` and C-Blosc2 `compute-migration` passed
+[local qualification](compute-operation-ledger.md#qualification). The
+[operation ledger](compute-operation-ledger.md#python-next-and-c-compute-migration)
+describes the current contracts and exceptions. The default build fetches
+the pinned C-Blosc2 revision with execution API version 2. A
+[local checkout](../README_DEVELOPERS.md#using-a-local-checkout-of-c-blosc2) is optional.
+The checkpoints below describe the original plan.
+
 Resume on `compute-migration` from the qualified stack below. The destination is one C-owned execution request per supported built-in computation across the shipped package. Python captures expressions, validates public arguments, binds objects and translates results and diagnostics. C-Blosc2 chooses the schedule, reads and writes bounded tiles, invokes kernels, merges partials and finalizes results. Miniexpr supplies numerical primitives. Specialized native libraries can also supply kernels behind the C API.
 
 The public C contract determines numerical results and flags. A standalone client must be able to build and execute built-ins without Python, NumPy, or a host numerical callback. Use NumPy as a development reference where appropriate. Preserve established behavior by default and document deliberate differences, including the integer conversion below. An unconverted path stays open in the ledger until it is migrated or its exception is explicitly agreed.
@@ -122,15 +130,10 @@ Use the inventory to set the exact public surface before implementing a family. 
 4. **Group reductions and tables.** Follow `group_reduce` and `CTable.group_by` through [groupby.py](../src/blosc2/groupby.py) and [groupby_ext.pyx](../src/blosc2/groupby_ext.pyx). Move strategy selection, key grouping, partial aggregation and merging behind the standalone C API. Trace computed and nullable columns, field expressions, filters and other container calls to their underlying executor. Reuse completed array paths. Validate null keys and values, group order, key dtypes, index pushdown and output ownership with direct C and public table cases.
 5. **FFT and remaining inventory entries.** Verify which [FFT entry points](../src/blosc2/fft.py) already succeed at the checkpoint. The ledger currently records stubs raising `NotImplementedError`; record those as unsupported baseline API. Implement delegation for any successful operation uncovered by the audit. Classify retrieval, Python iterator consumption such as `fromiter`, and object conversion separately. Trace any built-in numerical work invoked by those paths before closing them.
 
-The second scoped float32/64 GEMM/GEMV batch implements tasks 1–6: strided
-resident views, leading batch broadcasting, metadata-only vector promotion,
-compatible vecdot/tensordot routes, Linux OpenBLAS thread ownership, qualification
-and compatibility audit. Resident, compressed and mixed storage are supported.
-See the [view and batch ledger](compute-operation-ledger.md#strided-and-batched-float3264-linalg-batch)
-for exact contracts, measured qualification limits and the remaining linalg
-scope. Performance qualification remains open for measured regressions and
-noisy controls. This does not close complex/mixed dtypes, general contractions
-or the whole family.
+The [float32/64 view and batch checkpoint](compute-operation-ledger.md#strided-and-batched-float3264-linalg-batch)
+predates complex and mixed products, general contractions and the final
+timing checks. The [current inventory](compute-operation-ledger.md#ownership-and-verification)
+identifies the C entry points and tests for those operations.
 
 ## 6. Remove superseded execution and qualify the cleaned wheel
 

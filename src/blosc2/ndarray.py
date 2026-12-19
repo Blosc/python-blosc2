@@ -8,17 +8,16 @@
 from __future__ import annotations
 
 import builtins
-import itertools
 import math
 import operator
 import os
 import sys
+import warnings
 import weakref
 from abc import abstractmethod
 from collections import OrderedDict, namedtuple
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from functools import reduce
 from itertools import islice, product
 from operator import index
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
@@ -41,13 +40,11 @@ from blosc2.info import InfoReporter, format_nbytes_info
 from blosc2.schunk import SChunk
 
 from .linalg import matmul
-from .storage_readers import prefilter_output_supported
 from .utils import (
     chunk_flat_index,
     get_chunks_idx,
     get_local_slice,
     get_selection,
-    incomplete_lazyfunc,
     is_called_from,
     npbinvert,
     nplshift,
@@ -424,18 +421,6 @@ def blocks_contiguous(chunks, blocks):
     return True
 
 
-def chunks_tile_flat(shape, chunks, blocks):
-    """Whether physical chunks/blocks form consecutive C-order runs, with only tail padding."""
-    if len(shape) == 0 or 0 in shape or 0 in chunks or 0 in blocks or not blocks_contiguous(chunks, blocks):
-        return False
-    axis = 0
-    while axis < len(chunks) - 1 and chunks[axis] == 1:
-        axis += 1
-    if tuple(chunks[axis + 1 :]) != tuple(shape[axis + 1 :]):
-        return False
-    return shape[axis] % chunks[axis] == 0 or math.prod(shape[:axis]) == 1
-
-
 def are_partitions_behaved(shape, chunks, blocks):
     """
     Check if the partitions defined by chunks and blocks are well-behaved with respect to the shape.
@@ -454,111 +439,6 @@ def are_partitions_behaved(shape, chunks, blocks):
         return builtins.all(size % unit == 0 for size, unit in zip(container[:-1], part[:-1], strict=True))
 
     return blocks_contiguous(chunks, blocks) and check_contiguity(shape, chunks)
-
-
-def get_flat_slices_orig(shape: tuple[int], s: tuple[slice, ...]) -> list[slice]:
-    """
-    From array with `shape`, get the flattened list of slices corresponding to `s`.
-
-    Parameters
-    ----------
-    shape: tuple[int]
-        The shape of the array.
-    s: tuple[slice]
-        The slice we want to flatten.
-
-    Returns
-    -------
-    list[slice]
-        A list of slices that correspond to the slice `s`.
-    """
-    # Note: this has been rewritten to use cython, see get_flat_slices
-    # It is kept here for reference
-    #
-    # Process the slice s to get start and stop indices
-    key = np.index_exp[s]
-    start = [k.start if k.start is not None else 0 for k in key]
-    # For stop, cap the values to the shape (shape may not be an exact multiple of the chunks)
-    stop = [builtins.min(k.stop if k.stop is not None else shape[i], shape[i]) for i, k in enumerate(key)]
-
-    # Calculate the strides for each dimension
-    strides = np.cumprod((1,) + shape[::-1][:-1])[::-1]
-
-    # Generate the 1-dimensional slices
-    slices = []
-    current_slice_start = None
-    current_slice_end = None
-    for idx in np.ndindex(*[stop[i] - start[i] for i in range(len(shape))]):
-        flat_idx = builtins.sum((start[i] + idx[i]) * strides[i] for i in range(len(shape)))
-        if current_slice_start is None:
-            current_slice_start = flat_idx
-            current_slice_end = flat_idx
-        elif flat_idx == current_slice_end + 1:
-            current_slice_end = flat_idx
-        else:
-            slices.append(slice(current_slice_start, current_slice_end + 1))
-            current_slice_start = flat_idx
-            current_slice_end = flat_idx
-
-    if current_slice_start is not None:
-        slices.append(slice(current_slice_start, current_slice_end + 1))
-
-    return slices
-
-
-def get_flat_slices(
-    shape: tuple[int],
-    s: tuple[slice, ...],
-    c_order: bool = True,
-) -> list[slice]:
-    """
-    From array with `shape`, get the flattened list of slices corresponding to `s`.
-
-    Parameters
-    ----------
-    shape: tuple
-        The shape of the array.
-    s: tuple
-        The slice we want to flatten.
-    c_order: bool
-        Whether to flatten the slices in C order (row-major) or just plain order.
-        Default is C order.
-
-    Returns
-    -------
-    list
-        A list of slices that correspond to the slice `s`.
-    """
-    ndim = len(shape)
-    if ndim == 0:
-        # this will likely cause failure since expected output is tuple of slices
-        # however, the list conversion in the last line causes the process to be killed for some reason if shape = ()
-        return ()
-    start = [s[i].start if s[i].start is not None else 0 for i in range(ndim)]
-    stop = [builtins.min(s[i].stop if s[i].stop is not None else shape[i], shape[i]) for i in range(ndim)]
-    # Steps are not used in the computation, so raise an error if they are not None or 1
-    if builtins.any(s[i].step not in (None, 1) for i in range(ndim)):
-        raise ValueError("steps are not supported in slices")
-
-    # Calculate the strides for each dimension
-    # Both methods are equivalent
-    # strides = np.cumprod((1,) + shape[::-1][:-1])[::-1]
-    strides = [reduce(lambda x, y: x * y, shape[i + 1 :], 1) for i in range(ndim)]
-
-    # Convert lists to numpy arrays
-    start = np.array(start, dtype=np.int64)
-    stop = np.array(stop, dtype=np.int64)
-    strides = np.array(strides, dtype=np.int64)
-
-    if not c_order:
-        # Generate just a single 1-dimensional slice
-        flat_start = np.sum(start * strides)
-        # Compute the size of the slice
-        flat_size = math.prod(stop - start)
-        return [slice(flat_start, flat_start + flat_size)]
-
-    # Generate and return the 1-dimensional slices in C order
-    return list(blosc2_ext.slice_flatter(start, stop, strides))
 
 
 def reshape(
@@ -607,59 +487,14 @@ def reshape(
     if math.prod(shape) != math.prod(src.shape):
         raise ValueError("total size of new array must be unchanged")
 
-    # Create the new array
+    if kwargs.get("urlpath") is not None:
+        from .lazyexpr import check_reopened_output
+
+        check_reopened_output({"source": src}, None, kwargs["urlpath"])
     dst = empty(shape, dtype=src.dtype, **kwargs)
-
     if is_inside_new_expr() or 0 in shape:
-        # We already have the dtype and shape, so return immediately
         return dst
-
-    if shape == ():  # get_flat_slices fails for this case so just return directly
-        dst[()] = src[()] if src.shape == () else src[0]
-        return dst
-
-    # Copy the data chunk by chunk
-    for dst_chunk in dst.iterchunks_info():
-        dst_slice = tuple(
-            slice(c * s, (c + 1) * s) for c, s in zip(dst_chunk.coords, dst.chunks, strict=False)
-        )
-        # Cap the stop indices in dst_slices to the dst.shape, and create a new list of slices
-        dst_slice = tuple(
-            slice(s.start, builtins.min(s.stop, sh)) for s, sh in zip(dst_slice, dst.shape, strict=False)
-        )
-        size_dst_slice = math.prod([s.stop - s.start for s in dst_slice])
-        # Find the series of slices in source array that correspond to the destination chunk
-        # (assuming the source array is 1-dimensional here)
-        # t0 = time()
-        # src_slices = get_flat_slices_orig(dst.shape, dst_slice)
-        # Use the get_flat_slices which uses a much faster iterator in cython
-        src_slices = get_flat_slices(dst.shape, dst_slice, c_order)
-        # print(f"Time to get slices: {time() - t0:.3f} s")
-        # Compute the size for slices in the source array
-        size_src_slices = builtins.sum(s.stop - s.start for s in src_slices)
-        if size_src_slices != size_dst_slice:
-            raise ValueError("source slice size is not equal to the destination chunk size")
-        # Now, assemble the slices for assignment in the destination array
-        dst_buf = np.empty(size_dst_slice, dtype=src.dtype)
-        dst_buf_len = 0
-        for src_slice in src_slices:
-            slice_size = src_slice.stop - src_slice.start
-            dst_buf_slice = slice(dst_buf_len, dst_buf_len + slice_size)
-            dst_buf_len += slice_size
-            if hasattr(src, "res_getitem"):
-                # Fast path for lazy UDFs (important for e.g. arange or linspace)
-                # This essentially avoids the need to create a new,
-                # potentially large NumPy array in memory.
-                # This is not critical for Linux, but it is for Windows/Mac.
-                dst_buf[dst_buf_slice] = src.res_getitem[src_slice]
-            else:
-                dst_buf[dst_buf_slice] = src[src_slice]
-        # Compute the shape of dst_slice
-        dst_slice_shape = tuple(s.stop - s.start for s in dst_slice)
-        # ... and assign the buffer to the destination array
-        dst[dst_slice] = dst_buf.reshape(dst_slice_shape)
-
-    return dst
+    return blosc2_ext._store_view(src, dst, reshape=c_order)
 
 
 def _normalize_expr_operand(value: Any) -> Any:
@@ -2055,7 +1890,6 @@ def imag(ndarr: blosc2.Array, /) -> blosc2.LazyExpr:
     return blosc2.LazyExpr(new_op=(ndarr, "imag", None))
 
 
-@incomplete_lazyfunc
 def contains(ndarr: blosc2.Array, value: str | bytes | blosc2.Array, /) -> blosc2.LazyExpr:
     """
     Check if the array contains a specified value.
@@ -2083,11 +1917,6 @@ def contains(ndarr: blosc2.Array, value: str | bytes | blosc2.Array, /) -> blosc
     >>> print("Contains 'banana':", result[:])
     Contains 'banana': [False  True False False]
     """
-    # def chunkwise_contains(inputs, output, offset):
-    #     x1, x2 = inputs
-    #     # output[...] = np.isin(x1, x2, assume_unique=assume_unique, invert=invert, kind=kind)
-    #     output[...] = np.char.find(x1, x2) != -1
-
     if not isinstance(value, str | bytes | np.ndarray | Operand):
         raise TypeError("value should be a string, bytes or an Array!")
 
@@ -2264,12 +2093,8 @@ def count_nonzero(ndarr: blosc2.Array, axis: int | Sequence[int] | None = None) 
     ----------
     `np.count_nonzero <https://numpy.org/doc/stable/reference/generated/numpy.count_nonzero.html#numpy.count_nonzero>`_
     """
-    if type(ndarr) is NDField:
-        from .native_graph import count_nonzero_field_if_eligible
-
-        result = count_nonzero_field_if_eligible(ndarr, axis)
-        if result is not None:
-            return result
+    if axis is None and getattr(ndarr, "_all_valid", False):
+        return np.asarray(len(ndarr), dtype=np.intp)
     return sum(ndarr.__ne__(0), axis=axis)
 
 
@@ -3281,7 +3106,16 @@ def remainder(
     return blosc2.LazyExpr(new_op=(x1, "%", x2))
 
 
-@incomplete_lazyfunc
+def _map_result(expr, dtype, options):
+    if np.dtype(dtype) == np.dtype("f2"):
+        expr._dtype = np.dtype(dtype)
+    elif expr.dtype != dtype:
+        expr = blosc2.LazyExpr(new_op=(expr, np.dtype(dtype).name, None))
+    if options:
+        expr._storage_defaults = options
+    return expr
+
+
 def clip(
     x: blosc2.Array,
     min: int | float | blosc2.Array | None = None,
@@ -3314,16 +3148,14 @@ def clip(
 
     """
 
-    def chunkwise_clip(inputs, output, offset):
-        x, min, max = inputs
-        output[...] = np.clip(x, min, max)
+    expr = blosc2.LazyExpr(new_op=(np.asarray(x) if np.isscalar(x) else x, None, None))
+    if min is not None:
+        expr = maximum(expr, min)
+    if max is not None:
+        expr = minimum(expr, max)
+    return _map_result(expr, blosc2.result_type(x), kwargs)
 
-    dtype = blosc2.result_type(x)
-    shape = () if np.isscalar(x) else None
-    return blosc2.lazyudf(chunkwise_clip, (x, min, max), dtype=dtype, shape=shape, **kwargs)
 
-
-@incomplete_lazyfunc
 def logaddexp(x1: int | float | blosc2.Array, x2: int | float | blosc2.Array, **kwargs: Any) -> NDArray:
     """
     Calculates the logarithm of the sum of exponentiations log(exp(x1) + exp(x2)) for
@@ -3349,18 +3181,18 @@ def logaddexp(x1: int | float | blosc2.Array, x2: int | float | blosc2.Array, **
 
     """
 
-    def chunkwise_logaddexp(inputs, output, offset):
-        x1, x2 = inputs
-        output[...] = np.logaddexp(x1, x2)
-
     dtype = blosc2.result_type(x1, x2)
     if dtype == blosc2.bool_:
         raise TypeError("logaddexp doesn't accept boolean arguments.")
 
+    if np.isscalar(x1) and np.isscalar(x2):
+        x1 = np.asarray(x1)
     if np.issubdtype(dtype, np.integer):
-        dtype = blosc2.float32
-    shape = () if np.isscalar(x1) and np.isscalar(x2) else None
-    return blosc2.lazyudf(chunkwise_logaddexp, (x1, x2), dtype=dtype, shape=shape, **kwargs)
+        # Use the declared float32 result precision even for 8-bit inputs.
+        if dtype.itemsize == 1:
+            x1 = np.float32(x1) if np.isscalar(x1) else blosc2.LazyExpr(new_op=(x1, "float32", None))
+        dtype = np.dtype("f4")
+    return _map_result(blosc2.LazyExpr(new_op=(x1, "logaddexp", x2)), dtype, kwargs)
 
 
 # implemented in python-blosc2
@@ -4916,15 +4748,11 @@ class NDArray(blosc2_ext.NDArray, Operand):
             return None
         if isinstance(key, np.generic):  # a scalar bool, whose shape matches a 0-d array's
             return None
-        # For sparse boolean masks, converting to flat indices and using the
-        # sparse-gather path is faster than decompressing every data chunk.
-        try:
-            idx = _bool_mask_to_flat_indices(key, self.schunk.nchunks)
-        except _BoolMaskDense:
-            pass
-        else:
-            return blosc2.take(self, idx, axis=None)[:]
-        # Fall through to the LazyExpr path for dense masks
+        # Skip full-size mask copies for strided and stored operands.
+        if isinstance(key, np.ndarray) and key.flags.c_contiguous:
+            idx = blosc2_ext._mask_positions(key.reshape(-1), self.schunk.nchunks)
+            if idx is not None:
+                return blosc2.take(self, idx, axis=None)[:]
         expr = blosc2.LazyExpr._new_expr("key", {"key": key}, guess=False).where(self)
         return expr[:]
 
@@ -5004,6 +4832,8 @@ class NDArray(blosc2_ext.NDArray, Operand):
             expr = blosc2.LazyExpr._new_expr(key, self.fields, guess=False)
             return expr.where(self)
 
+        if isinstance(key, NDArray) and self.ndim and key.dtype == np.bool_ and key.shape == self.shape:
+            return self._getitem_bool_mask(key)
         key = key[()] if isinstance(key, NDArray) else key  # key not iterable
         key = tuple(k[()] if isinstance(k, NDArray) else k for k in key) if isinstance(key, tuple) else key
         key = _normalize_key(key)
@@ -6286,7 +6116,6 @@ def where(
     return condition.where(x, y)
 
 
-@incomplete_lazyfunc
 def startswith(
     a: str | blosc2.Array, prefix: str | blosc2.Array
 ) -> NDArray:  # start: int = 0, end: int | None = None, **kwargs)
@@ -6318,15 +6147,9 @@ def startswith(
 
     """
 
-    # def chunkwise_startswith(inputs, output, offset):
-    #     x1, x2 = inputs
-    #     # output[...] = np.char.startswith(x1, x2, start=start, end=end)
-    #     output[...] = np.char.startswith(x1, x2)
-
     return blosc2.LazyExpr(new_op=(a, "startswith", prefix))
 
 
-@incomplete_lazyfunc
 def endswith(
     a: str | blosc2.Array, suffix: str | blosc2.Array
 ) -> NDArray:  # start: int = 0, end: int | None = None, **kwargs) -> NDArray:
@@ -6357,15 +6180,9 @@ def endswith(
         Has the same shape as element.
 
     """
-    # def chunkwise_endswith(inputs, output, offset):
-    #     x1, x2 = inputs
-    #     # output[...] = np.char.endswith(x1, x2, start=start, end=end)
-    #     output[...] = np.char.endswith(x1, x2)
-
     return blosc2.LazyExpr(new_op=(a, "endswith", suffix))
 
 
-@incomplete_lazyfunc
 def lower(a: str | blosc2.Array) -> NDArray:
     """
     Copy-pasted from numpy documentation: https://numpy.org/doc/stable/reference/generated/numpy.char.lower.html
@@ -6389,7 +6206,6 @@ def lower(a: str | blosc2.Array) -> NDArray:
     return blosc2.LazyExpr(new_op=(a, "lower", None))
 
 
-@incomplete_lazyfunc
 def upper(a: str | blosc2.Array) -> NDArray:
     """
     Copy-pasted from numpy documentation: https://numpy.org/doc/stable/reference/generated/numpy.char.upper.html
@@ -6804,14 +6620,8 @@ _RAMP_ENDPOINT = (
 )
 
 
-def materialize_generator(kernel, shape, dtype, options, *, diagonal=None):
-    if (
-        not shape
-        or not dtype.isnative
-        or options.get("out") is not None
-        or not prefilter_output_supported(options)
-        or not getattr(blosc2_ext, "_generator_available", lambda: False)()
-    ):
+def materialize_generator(kernel, shape, dtype, options, *, diagonal=None, flat=False):
+    if not shape or not dtype.isnative or options.get("out") is not None:
         return None
     handle = kernel._cblosc2_handle()
     if handle is None:
@@ -6820,7 +6630,7 @@ def materialize_generator(kernel, shape, dtype, options, *, diagonal=None):
     chunks, blocks = compute_chunks_blocks(
         shape, storage.pop("chunks", None), storage.pop("blocks", None), dtype, **storage
     )
-    return blosc2_ext._generate(shape, chunks, blocks, dtype, handle, diagonal, **storage)
+    return blosc2_ext._generate(shape, chunks, blocks, dtype, handle, diagonal, flat, **storage)
 
 
 def materialize_ramp(lazy, options):
@@ -6911,9 +6721,7 @@ def _menudet_ramp_supported(dtype, execution, *, eager=False):
         return False
     if builtins.any(
         execution.get(name) for name in ("compiler", "cflags", "cache_dir", "compiler_output")
-    ) and (
-        not eager or not getattr(blosc2.blosc2_ext, "menudet_artifact_options_available", lambda: False)()
-    ):
+    ) and (not eager):
         return False
     # Ramp arithmetic has no accuracy-selectable math functions.
     return eager or execution.get("fp_accuracy", blosc2.FPAccuracy.DEFAULT) == blosc2.FPAccuracy.DEFAULT
@@ -6928,10 +6736,9 @@ def _ramp_fits_integer_dtype(start, step, size, dtype):
     return bounds.min <= math.trunc(start) <= bounds.max and bounds.min <= math.trunc(last) <= bounds.max
 
 
-def _native_constructor_policy(execution, options):
+def _native_constructor_policy(execution):
     return (
-        prefilter_output_supported(options)
-        and execution["jit"] in (None, False)
+        execution["jit"] in (None, False)
         and execution["fp_accuracy"] == blosc2.FPAccuracy.DEFAULT
         and not builtins.any(
             execution.get(k)
@@ -6949,23 +6756,17 @@ def _native_constructor_policy(execution, options):
 
 
 def _compute_menudet_ramp(
-    start, step, dtype, shape, execution, kwargs, *, endpoint_stop=None, integer_inputs=False
+    start, step, dtype, shape, execution, kwargs, *, endpoint_stop=None, integer_inputs=False, flat=False
 ):
     """Evaluate a Menudet ramp and materialize it into Blosc2 storage."""
-    if dtype.kind in "biuf" and not dtype.isnative:
+    if dtype.kind in "biufc" and not dtype.isnative:
         # Source-authored eager ramps already materialize the native artifact's
         # byte order. Use it for the allocation as well as for the kernel.
         dtype = dtype.newbyteorder("=")
     storage_kwargs = {key: value for key, value in kwargs.items() if key not in execution}
-    if _native_constructor_policy(execution, storage_kwargs) and (
-        (integer_inputs and getattr(blosc2_ext, "_integer_affine_available", lambda: False)())
-        or (
-            dtype.kind == "f"
-            and dtype.itemsize in (4, 8)
-            and math.isfinite(start)
-            and math.isfinite(step)
-            and getattr(blosc2_ext, "_affine_available", lambda: False)()
-        )
+    if _native_constructor_policy(execution) and (
+        integer_inputs
+        or (dtype.kind == "f" and dtype.itemsize in (4, 8) and math.isfinite(start) and math.isfinite(step))
     ):
         storage_kwargs = _check_ndarray_kwargs(**storage_kwargs)
         chunks = storage_kwargs.pop("chunks", None)
@@ -6976,24 +6777,15 @@ def _compute_menudet_ramp(
         start,
         step,
         dtype,
-        shape,
+        (math.prod(shape),) if flat else shape,
         execution=execution,
         endpoint_stop=endpoint_stop,
         integer_inputs=integer_inputs,
     )
-    generated = materialize_generator(kernel, shape, dtype, storage_kwargs)
-    if generated is not None:
-        return generated
-    output = blosc2.empty(shape, dtype=dtype, **storage_kwargs)
-    if blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({}, output=output):
-        kernel._handle.evaluate_prefilter({}, out=output)
-        return output
-    for origin in itertools.product(*(range(0, n, c) for n, c in zip(shape, output.chunks, strict=True))):
-        extent = tuple(builtins.min(c, n - o) for o, c, n in zip(origin, output.chunks, shape, strict=True))
-        item = tuple(slice(o, o + e) for o, e in zip(origin, extent, strict=True))
-        values = kernel.evaluate_block({}, block_shape=extent, logical_shape=shape, block_origin=origin)
-        output[item] = values
-    return output
+    generated = materialize_generator(kernel, shape, dtype, storage_kwargs, flat=flat)
+    if generated is None:
+        raise RuntimeError("The prepared ramp cannot be bound to the C generator")
+    return generated
 
 
 # Remember initial global defaults: replacing the codec or the filter list (even
@@ -7112,16 +6904,6 @@ def arange(  # noqa: C901
             return builtins.max(-((int(start) - int(stop)) // int(step)), 0)
         return builtins.max(math.ceil((stop - start) / step), 0)
 
-    def arange_fill(inputs, output, offset):
-        lout = len(output)
-        start, _, step = inputs
-        start += offset[0] * step
-        stop = start + lout * step
-        if _arange_num_elements(start, stop, step) == lout:  # USE ARANGE IF POSSIBLE (2X FASTER)
-            output[:] = np.arange(start, stop, step, dtype=output.dtype)
-        else:  # use linspace to have finer control over exclusion of endpoint for float types
-            output[:] = np.linspace(start, stop, lout, endpoint=False, dtype=output.dtype)
-
     if step is None:  # not array-api compliant but for backwards compatibility
         step = 1
     if stop is None:
@@ -7187,7 +6969,7 @@ def arange(  # noqa: C901
 
     # Real ramps have historically used logical C-order coordinates even
     # with c_order=False. Complex fallbacks have separate reshape semantics.
-    if (c_order or dtype.kind != "c") and _menudet_ramp_supported(dtype, execution, eager=True):
+    if dtype.kind != "c" and _menudet_ramp_supported(dtype, execution, eager=True):
         if dtype.kind in "biu":
             if integer_inputs:
                 return _compute_menudet_ramp(
@@ -7200,24 +6982,22 @@ def arange(  # noqa: C901
         else:
             return _compute_menudet_ramp(start, step, dtype, tuple(shape), execution, kwargs)
 
-    # Preserve compatibility for unsupported signatures and explicit JS.
-    if blosc2.isdtype(dtype, "complex floating"):
-        lshape = (math.prod(shape),)
-        lazyarr = blosc2.lazyudf(arange_fill, (start, stop, step), dtype=dtype, shape=lshape)
+    if dtype.kind == "c":
+        return _compute_menudet_ramp(
+            start,
+            step,
+            dtype,
+            tuple(shape),
+            execution,
+            kwargs,
+            flat=not c_order and dtype.isnative and len(shape) > 1,
+        )
 
-        if len(shape) == 1:
-            # C order is guaranteed, and no reshape is needed
-            return lazyarr.compute(**kwargs)
+    @SourceKernel
+    def ramp_arange(start, step):
+        return start + _flat_idx * step  # noqa: F821  # DSL index resolved by miniexpr
 
-        return reshape(lazyarr, shape, c_order=c_order, **storage_kwargs)
-    else:
-
-        @SourceKernel
-        def ramp_arange(start, step):
-            return start + _flat_idx * step  # noqa: F821  # DSL index resolved by miniexpr
-
-        lazyarr = blosc2.lazyudf(ramp_arange, (start, step), dtype=dtype, shape=shape)
-        return lazyarr.compute(**kwargs)
+    return blosc2.lazyudf(ramp_arange, (start, step), dtype=dtype, shape=shape).compute(**kwargs)
 
 
 # Define a numpy linspace-like function
@@ -7293,20 +7073,6 @@ def linspace(  # noqa: C901
         ``lazy=True``.
     """
 
-    def linspace_fill(inputs, output, offset):
-        lout = len(output)
-        start, stop, num, endpoint = inputs
-        # if num = 1 do nothing
-        step = (stop - start) / (num - 1) if endpoint and num > 1 else (stop - start) / num
-        # Compute proper start and stop values for the current chunk
-        # except for 0th iter, have already included start_ in prev iter
-        start_ = start + offset[0] * step
-        stop_ = start_ + lout * step
-        if offset[0] + lout == num:  # reached end, include stop if necessary
-            output[:] = np.linspace(start_, stop, lout, endpoint=endpoint, dtype=output.dtype)
-        else:
-            output[:] = np.linspace(start_, stop_, lout, endpoint=False, dtype=output.dtype)
-
     if shape is None:
         if num is None:
             raise ValueError("Either `shape` or `num` must be specified.")
@@ -7369,7 +7135,7 @@ def linspace(  # noqa: C901
 
     kwargs.update(execution)
 
-    if (c_order or dtype.kind != "c") and _menudet_ramp_supported(dtype, execution, eager=True):
+    if dtype.kind != "c" and _menudet_ramp_supported(dtype, execution, eager=True):
         if dtype.kind in "iu":
             # Menudet checks floating-to-integer conversions. Only admit this
             # route when both ends (including the rounded last value) fit.
@@ -7381,42 +7147,23 @@ def linspace(  # noqa: C901
                 start, step, dtype, tuple(shape), execution, kwargs, endpoint_stop=endpoint_stop
             )
 
-    # Preserve compatibility for unsupported signatures and explicit JS.
-    if blosc2.isdtype(dtype, "complex floating"):
-        inputs = (start, stop, num, endpoint)
-        lazyarr = blosc2.lazyudf(linspace_fill, inputs, dtype=dtype, shape=(num,))
-        if len(shape) == 1:
-            # C order is guaranteed, and no reshape is needed
-            return lazyarr.compute(**kwargs)
+    if dtype.kind == "c":
+        return _compute_menudet_ramp(
+            start,
+            step,
+            dtype,
+            tuple(shape),
+            execution,
+            kwargs,
+            endpoint_stop=endpoint_stop,
+            flat=not c_order and dtype.isnative and len(shape) > 1,
+        )
 
-        return reshape(lazyarr, shape, c_order=c_order, **storage_kwargs)
-    else:
+    @SourceKernel
+    def ramp_linspace(start, step):
+        return float(start) + _flat_idx * float(step)  # noqa: F821  # DSL index resolved by miniexpr
 
-        @SourceKernel
-        def ramp_linspace(start, step):
-            return float(start) + _flat_idx * float(step)  # noqa: F821  # DSL index resolved by miniexpr
-
-        inputs = (start, step)
-        lazyarr = blosc2.lazyudf(ramp_linspace, inputs, dtype=dtype, shape=shape)
-        return lazyarr.compute(**kwargs)
-
-
-def _diagonal_chunk_indices(shape, chunks, k):
-    """Yield C-order chunk indices intersecting diagonal k, without scanning the grid."""
-    rows, cols = shape
-    chunk_rows, chunk_cols = chunks
-    row_begin = builtins.max(0, -k)
-    row_end = builtins.min(rows, cols - k)
-    if row_begin >= row_end:
-        return
-    column_chunks = (cols + chunk_cols - 1) // chunk_cols
-    for row_chunk in range(row_begin // chunk_rows, (row_end - 1) // chunk_rows + 1):
-        r0 = row_chunk * chunk_rows
-        r1 = builtins.min(rows, r0 + chunk_rows)
-        c_begin = builtins.max(0, r0 + k)
-        c_end = builtins.min(cols, r1 + k)
-        for column_chunk in range(c_begin // chunk_cols, (c_end - 1) // chunk_cols + 1):
-            yield row_chunk * column_chunks + column_chunk
+    return blosc2.lazyudf(ramp_linspace, (start, step), dtype=dtype, shape=shape).compute(**kwargs)
 
 
 def _prepare_eye(dtype, k, execution):
@@ -7481,10 +7228,6 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
      [0 1 0]]
     """
 
-    def fill_eye(inputs, output: np.array, offset: tuple):
-        out_k = offset[0] - offset[1] + inputs[0]
-        output[:] = np.eye(*output.shape, out_k, dtype=output.dtype)
-
     if M is None:
         M = N
     shape = (index(N), index(M))
@@ -7501,64 +7244,34 @@ def eye(N, M=None, k=0, dtype=np.float64, **kwargs: Any) -> NDArray:
         return blosc2.empty(shape, dtype=dtype, **kwargs)
     if k >= shape[1] or k <= -shape[0]:
         return blosc2.zeros(shape, dtype=dtype, **kwargs)
-    direct_eye = _native_constructor_policy(execution, kwargs) and (
-        (
-            dtype.isnative
-            and (dtype.kind in "biu" or (dtype.kind == "f" and dtype.itemsize in (4, 8)))
-            and getattr(blosc2_ext, "_integer_affine_available", lambda: False)()
-        )
-        or (
-            getattr(blosc2_ext, "_extended_eye_available", lambda: False)()
-            and (
-                dtype.kind in "biu"
-                or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
-                or (dtype.kind == "c" and dtype.itemsize in (8, 16))
-            )
-        )
+    if dtype.hasobject:
+        raise TypeError("eye requires a fixed-width dtype without Python objects")
+    numeric = (
+        dtype.kind in "biu"
+        or (dtype.kind == "f" and dtype.itemsize in (2, 4, 8))
+        or (dtype.kind == "c" and dtype.itemsize in (8, 16))
     )
-    if not direct_eye and (
-        dtype.kind not in "biufc"
-        or (dtype.kind == "c" and dtype.itemsize not in (8, 16))
-        or not dtype.isnative
-        or (dtype.kind == "f" and dtype.itemsize not in (4, 8))
-        or execution.get("jit_backend") == "js"
-    ):
-        lazyarr = blosc2.lazyudf(fill_eye, (k,), dtype=dtype, shape=shape)
-        return lazyarr.compute(**kwargs)
-
-    # Square blocks localize the diagonal. Row-wide default blocks would all
-    # intersect it, preventing the scheduler from skipping zero-only blocks.
+    direct_eye = numeric and _native_constructor_policy(execution)
+    literal_eye = not direct_eye and (
+        not numeric or not dtype.isnative or dtype == np.float16 or execution.get("jit_backend") == "js"
+    )
+    # Square tiles let the writer skip chunks and blocks away from the diagonal.
     if kwargs.get("chunks") is None:
         kwargs["chunks"] = tuple(builtins.min(1024, builtins.max(1, n)) for n in shape)
     if kwargs.get("blocks") is None:
         kwargs["blocks"] = tuple(builtins.min(128, c) for c in kwargs["chunks"])
-    if direct_eye:
+    if direct_eye or literal_eye:
         storage = _check_ndarray_kwargs(**kwargs)
         chunks, blocks = compute_chunks_blocks(
             shape, storage.pop("chunks"), storage.pop("blocks"), dtype, **storage
         )
-        return blosc2_ext._affine(shape, chunks, blocks, dtype, k, 0, diagonal=True, **storage)
+        value = np.asarray(1, dtype=dtype).tobytes() if literal_eye else None
+        return blosc2_ext._affine(shape, chunks, blocks, dtype, k, 0, diagonal=True, value=value, **storage)
     kernel = _prepare_eye(dtype, k, execution)
     generated = materialize_generator(kernel, shape, dtype, kwargs, diagonal=k)
-    if generated is not None:
-        return generated
-    output = blosc2.zeros(shape, dtype=dtype, **kwargs)
-    if not output.size:
-        return output
-    chunk_indices = _diagonal_chunk_indices(shape, output.chunks, k)
-    if blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({}, output=output):
-        kernel._handle.evaluate_prefilter({}, out=output, _diagonal=k, _chunk_indices=chunk_indices)
-        return output
-    column_chunks = (shape[1] + output.chunks[1] - 1) // output.chunks[1]
-    for chunk in chunk_indices:
-        row_chunk, column_chunk = divmod(chunk, column_chunks)
-        origin = (row_chunk * output.chunks[0], column_chunk * output.chunks[1])
-        extent = tuple(builtins.min(c, n - o) for o, c, n in zip(origin, output.chunks, shape, strict=True))
-        item = tuple(slice(o, o + e) for o, e in zip(origin, extent, strict=True))
-        output[item] = kernel.evaluate_block(
-            {}, block_shape=extent, logical_shape=shape, block_origin=origin
-        )
-    return output
+    if generated is None:
+        raise RuntimeError("The prepared diagonal cannot be bound to the C generator")
+    return generated
 
 
 def fromiter(iterable, shape, dtype, c_order=True, **kwargs) -> NDArray:
@@ -8053,6 +7766,18 @@ def asarray(  # noqa: C901
         shape = array.shape
         small_size = 2**24  # 16 MB
         array_nbytes = math.prod(shape) * dtype_.itemsize
+        if kwargs.get("urlpath") is not None:
+            from .lazyexpr import check_reopened_output
+
+            check_reopened_output({"source": array}, None, kwargs["urlpath"])
+        if (
+            dtype_ != dtype
+            and isinstance(array, (NDArray, NDField, np.ndarray))
+            and numeric_cast(dtype_, dtype)
+        ):
+            warn_complex_cast(dtype_, dtype)
+            ndarr = empty(shape, dtype, chunks=chunks, blocks=blocks, **kwargs)
+            return blosc2_ext._store_view(array, ndarr)
         if array_nbytes < small_size:
             if not isinstance(array, np.ndarray) and hasattr(array, "chunks"):
                 # A getitem operation should be enough to get a numpy array
@@ -8064,8 +7789,12 @@ def asarray(  # noqa: C901
 
         # Create the empty array
         ndarr = empty(shape, dtype, chunks=chunks, blocks=blocks, **kwargs)
-        if isinstance(array, NDArray) and _copy_chunkwise(array, ndarr):
-            return ndarr
+        if isinstance(array, NDArray) and dtype == dtype_:
+            if _chunks_interchangeable(ndarr, array):
+                for nchunk in range(array.schunk.nchunks):
+                    ndarr.schunk.update_chunk(nchunk, array.schunk.get_chunk(nchunk))
+                return ndarr
+            return blosc2_ext._store_view(array, ndarr)
         behaved = are_partitions_behaved(shape, chunks, blocks)
 
         # Get the coordinates of the chunks
@@ -8095,46 +7824,21 @@ def asarray(  # noqa: C901
     return ndarr
 
 
-def _copy_chunkwise(src: NDArray, dst: NDArray) -> bool:
-    """Fill `dst` (just created) with the items of `src`, casting them to the dtype of `dst`.
-
-    Both must have the same shape, chunks and blocks, so that their chunks lay out the same items
-    the same way; returns False, writing nothing, otherwise.  Chunks without padding are
-    decompressed into one reused buffer, cast into another and compressed from there: no slicing
-    and no allocations per chunk.  Chunks encoded the same way in both arrays are copied as they are.
-    """
-    if src.ndim == 0 or src.shape != dst.shape or src.chunks != dst.chunks or src.blocks != dst.blocks:
-        return False
-    extshape = src.ext_chunks
-    nitems = math.prod(extshape)
-    if (
-        nitems * src.dtype.itemsize != src.schunk.chunksize
-        or nitems * dst.dtype.itemsize != dst.schunk.chunksize
-    ):
-        return False
-    if _chunks_interchangeable(dst, src):
-        for nchunk in range(src.schunk.nchunks):
-            dst.schunk.update_chunk(nchunk, src.schunk.get_chunk(nchunk))
-        return True
-    # Raw byte buffers: datetime dtypes do not export a buffer themselves
-    src_raw = np.empty(src.schunk.chunksize, dtype=np.uint8)
-    dst_raw = np.empty(dst.schunk.chunksize, dtype=np.uint8)
-    src_buf, dst_buf = src_raw.view(src.dtype), dst_raw.view(dst.dtype)
-    grid, _ = get_chunks_idx(src.shape, src.chunks)
-    for nchunk, coords in enumerate(np.ndindex(grid)):
-        valid = tuple(
-            builtins.min(c, s - i * c) for i, c, s in zip(coords, src.chunks, src.shape, strict=True)
+def warn_complex_cast(source, target):
+    if source.kind == "c" and target.kind not in "cb":
+        warnings.warn(
+            "Casting complex values to real discards the imaginary part", ComplexWarning, stacklevel=3
         )
-        if valid == extshape:
-            # Casting goes item by item, so the block layout inside the chunk does not matter
-            src.schunk.decompress_chunk(nchunk, src_raw)
-            np.copyto(dst_buf, src_buf, casting="unsafe")
-            dst.schunk.update_data(nchunk, dst_raw, copy=False)
-        else:
-            # Padding may hold anything (casting it could warn): go through the items only
-            box = tuple(slice(i * c, i * c + v) for i, c, v in zip(coords, src.chunks, valid, strict=True))
-            dst[box] = np.require(src[box], dtype=dst.dtype, requirements="C")
-    return True
+
+
+def numeric_cast(source, target):
+    """Treat dates as counts only when the other type is an integer."""
+    if source.kind in "Mm" or target.kind in "Mm":
+        return source.kind in "iu" or target.kind in "iu"
+    return builtins.all(
+        dt.kind in "biufc" and dt.itemsize <= (2 if dt.kind == "c" else 1) * np.dtype(np.longdouble).itemsize
+        for dt in (source, target)
+    )
 
 
 def array(array: Sequence | blosc2.Array, copy: bool | None = True, **kwargs: Any) -> NDArray:
@@ -8329,6 +8033,37 @@ def get_slice_nchunks(
         return blosc2_ext.schunk_get_slice_nchunks(schunk, key)
 
 
+def resident_order(values, order=None, *, include_remaining=True):
+    """Bind resident or callback-provided records to the last-axis sorter."""
+    values = np.asarray(values)
+    if values.dtype.kind == "T":
+        values = np.asarray(values.tolist(), dtype="U")
+    if values.dtype.hasobject:
+        # Object comparisons can invoke the caller's Python methods.
+        return np.argsort(values, order=order, kind="stable").astype(np.int64, copy=False)
+    if not values.ndim:
+        values = values.reshape(1)
+    shape = values.shape
+    if values.ndim > 16:
+        values = values.reshape((math.prod(shape[:-1]), shape[-1]))
+    result = blosc2_ext._native_order_indices(
+        values, order, include_remaining, budget=np.iinfo(np.uintp).max
+    )
+    if result is None:
+        if order is not None:
+            raise ValueError(f"Invalid order {order!r} for {values.dtype}")
+        raise TypeError(f"Unsupported ordering dtype {values.dtype}")
+    return result.reshape(shape)
+
+
+def check_order_output(sources, kwargs):
+    from .lazyexpr import check_reopened_output
+
+    storage = kwargs.get("storage") or {}
+    path = storage.get("urlpath") if isinstance(storage, dict) else storage.urlpath
+    check_reopened_output(sources, None, kwargs.get("urlpath", path))
+
+
 def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: Any) -> NDArray:
     """
     Return the indices that would sort the array.
@@ -8361,8 +8096,8 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
     index, the permutation is returned directly from that index in ascending
     stable order. Secondary keys refine ties after the primary indexed order.
     Without a matching ``full`` index, eligible numeric keys use a bounded
-    native stable sort. Plain multidimensional numeric arrays can use a native
-    last-axis sort. Other inputs use :func:`numpy.argsort`.
+    native stable sort. Multidimensional arrays and resident inputs use
+    the same key projections along their last axis.
 
     The result is always a new array materialization. For persistent inputs,
     the returned permutation is in memory by default; pass storage kwargs such
@@ -8372,35 +8107,23 @@ def argsort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs:
     if isinstance(array, blosc2.NDArray):
         from . import indexing
 
+        check_order_output({"source": array}, kwargs)
         ordered = indexing.ordered_indices(array, order=order)
         if ordered is not None:
             return blosc2.asarray(ordered, **kwargs)
         if indexing.is_expression_order(array, order):
             raise ValueError("expression order requires a matching full expression index")
 
-        rows = getattr(blosc2_ext, "_native_order_rows", None)
-        path = kwargs.get("urlpath")
-        if (
-            rows is not None
-            and array.ndim > 1
-            and order is None
-            and "dtype" not in kwargs
-            and array.size * np.dtype("int64").itemsize > _CHUNKWISE_MAX_NBYTES
-            and (path is None or not os.path.exists(path))
-        ):
-            ordered = rows(array, kwargs)
-            if ordered is not None:
-                return ordered
-
-        native = getattr(blosc2_ext, "_native_order_indices", None)
-        if native is not None:
-            positions = native(array, order, True)
+        if array.ndim > 1 or array.size * 8 > _CHUNKWISE_MAX_NBYTES:
+            indices = blosc2_ext._native_order_indices(array, order, True, storage=kwargs)
+            if indices is not None:
+                return indices
+        else:
+            positions = blosc2_ext._native_order_indices(array, order, True)
             if positions is not None:
                 return blosc2.asarray(positions, **kwargs)
 
-    values = array[:]
-    positions = np.argsort(values, order=order, kind="stable")
-    return blosc2.asarray(positions.astype(np.int64, copy=False), **kwargs)
+    return blosc2.asarray(resident_order(array[:], order), **kwargs)
 
 
 def sort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: Any) -> NDArray:
@@ -8446,31 +8169,25 @@ def sort(array: blosc2.Array, order: str | list[str] | None = None, **kwargs: An
     if isinstance(array, blosc2.NDArray):
         from . import indexing
 
+        check_order_output({"source": array}, kwargs)
         ordered = indexing.read_sorted(array, order=order)
         if ordered is not None:
             return blosc2.asarray(ordered, **kwargs)
         if indexing.is_expression_order(array, order):
             raise ValueError("expression order requires a matching full expression index")
 
-        native = getattr(blosc2_ext, "_native_order_indices", None)
-        if native is not None:
-            positions = native(array, order, False)
-            if positions is not None:
-                if positions.size * array.dtype.itemsize > 64 * 1024**2:
-                    return materialize_ordered_rows(array, positions, kwargs)
-                return blosc2.asarray(array[positions], **kwargs)
+        positions = blosc2_ext._native_order_indices(array, order, False)
+        if positions is not None:
+            return materialize_ordered_rows(array, positions, kwargs)
 
-    # Create a lazy array to access the sort machinery there
-    # This is a bit of a hack, but it is the simplest way to do it
-    # (the sorting mechanism in LazyExpr should be improved to avoid this)
-    lbool = blosc2.lazyexpr(blosc2.ones(array.shape, dtype=np.bool_))
-    larr = array[lbool]
-    return larr.sort(order).compute(**kwargs)
+    values = np.asarray(array[:])
+    positions = resident_order(values, order, include_remaining=False)
+    return blosc2.asarray(np.take_along_axis(values, positions, axis=-1), **kwargs)
 
 
 def materialize_ordered_rows(array, positions, storage):
     """Gather a permutation into compressed storage with bounded record buffers."""
-    if positions.nbytes and getattr(blosc2_ext, "_select_available", lambda: False)():
+    if positions.nbytes:
         params = {k: v for k, v in storage.items() if k in {"chunks", "blocks", "cparams", "dparams"}}
         dest = blosc2.empty(positions.shape, dtype=array.dtype, **params)
         if blosc2_ext._take_ordered_rows(array, positions, dest):
@@ -8568,6 +8285,14 @@ class NDField(Operand):
     def shape(self) -> tuple[int]:
         """The shape of the associated :ref:`NDArray`."""
         return self.ndarr.shape
+
+    @property
+    def ndim(self) -> int:
+        return self.ndarr.ndim
+
+    @property
+    def size(self) -> int:
+        return self.ndarr.size
 
     @property
     def dtype(self) -> np.dtype:
@@ -8893,7 +8618,11 @@ def broadcast_to(arr: blosc2.Array, shape: tuple[int, ...]) -> NDArray:
     broadcast: NDArray
     A new array with the given shape.
     """
-    return (arr + blosc2.zeros(shape, dtype=arr.dtype)).compute()
+    shape = tuple(shape)
+    if np.broadcast_shapes(arr.shape, shape) != shape:
+        raise ValueError("Input cannot be broadcast to the requested shape")
+    result = empty(shape, dtype=arr.dtype)
+    return blosc2_ext._store_view(arr, result)
 
 
 def meshgrid(*arrays: blosc2.Array, indexing: str = "xy") -> Sequence[NDArray]:
@@ -8919,7 +8648,7 @@ def meshgrid(*arrays: blosc2.Array, indexing: str = "xy") -> Sequence[NDArray]:
         * if Cartesian indexing xy, then each returned array has shape (N2, N1, N3, ..., Nn).
     """
     out = ()
-    shape = np.ones(len(arrays))
+    shape = [1] * len(arrays)
     first_arr = arrays[0]
     myarrs = ()
     if indexing == "xy" and len(shape) > 1:
@@ -8947,48 +8676,3 @@ def meshgrid(*arrays: blosc2.Array, indexing: str = "xy") -> Sequence[NDArray]:
     for a in myarrs:
         out += (broadcast_to(a, shape),)
     return out
-
-
-# ---------------------------------------------------------------------------
-# Sparse boolean-mask helper (used by NDArray.__getitem__)
-# ---------------------------------------------------------------------------
-
-
-class _BoolMaskDense(Exception):
-    """Raised when a boolean mask is too dense for the sparse-gather fast path."""
-
-
-def _bool_mask_to_flat_indices(bool_arr, nchunks_data):
-    """Convert a sparse boolean mask to flat indices, or raise _BoolMaskDense.
-
-    For numpy masks, uses ``np.count_nonzero`` / ``np.flatnonzero``.
-    For blosc2 NDArray masks, iterates chunks incrementally and bails out
-    early when the mask is too dense.
-    """
-    # Threshold: if True values exceed the number of data chunks times a
-    # generous factor, the LazyExpr full-scan path is likely faster.
-    threshold = builtins.max(nchunks_data * 500, 50_000)
-
-    if isinstance(bool_arr, np.ndarray):
-        n_true = np.count_nonzero(bool_arr)
-        if n_true >= threshold:
-            raise _BoolMaskDense
-        return np.flatnonzero(bool_arr)
-
-    # blosc2 NDArray: iterate chunks incrementally
-    total_true = 0
-    flat_parts = []
-    offset = 0
-    for nchunk in range(bool_arr.schunk.nchunks):
-        raw = bool_arr.schunk.decompress_chunk(nchunk)
-        chunk = np.frombuffer(raw, dtype=np.bool_)
-        n_true = np.count_nonzero(chunk)
-        total_true += n_true
-        if total_true >= threshold:
-            raise _BoolMaskDense
-        if n_true > 0:
-            flat_parts.append(np.flatnonzero(chunk) + offset)
-        offset += len(chunk)
-    if not flat_parts:
-        return np.array([], dtype=np.int64)
-    return np.concatenate(flat_parts)

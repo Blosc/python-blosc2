@@ -105,7 +105,7 @@ def _native_math_available(backend):
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("func", ["arctan", "expm1", "sin"])
-def test_automatic_medium_typed_math(monkeypatch, automatic_native_runtime, dtype, func):
+def test_automatic_medium_typed_math(monkeypatch, native_graph_runtime, dtype, func):
     from blosc2 import native_graph
 
     monkeypatch.delenv("ME_SIMD_MATH_BACKEND", raising=False)
@@ -113,7 +113,7 @@ def test_automatic_medium_typed_math(monkeypatch, automatic_native_runtime, dtyp
     a = blosc2.asarray(x, chunks=(128,), blocks=(64,))
     with np.errstate(invalid="ignore", divide="ignore"):
         expected = getattr(np, func)(x)
-    preferred = "auto"
+    preferred = "system"
     if not blosc2.IS_WASM:
         if sys.platform == "darwin" and _native_math_available("accelerate"):
             preferred = "accelerate"
@@ -135,7 +135,7 @@ def test_automatic_medium_typed_math(monkeypatch, automatic_native_runtime, dtyp
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Native resident math policy")
-def test_evaluate_per_call_compute_options(monkeypatch, automatic_native_runtime):
+def test_evaluate_per_call_compute_options(monkeypatch, native_graph_runtime):
     from blosc2 import native_graph
 
     original = native_graph.configured_map_kernel
@@ -431,19 +431,20 @@ def kernel(x):
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Native miniexpr prefilter observation")
-def test_compute_accuracy_full_slice(monkeypatch, automatic_native_runtime):
+def test_compute_accuracy_full_slice(monkeypatch, native_graph_runtime):
     from blosc2 import native_graph
 
     monkeypatch.delenv("ME_SIMD_MATH_BACKEND", raising=False)
-    original = native_graph.configured_map_kernel
+    original = native_graph.compile_plan
     observed = []
 
-    def capture(*args):
-        kernel = original(*args)
-        observed.append(kernel._info)
-        return kernel
+    def capture(*args, **kwargs):
+        plan = original(*args, **kwargs)
+        observed.append(plan.info())
+        return plan
 
-    monkeypatch.setattr(native_graph, "configured_map_kernel", capture)
+    capture.cache_info = original.cache_info
+    monkeypatch.setattr(native_graph, "compile_plan", capture)
     x = np.full(257, 2**24, dtype=np.float32)
     y = np.linspace(-1, 1, x.size)
     a, b = (blosc2.asarray(value, chunks=(128,), blocks=(64,)) for value in (x, y))
@@ -460,7 +461,7 @@ def test_compute_accuracy_full_slice(monkeypatch, automatic_native_runtime):
     assert result.dtype == expected.dtype
     np.testing.assert_allclose(result, expected, rtol=1e-14, atol=0)
     info = observed[-1]
-    assert not info["jit"]
+    assert not info["has_jit"]
     if _native_math_available("sleef"):
         assert info["math_backend"] == "sleef"
         assert info["sleef_accuracy"] == "u10"
@@ -471,17 +472,18 @@ def test_compute_accuracy_full_slice(monkeypatch, automatic_native_runtime):
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Native miniexpr prefilter observation")
-def test_fp_accuracy_precedence(monkeypatch, automatic_native_runtime):
+def test_fp_accuracy_precedence(monkeypatch, native_graph_runtime):
     from blosc2 import native_graph
 
     observed = []
-    original = native_graph.configured_map_kernel
+    original = native_graph.compile_plan
 
-    def capture(plan, jit, configuration, environment):
-        observed.append(dict(configuration)["fp_accuracy"])
-        return original(plan, jit, configuration, environment)
+    def capture(*args, **kwargs):
+        observed.append(blosc2.jit_config.execution_options()["fp_accuracy"])
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(native_graph, "configured_map_kernel", capture)
+    capture.cache_info = original.cache_info
+    monkeypatch.setattr(native_graph, "compile_plan", capture)
     arr = blosc2.asarray(np.arange(32, dtype=np.float64))
     blosc2.set_jit_options(fp_accuracy=blosc2.FPAccuracy.HIGH)
     expr = blosc2.sin(arr)
@@ -492,7 +494,7 @@ def test_fp_accuracy_precedence(monkeypatch, automatic_native_runtime):
 
 
 @pytest.mark.skipif(blosc2.IS_WASM or os.name == "nt", reason="Native POSIX TCC execution")
-def test_evaluation_time_and_udf_policy(capfd, automatic_native_runtime):
+def test_evaluation_time_and_udf_policy(capfd, native_graph_runtime):
     arr = blosc2.asarray(np.arange(32, dtype=np.float64))
     expr = arr + 1
     udf = blosc2.lazyudf(kernel, (arr,), dtype=arr.dtype, jit=False)
@@ -577,7 +579,7 @@ def test_synthesized_backend_respects_environment_and_source(monkeypatch, backen
 
 @pytest.mark.parametrize("backend", ["tcc", "cc"])
 @pytest.mark.parametrize("jit", [False, True])
-def test_reduction_backend_preserves_scalar_accumulator(monkeypatch, backend, jit, automatic_native_runtime):
+def test_reduction_backend_preserves_scalar_accumulator(monkeypatch, backend, jit, native_graph_runtime):
     import importlib
 
     lazyexpr = importlib.import_module("blosc2.lazyexpr")
@@ -586,33 +588,10 @@ def test_reduction_backend_preserves_scalar_accumulator(monkeypatch, backend, ji
         pytest.fail("Scalar reductions must not be wrapped in elementwise DSL source")
 
     monkeypatch.setattr(lazyexpr, "_apply_jit_backend_pragma", reject_elementwise_wrapper)
-    original = blosc2.NDArray._set_pref_expr
-    calls = []
-    typed_calls = []
-
-    def capture(self, expression, inputs, fp_accuracy, aux_reduc=None, **kwargs):
-        assert aux_reduc is not None
-        assert kwargs["jit"] is False  # Prevent native auto-lifting as well.
-        calls.append(expression)
-        return original(self, expression, inputs, fp_accuracy, aux_reduc, **kwargs)
-
-    original_menudet = blosc2.NDArray._execute_menudet_prefilter
-
-    def capture_menudet(self, *args, **kwargs):
-        typed_calls.append(kwargs.get("reduction_op"))
-        return original_menudet(self, *args, **kwargs)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", capture)
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", capture_menudet)
     values = np.arange(128, dtype=np.float64)
     expr = blosc2.asarray(values) * 2 + 1
     assert expr.sum(jit=jit, jit_backend=backend) == (values * 2 + 1).sum()
-    assert not calls
-    if getattr(blosc2.blosc2_ext, "_b2nd_exec_automatic_schedule_available", lambda: False)():
-        assert not typed_calls
-        assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
-    elif not blosc2.IS_WASM:
-        assert typed_calls == [1]
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-storage"
 
 
 @pytest.mark.skipif(blosc2.IS_WASM or os.name == "nt", reason="POSIX compiler-output injection")

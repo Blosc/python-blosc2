@@ -59,7 +59,7 @@ def _expect_jit(status):
 @pytest.fixture(autouse=True)
 def _no_auto_js_backend(monkeypatch):
     """Keep this module on the miniexpr/DSL path. Under WebAssembly the default prefers the
-    JS backend for float kernels, which would bypass ``_set_pref_expr`` and break the
+    JS backend for float kernels, which would bypass the native runtime and break the
     miniexpr-specific assertions here. Stubbing the dtype gate to ``False`` disables only the
     *auto* prefer-js (explicit ``jit_backend="js"`` still works, and is covered by
     test_dsl_js.py / test_wasm_dsl_jit.py). No-op off WebAssembly (prefer-js never engages)."""
@@ -264,26 +264,15 @@ def test_kernel_integer_ops_kept_as_dsl():
 
 
 @native_menudet
-def test_dsl_kernel_index_symbols_keep_full_kernel(monkeypatch):
+def test_dsl_kernel_index_symbols_keep_full_kernel():
     assert kernel_index_ramp.dsl_source is not None
     assert "def kernel_index_ramp(x):" in kernel_index_ramp.dsl_source
-
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    captured = {"calls": 0, "expr": None}
-
-    def wrapped_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        return original_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
 
     shape = (10, 10)
     x2 = blosc2.zeros(shape, dtype=np.float32)
     expr = blosc2.lazyudf(kernel_index_ramp, (x2,), dtype=np.float32)
     res = expr[:]
 
-    assert captured["calls"] == 0
     assert expr._native_execution_report["route"] == "menudet-lazyudf"
     np.testing.assert_array_equal(res, np.arange(100).reshape(shape))
     assert res.shape == shape
@@ -301,9 +290,14 @@ def test_kernel_no_inputs_with_explicit_shape():
     np.testing.assert_equal(res, expected)
 
 
-def test_dsl_kernel_with_no_inputs_sum_returns_zero_dimensional_array():
+def test_dsl_kernel_with_no_inputs_sum_returns_zero_dimensional_array(monkeypatch):
     shape = (10, 5)
     expr = blosc2.lazyudf(kernel_index_ramp_no_inputs, (), dtype=np.float32, shape=shape)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("A generated ramp reached a Python reduction loop")
+
+    monkeypatch.setattr(blosc2.LazyUDF, "__getitem__", forbidden)
     result = expr.sum()
 
     expected = np.arange(np.prod(shape), dtype=np.float32).reshape(shape).sum()
@@ -340,17 +334,7 @@ def test_kernel_index_float_cast_matches_ramp():
 
 
 @native_menudet
-def test_kernel_index_float_cast_fast_path(monkeypatch):
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    captured = {"calls": 0, "expr": None}
-
-    def wrapped_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        return original_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
-
+def test_kernel_index_float_cast_fast_path():
     shape = (16, 9)
     x2 = blosc2.zeros(shape, dtype=np.float32)
     expr = blosc2.lazyudf(kernel_index_ramp_float_cast, (x2,), dtype=np.float32)
@@ -358,7 +342,6 @@ def test_kernel_index_float_cast_fast_path(monkeypatch):
     expected = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
 
     np.testing.assert_allclose(res, expected, rtol=0.0, atol=0.0)
-    assert captured["calls"] == 0
     assert expr._native_execution_report["route"] == "menudet-lazyudf"
     # ...and it JIT-compiles rather than silently running on the interpreter.
     _expect_jit(
@@ -456,83 +439,41 @@ def test_dsl_kernel_accepts_scalar_param_per_call():
 
 
 @native_menudet
-def test_kernel_scalar_param_keeps_fast_path(monkeypatch):
-    import importlib
+def test_kernel_scalar_param_keeps_fast_path():
+    a, b, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    niter = 3
+    expr = blosc2.lazyudf(
+        kernel_loop_param,
+        (a2, b2, niter),
+        dtype=a2.dtype,
+    )
+    res = expr.compute(strict_miniexpr=False)
+    expected = kernel_loop_param.func(a, b, niter)
 
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
-
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    captured = {"calls": 0, "expr": None, "keys": None}
-
-    def wrapped_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        captured["keys"] = tuple(inputs.keys())
-        return original_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
-
-    try:
-        a, b, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        niter = 3
-        expr = blosc2.lazyudf(
-            kernel_loop_param,
-            (a2, b2, niter),
-            dtype=a2.dtype,
+    np.testing.assert_allclose(res[...], expected, rtol=1e-5, atol=1e-6)
+    assert expr._native_execution_report["route"] == "menudet-lazyudf"
+    # ...and the loop+scalar kernel JIT-compiles (the original G3 fallback shape).
+    _expect_jit(
+        blosc2.validate_dsl_jit(
+            kernel_loop_param, {"x": a2.dtype, "y": b2.dtype, "niter": niter}, a2.dtype, shape=(32, 32)
         )
-        res = expr.compute(strict_miniexpr=False)
-        expected = kernel_loop_param.func(a, b, niter)
-
-        np.testing.assert_allclose(res[...], expected, rtol=1e-5, atol=1e-6)
-        assert captured["calls"] == 0
-        assert expr._native_execution_report["route"] == "menudet-lazyudf"
-        # ...and the loop+scalar kernel JIT-compiles (the original G3 fallback shape).
-        _expect_jit(
-            blosc2.validate_dsl_jit(
-                kernel_loop_param, {"x": a2.dtype, "y": b2.dtype, "niter": niter}, a2.dtype, shape=(32, 32)
-            )
-        )
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    )
 
 
 @native_menudet
-def test_kernel_scalar_float_cast_inlined(monkeypatch):
-    import importlib
+def test_kernel_scalar_float_cast_inlined():
+    a, _, a2, _ = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    niter = 3
+    expr = blosc2.lazyudf(kernel_scalar_float_cast, (a2, niter), dtype=a2.dtype)
+    res = expr.compute()
+    expected = kernel_scalar_float_cast.func(a, niter)
 
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
-
-    original_set_pref_expr = blosc2.NDArray._set_pref_expr
-    captured = {"calls": 0, "expr": None, "keys": None}
-
-    def wrapped_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        captured["keys"] = tuple(inputs.keys())
-        return original_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped_set_pref_expr)
-
-    try:
-        a, _, a2, _ = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        niter = 3
-        expr = blosc2.lazyudf(kernel_scalar_float_cast, (a2, niter), dtype=a2.dtype)
-        res = expr.compute()
-        expected = kernel_scalar_float_cast.func(a, niter)
-
-        np.testing.assert_allclose(res[...], expected, rtol=1e-5, atol=1e-6)
-        assert captured["calls"] == 0
-        assert expr._native_execution_report["route"] == "menudet-lazyudf"
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    np.testing.assert_allclose(res[...], expected, rtol=1e-5, atol=1e-6)
+    assert expr._native_execution_report["route"] == "menudet-lazyudf"
 
 
 @native_menudet
-def test_kernel_scalar_only_via_fast_eval(monkeypatch):
+def test_kernel_scalar_only_uses_native_plan(monkeypatch):
     import importlib
 
     lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
@@ -562,34 +503,6 @@ def test_kernel_scalar_only_via_fast_eval(monkeypatch):
     assert captured["slices_calls"] == 0
     assert captured["operands"] is None
     np.testing.assert_equal(res[...], np.full(shape, 4, dtype=np.float32))
-
-
-@native_menudet
-def test_kernel_scalar_only_needs_no_dummy(monkeypatch):
-    """Portable scalar-only recipes need no dummy input or legacy compiler."""
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
-
-    captured = {"calls": 0, "expr": None, "keys": None}
-
-    def failing_set_pref_expr(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["calls"] += 1
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        captured["keys"] = tuple(inputs.keys())
-        raise ValueError("forced miniexpr failure for capture")
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", failing_set_pref_expr)
-
-    try:
-        shape = (8, 8)
-        expr = blosc2.lazyudf(kernel_scalar_only, (3,), dtype=np.float32, shape=shape)
-        np.testing.assert_array_equal(expr.compute()[:], np.full(shape, 4, dtype=np.float32))
-        assert captured["calls"] == 0
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
 
 
 def test_kernel_two_scalar_params_ramp():
@@ -709,10 +622,6 @@ print("ok")
 def test_kernel_failure_raises_strict_off(monkeypatch):
     import importlib
 
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
-
     def failing_export(*args, **kwargs):
         raise blosc2.MenudetError("forced miniexpr failure", status="invalid_source")
 
@@ -720,24 +629,17 @@ def test_kernel_failure_raises_strict_off(monkeypatch):
         importlib.import_module("blosc2.menudet_kernel"), "prepare_menudet_kernel", failing_export
     )
 
-    try:
-        _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
-        with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel"):
-            _ = expr.compute()
-        with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel"):
-            _ = expr.compute(strict_miniexpr=False)
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
+    with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel"):
+        _ = expr.compute()
+    with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel"):
+        _ = expr.compute(strict_miniexpr=False)
 
 
 @native_menudet
 def test_kernel_failure_includes_backend_error(monkeypatch):
     import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
 
     def failing_export(*args, **kwargs):
         raise blosc2.MenudetError("forced miniexpr backend failure details", status="invalid_source")
@@ -746,24 +648,17 @@ def test_kernel_failure_includes_backend_error(monkeypatch):
         importlib.import_module("blosc2.menudet_kernel"), "prepare_menudet_kernel", failing_export
     )
 
-    try:
-        _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
-        with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel") as excinfo:
-            _ = expr.compute()
-        msg = str(excinfo.value)
-        assert "forced miniexpr backend failure details" in msg
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
+    with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel") as excinfo:
+        _ = expr.compute()
+    msg = str(excinfo.value)
+    assert "forced miniexpr backend failure details" in msg
 
 
 @native_menudet
 def test_kernel_failure_prefers_validate_error(monkeypatch):
     import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
 
     def failing_export(*args, **kwargs):
         raise blosc2.MenudetError(
@@ -781,27 +676,21 @@ def test_kernel_failure_prefers_validate_error(monkeypatch):
     monkeypatch.setattr(
         importlib.import_module("blosc2.menudet_kernel"), "prepare_menudet_kernel", failing_export
     )
-    monkeypatch.setattr(lazyexpr_mod, "validate_dsl", fake_validate_dsl, raising=False)
+    monkeypatch.setattr(
+        importlib.import_module("blosc2.lazyexpr"), "validate_dsl", fake_validate_dsl, raising=False
+    )
 
-    try:
-        _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
-        with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel") as excinfo:
-            _ = expr.compute()
-        msg = str(excinfo.value)
-        assert "forced backend failure hidden by validate_dsl message" in msg
-        assert "synthetic validate_dsl diagnostics" not in msg
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype)
+    with pytest.raises(RuntimeError, match="Menudet compilation failed for DSL kernel") as excinfo:
+        _ = expr.compute()
+    msg = str(excinfo.value)
+    assert "forced backend failure hidden by validate_dsl message" in msg
+    assert "synthetic validate_dsl diagnostics" not in msg
 
 
 @native_menudet
 def test_lazyudf_jit_policy_forwarding(monkeypatch):
-    import importlib
-
-    lazyexpr_mod = importlib.import_module("blosc2.lazyexpr")
-    old_try_miniexpr = lazyexpr_mod.try_miniexpr
-    lazyexpr_mod.try_miniexpr = True
 
     original_from_recipe = blosc2.MenudetKernel.from_recipe
     seen = []
@@ -812,16 +701,13 @@ def test_lazyudf_jit_policy_forwarding(monkeypatch):
 
     monkeypatch.setattr(blosc2.MenudetKernel, "from_recipe", wrapped_from_recipe)
 
-    try:
-        _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
-        expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype, jit=False)
-        _ = expr.compute(strict_miniexpr=False)
-        assert seen[-1] is False
-        seen.clear()
-        _ = expr.compute(jit=True, strict_miniexpr=False)
-        assert seen[-1] is True
-    finally:
-        lazyexpr_mod.try_miniexpr = old_try_miniexpr
+    _, _, a2, b2 = _make_arrays(shape=(32, 32), chunks=(16, 16), blocks=(8, 8))
+    expr = blosc2.lazyudf(kernel_loop, (a2, b2), dtype=a2.dtype, jit=False)
+    _ = expr.compute(strict_miniexpr=False)
+    assert seen[-1] is False
+    seen.clear()
+    _ = expr.compute(jit=True, strict_miniexpr=False)
+    assert seen[-1] is True
 
 
 def test_jit_backend_pragma_wrapping_plain_expression():
@@ -1021,6 +907,29 @@ def test_dsl_save_input_names_match(tmp_path):
     assert restored.partitions == (2,)
     np.testing.assert_array_equal(restored[:], expected)
     np.testing.assert_array_equal(restored[1:7:2], expected[1:7:2])
+
+
+def test_dsl_rebinds_independent_grids_without_recompiling(monkeypatch):
+    monkeypatch.delenv("ME_DSL_FP_MODE", raising=False)
+    x = blosc2.asarray(np.arange(12, dtype="int64"), chunks=(5,), blocks=(3,))
+    y = blosc2.asarray(np.arange(12, dtype="int32"), chunks=(6,), blocks=(2,))
+    kernel = DSLKernel.from_source("def k(x, y):\n    return x + block_sum(y)\n")
+    lazy = blosc2.lazyudf(kernel, (x, y), dtype="int64", jit=False)
+    assert lazy.inputs[1] is y
+    starts = [0, 3, 5, 8, 10, 12]
+    sizes = np.diff(starts)
+    expected = x[:] + np.repeat(np.add.reduceat(y[:], starts[:-1]), sizes)
+    np.testing.assert_array_equal(lazy[:], expected)
+    prepared = lazy._dsl_specialization[1]
+    y[:] = y[:] + 10
+    expected += np.repeat(10 * sizes, sizes)
+    out = blosc2.empty((6,), dtype="int64", chunks=(4,), blocks=(2,))
+    assert lazy.compute(item=slice(None, None, -2), out=out) is out
+    np.testing.assert_array_equal(out[:], expected[::-2])
+    assert lazy._dsl_specialization[1] is prepared
+    monkeypatch.setenv("ME_DSL_FP_MODE", "strict")
+    np.testing.assert_array_equal(lazy[:], expected)
+    assert lazy._dsl_specialization[1] is not prepared
 
 
 def test_dsl_save_dictstore_operands(tmp_path):
@@ -1226,7 +1135,7 @@ def test_dsl_kernel_reassigning_input_param_rejected():
 
 
 @native_menudet
-def test_dsl_kernel_variable_named_out_compiles(monkeypatch):
+def test_dsl_kernel_variable_named_out_compiles():
     # G3: 'out' collides with the codegen output pointer -> used to silently fall
     # back to the interpreter.  miniexpr now namespaces its codegen identifiers
     # under "__me", so a kernel variable named 'out' is passed through verbatim
@@ -1251,21 +1160,11 @@ def test_dsl_kernel_variable_named_out_compiles(monkeypatch):
     assert any(line.strip().startswith("out =") for line in k.dsl_source.splitlines())
     assert "out_" not in k.dsl_source
 
-    captured = {"expr": None}
-    original = blosc2.NDArray._set_pref_expr
-
-    def wrapped(self, expression, inputs, fp_accuracy, aux_reduc=None, jit=None):
-        captured["expr"] = expression.decode("utf-8") if isinstance(expression, bytes) else expression
-        return original(self, expression, inputs, fp_accuracy, aux_reduc, jit=jit)
-
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", wrapped)
-
     a = np.linspace(-1, 1, 64, dtype=np.float64).reshape(8, 8)
     a2 = blosc2.asarray(a, chunks=(4, 4), blocks=(2, 2))
     res = blosc2.lazyudf(k, (a2, a2, 32), dtype=np.float64, jit=True)[:]
 
     # Portable code generation handles the reserved local without legacy compilation.
-    assert captured["expr"] is None
     expected = blosc2.lazyudf(k, (a2, a2, 32), dtype=np.float64, jit=False)[:]
     np.testing.assert_allclose(res, expected)
 
