@@ -29,6 +29,15 @@ def test_text_predicates_supply_native_tiles(native_graph_runtime, kind):
     np.testing.assert_array_equal((text == key).compute()[:], a == key)
 
 
+def test_slice_larger_chunk_than_reader_cache(native_graph_runtime):
+    shape = (9 * 1024**2,)  # One 72 MiB chunk exceeds the 64 MiB cache.
+    block = 16384
+    x = blosc2.zeros(shape, chunks=shape, blocks=(block,), dtype="float64")
+    expr = blosc2.sin(x)
+    np.testing.assert_array_equal(expr[block + 1 : block - 4 : -1], np.zeros(5))
+    assert tuple(expr._native_execution_report["source_chunk_decodes"].values()) == (2,)
+
+
 def test_map_rounding_and_signed_scalar(native_graph_runtime):
     values = np.linspace(-4.5, 6.5, 3075).reshape(3, -1)
     z = (values + 2.5j).astype("c8")
