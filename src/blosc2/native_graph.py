@@ -1877,6 +1877,7 @@ def _external_reader(value):
     from .remote_parquet import _ParquetColumn
 
     return type(value) in (
+        blosc2.C2Array,
         blosc2.RemoteArray,
         blosc2.SimpleProxy,
         blosc2.Proxy,

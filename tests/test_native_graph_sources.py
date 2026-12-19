@@ -292,6 +292,29 @@ def test_native_compressed_readers_acquire_gil_for_postfilters(monkeypatch, para
         blosc2.set_nthreads(previous)
 
 
+def test_c2array_bounded_slices(monkeypatch):
+    values = np.arange(128.0).reshape(2, 64)
+    meta = {
+        "shape": values.shape,
+        "chunks": (1, 16),
+        "blocks": (1, 4),
+        "dtype": values.dtype.str,
+        "schunk": {"cparams": {"typesize": values.itemsize}},
+    }
+    remote = blosc2.C2Array("@public/test.b2nd", _meta=meta)
+
+    def fetch(self, key):
+        assert all(isinstance(part, slice) and part.step is None for part in key)
+        assert values[key].size <= 8
+        return values[key]
+
+    monkeypatch.setattr(blosc2.C2Array, "__getitem__", fetch)
+    column = np.arange(2.0)[:, None]
+    expr = remote + column
+    np.testing.assert_array_equal(expr[:, ::-63], (values + column)[:, ::-63])
+    np.testing.assert_array_equal(expr[:, 1:5], (values + column)[:, 1:5])
+
+
 def test_native_span_unaligned_block_sized_requests():
     from blosc2.storage_readers import ReaderState, StorageReader
 

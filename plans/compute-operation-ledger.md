@@ -3,7 +3,7 @@
 ## Python next and C compute-migration
 
 The current work starts from Python `e289f952`, C `e4430485` and MiniExpr
-`fee26debc`. The Python build pins C-Blosc2 `20a9392f` for execution
+`fee26debc`. The Python build pins C-Blosc2 `6dd09235` for execution
 API version 2. Both consumers pin MiniExpr `3194e1d0`. The sections below
 this update describe earlier checkpoints.
 

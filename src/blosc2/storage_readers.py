@@ -1,5 +1,7 @@
 """Bounded adapters for the native Menudet array storage-reader ABI."""
 
+import math
+
 import numpy as np
 
 
@@ -16,6 +18,33 @@ def storage_reader_eligible(kernel):
     if hasattr(kernel, "graph_partitionable"):
         return kernel.graph_partitionable and kernel.inferred_dtype == kernel.output_dtype
     return getattr(kernel, "native_partitionable", None) is True
+
+
+def _read_remote(value, indices, tile_items):
+    import blosc2
+
+    shape = value.shape
+    if len(shape) == 1 and indices.size and np.all(np.diff(indices) == 1):
+        return value[int(indices[0]) : int(indices[-1]) + 1]
+    if type(value) is not blosc2.C2Array:
+        return value[np.unravel_index(indices, shape)]
+    if not indices.size:
+        return np.empty(0, dtype=value.dtype)
+    if not shape:
+        return np.repeat(value[()], indices.size)
+
+    # Caterva2 servers without point gathers need step-one slices.
+    coords = np.unravel_index(indices, shape)
+    box = tuple(slice(int(axis.min()), int(axis.max()) + 1) for axis in coords)
+    extent = tuple(part.stop - part.start for part in box)
+    # A short span crossing a row boundary can be much wider than the tile.
+    if math.prod(extent) > tile_items:
+        mid = indices.size // 2
+        left = _read_remote(value, indices[:mid], tile_items)
+        right = _read_remote(value, indices[mid:], tile_items)
+        return np.concatenate((left, right))
+    tile = np.asarray(value[box]).reshape(extent)
+    return tile[tuple(axis - part.start for axis, part in zip(coords, box, strict=True))]
 
 
 class StorageReader:
@@ -60,10 +89,8 @@ class StorageReader:
                         mapped += coordinate * stride
                     stride *= extent
             indices = mapped
-        if type(self.value) in (blosc2.RemoteArray, blosc2.SimpleProxy):
-            if self.value.ndim == 1 and indices.size and np.all(np.diff(indices) == 1):
-                return self.value[int(indices[0]) : int(indices[-1]) + 1]
-            return self.value[np.unravel_index(indices, self.value.shape)]
+        if type(self.value) in (blosc2.C2Array, blosc2.RemoteArray, blosc2.SimpleProxy):
+            return _read_remote(self.value, indices, indices.size)
         if type(self.value) is blosc2.NDArray:
             if self.value.ndim == 0:
                 return np.repeat(np.asarray(self.value[()]).reshape(1), indices.size)
