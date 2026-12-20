@@ -56,8 +56,8 @@ Both functions accept the same keyword-only parameters:
       - Meaning
     * - ``jit``
       - ``None``
-      - Existing best-effort JIT policy; ``True`` also requests eligible plain
-        expression auto-lifting. ``False`` disables JIT.
+      - Automatic mode tries direct SIMD for eligible expressions.
+        ``True`` also allows compiler fallback. ``False`` disables JIT.
     * - ``jit_backend``
       - ``None``
       - ``"tcc"``, ``"cc"``, or ``"js"``. JavaScript is WebAssembly/Pyodide-only.
@@ -199,33 +199,25 @@ settings tune execution rather than array storage; they are not options to
 For portable Menudet lazy results, select execution policy when preparing the
 kernel instead; their ``compute()`` options are storage/materialization options.
 
-Automatic policy uses miniexpr's validated structural classification: a single
-``return <expression>`` defaults to interpretation, while programs with multiple
-statements, assignments, branches or loops prefer JIT. Physical source line count
-does not determine the classification. Explicit ``jit`` settings take priority,
-and a source compiler pragma can opt a kernel into JIT in automatic mode.
-The policy is selected before compilation.
-This is a conservative structural heuristic, not a profitability guarantee;
-explicit overrides remain useful for unusual or repeatedly executed workloads.
+Automatic execution
+^^^^^^^^^^^^^^^^^^^
 
-This applies consistently to eligible string expressions, graph-generated maps
-and Menudet artifacts. ``evaluate()`` accepts ``math_backend=`` per call but not
-the JIT keywords; use ``blosc2.jit_options(jit=True)`` or
-``blosc2.set_jit_options(jit=True)`` to opt into JIT. Native metadata is exposed as
-``MenudetKernel.execution_kind``. Older native runtimes report ``"unknown"`` and
-retain their existing native default behavior.
+MiniExpr classifies the parsed Menudet kernel by its statements. A single
+``return <expression>`` can use a direct SIMD kernel on supported Arm64 and
+x86-64 CPUs. This works even without TinyCC. If the expression, math policy
+or CPU is unsuitable, MiniExpr interprets the expression without starting a
+C compiler. Multi-statement programs and explicit source compiler pragmas
+still request JIT compilation.
 
-Scalar miniexpr reductions currently use the native interpreter, even when JIT
-is requested. Elementwise Menudet returns (including automatically lifted expressions)
-write a block of values and cannot safely target a single reduction accumulator.
-Other execution options still apply, and non-scalar reduction paths retain their
-usual evaluation policies.
+This policy applies to Menudet artifacts, graph-generated maps and eligible
+string expressions. ``MenudetKernel.execution_kind`` reports the classification.
+``MenudetKernel.has_jit`` reports whether a compiled kernel was prepared.
+Use ``ME_DSL_JIT_SIMD_FUSED=0`` to disable direct fusion for new preparations.
 
 ``jit=None`` (default)
-    Select automatic structural policy: interpret single-return expressions and
-    prefer JIT for multi-statement programs. An explicit source compiler pragma
-    requests compilation even for a single-return expression. Ordinary Python
-    callback UDFs are not compiled by TCC/CC through this option.
+    Use automatic selection. For example, ``blosc2.evaluate("x + (y - 1)")``
+    can generate vector instructions directly. Ordinary Python callback UDFs
+    run in Python.
 
 ``jit=True``
     Prefer JIT for eligible computations. Plain expressions can be automatically

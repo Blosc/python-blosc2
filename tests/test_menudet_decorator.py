@@ -129,15 +129,24 @@ def test_interpretation_and_python_never_called(native_graph_runtime, monkeypatc
     assert not k.specialize(x).has_jit
 
 
-def test_default_expression_interpretation(native_graph_runtime):
+def test_automatic_expression_specialization(native_graph_runtime, monkeypatch):
+    for name in ("ME_DSL_JIT", "BLOSC_ME_JIT", "ME_DSL_JIT_SIMD_FUSED"):
+        monkeypatch.delenv(name, raising=False)
+
     @blosc2.menudet
     def k(x):
         return x + 1
 
     assert k._jit is None
     x = np.arange(4.0)
-    assert k.specialize(x).execution_kind == "expression"
-    assert not k.specialize(x).has_jit
+    automatic = k.specialize(x)
+    assert automatic.execution_kind == "expression"
+    assert automatic.has_jit == blosc2.MenudetKernel.from_json(automatic.to_json()).has_jit
+    np.testing.assert_array_equal(k(x)[:], x + 1)
+    monkeypatch.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
+    fallback = k.specialize(x)
+    assert fallback is not automatic
+    assert not fallback.has_jit
     np.testing.assert_array_equal(k(x)[:], x + 1)
 
 
@@ -177,6 +186,7 @@ def test_automatic_specialization_environment_override(native_graph_runtime, mon
 
     monkeypatch.delenv("ME_DSL_JIT", raising=False)
     monkeypatch.delenv("BLOSC_ME_JIT", raising=False)
+    monkeypatch.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
     x = np.arange(7.0)
     interpreted = expression.specialize(x)
     assert not interpreted.has_jit

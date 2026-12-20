@@ -42,7 +42,7 @@ def test_m8_math_environment_precedence(monkeypatch):
 def test_m8_native_auto_policy(monkeypatch):
     from blosc2.typed_graph import typed_graph_policy
 
-    for name in ("BLOSC_ME_JIT", "ME_DSL_JIT", "ME_DSL_JIT_COMPILER"):
+    for name in ("BLOSC_ME_JIT", "ME_DSL_JIT", "ME_DSL_JIT_COMPILER", "ME_DSL_JIT_SIMD_FUSED"):
         monkeypatch.delenv(name, raising=False)
     with blosc2.compute_options(jit=None, math_backend="system"):
         assert typed_graph_policy(None, False)[1] == 3
@@ -50,7 +50,15 @@ def test_m8_native_auto_policy(monkeypatch):
         assert typed_graph_policy(True, False)[1] == 1
         assert typed_graph_policy(None, True)[1] == 2
         plan = NativeGraph.from_expression("x + 1", {"x": "float64"})
-        assert not plan.info()["has_jit"]  # Native expression-only AUTO heuristic.
+        x = np.arange(17.0)
+        values, report = plan.evaluate({"x": x}, return_report=True)
+        np.testing.assert_array_equal(values, x + 1)
+        assert bool(report["jit_stages"]) == plan.has_jit
+        monkeypatch.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
+        assert not NativeGraph.from_expression("x + 1", {"x": "float64"}).has_jit
+        monkeypatch.delenv("ME_DSL_JIT_SIMD_FUSED")
+        monkeypatch.setenv("ME_DSL_JIT", "0")
+        assert not NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True).has_jit
 
 
 @requires_jit

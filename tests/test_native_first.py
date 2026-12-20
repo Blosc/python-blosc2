@@ -301,14 +301,9 @@ def test_native_first_jit_request(native_first_runtime):
 
 
 def test_native_first_unavailable_jit_uses_interpreter(native_graph_runtime, monkeypatch):
-    import blosc2.native_graph as native
-
-    original = native.lower_native_graph
-
-    def interpreted(expr, **kwargs):
-        return original(expr, jit=False)
-
-    monkeypatch.setattr(native, "lower_native_graph", interpreted)
+    monkeypatch.delenv("ME_DSL_JIT", raising=False)
+    monkeypatch.delenv("BLOSC_ME_JIT", raising=False)
+    monkeypatch.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
     expr = blosc2.lazyexpr("x + 1", {"x": np.arange(4.0)})
     np.testing.assert_array_equal(expr[:], np.arange(4.0) + 1)
     assert expr._native_execution_report["backend"] == "menudet-interpreter"

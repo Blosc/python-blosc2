@@ -63,9 +63,8 @@ def test_block_mean_dtype_and_participation(version, dtype):
 
 
 def assert_execution_mode(kernel, jit):
-    # Menudet 0.1 beta may accelerate eligible kernels when explicitly requested.
     assert kernel.schema_version == "0.1"
-    if not jit:
+    if jit is False:
         assert not kernel.has_jit
 
 

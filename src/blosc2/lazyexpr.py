@@ -5231,12 +5231,10 @@ def evaluate(
     on eligible resident maps use the option-aware Menudet compiler without
     routing through general chunk execution.
 
-    Eligible expressions default to native interpretation through the shared
-    native structural policy (single-return expression versus program), also used
-    by Menudet kernels and graph-generated maps. Explicit JIT settings from
-    :func:`blosc2.set_jit_options`, :func:`blosc2.jit_options` or ``ME_DSL_JIT``
-    retain their existing precedence. For example, use
-    ``with blosc2.jit_options(jit=True):`` to opt into best-effort JIT execution.
+    Automatic mode tries direct SIMD for eligible Menudet expressions and
+    otherwise uses the native interpreter. Use ``jit=False`` to interpret or
+    ``jit=True`` to also try a compiler when direct SIMD is unavailable.
+    See :ref:`JITOptions` for backend selection and environment overrides.
 
     Parameters
     ----------

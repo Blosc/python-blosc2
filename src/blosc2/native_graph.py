@@ -3796,27 +3796,12 @@ def _graph_configuration(jit):
     import blosc2
 
     options = blosc2.jit_config.execution_options()
-    policy = tuple((name, options[name]) for name in ("math_backend", "fp_accuracy", "jit_backend")) + tuple(
-        (key, os.environ.get(key)) for key in ("ME_SIMD_MATH_BACKEND", "ME_DSL_FP_MODE")
-    )
+    policy = tuple((name, options[name]) for name in ("math_backend", "fp_accuracy", "jit_backend"))
     if jit is False:
-        return policy
-    return (
-        policy
-        + blosc2.jit_config.compiler_options_key(options)
-        + tuple(
-            (key, os.environ.get(key))
-            for key in (
-                "ME_DSL_JIT_COMPILER",
-                "CC",
-                "CFLAGS",
-                "ME_DSL_JIT_TCC_OPTIONS",
-                "ME_DSL_JIT_CACHE_DIR",
-                "ME_DSL_JIT",
-                "ME_DSL_JIT_LIBTCC_PATH",
-            )
+        return policy + tuple(
+            (key, os.environ.get(key)) for key in ("ME_SIMD_MATH_BACKEND", "ME_DSL_FP_MODE")
         )
-    )
+    return policy + blosc2.jit_config.compiler_options_key(options)
 
 
 def evaluate_graph_sources(plan, inputs, *, tile_items=65536, raise_mask=0, out=None):

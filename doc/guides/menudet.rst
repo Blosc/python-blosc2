@@ -76,11 +76,10 @@ route when NumPy-style eager evaluation or pandas integration is desired:
     doubled = blosc2.jit(lambda column: column * 2)
     eager = frame.apply(doubled, engine=blosc2.jit)  # One eager NumPy result per column.
 
-Execution policy is independent of the authoring decorator. Without an explicit
-or environment override, this single-return expression is interpreted by default;
-use ``@menudet(jit=True)`` or a ``blosc2.jit_options(jit=True)`` context to prefer
-JIT, and ``require_jit=True`` to require it. Interpretation is still native
-Menudet execution, not evaluation of the Python body.
+By default, MiniExpr tries to generate SIMD instructions directly for an eligible
+single-return expression and falls back to native interpretation. Use
+``@menudet(jit=False)`` to interpret, ``jit=True`` to also try a compiler, or
+``require_jit=True`` to require compiled execution.
 
 Menudet kernels vs. LazyExpr execution plans
 --------------------------------------------

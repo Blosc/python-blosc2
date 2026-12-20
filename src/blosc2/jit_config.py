@@ -36,9 +36,35 @@ _execution = contextvars.ContextVar("blosc2_jit_execution", default=None)
 _COMPILER_OPTIONS = ("compiler", "cflags", "cache_dir", "trace", "compiler_output")
 
 
+def specialization_environment():
+    """Environment overrides that can change compiled code or execution policy."""
+    return tuple(
+        (name, os.environ.get(name))
+        for name in (
+            "ME_DSL_JIT",
+            "BLOSC_ME_JIT",
+            "ME_DSL_JIT_COMPILER",
+            "ME_SIMD_MATH_BACKEND",
+            "ME_DSL_FP_MODE",
+            "CC",
+            "CFLAGS",
+            "ME_DSL_JIT_TCC_OPTIONS",
+            "ME_DSL_JIT_LIBTCC_PATH",
+            "ME_DSL_JIT_CACHE_DIR",
+            "ME_DSL_JIT_SIMD_FUSED",
+            "ME_DSL_JIT_AVX2_FUSED",
+            "ME_DSL_JIT_AVX512_FUSED",
+            "ME_DSL_JIT_NEON_FUSED",
+            "ME_DSL_JIT_LOOP_FUSED",
+            "ME_DSL_JIT_MATH_FUSED",
+            "ME_DSL_JIT_REDUCE_FUSED",
+        )
+    )
+
+
 def compiler_options_key(policy):
-    """Task-local compiler inputs that distinguish prepared JIT kernels."""
-    return tuple(policy[k] for k in _COMPILER_OPTIONS)
+    """Cache identity for prepared kernels, including native SIMD selection."""
+    return tuple(policy[k] for k in _COMPILER_OPTIONS) + specialization_environment()
 
 
 def _validate_string(name, value):

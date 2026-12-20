@@ -82,12 +82,10 @@ by prepared evaluators. Division follows NumPy semantics (use ``//`` for floor
 division), validation follows the safe/full expression policy, and preparation
 caches are managed automatically.
 
-Eligible ``evaluate()`` expressions default to native interpretation, as do
-``prepare_evaluate()`` and ``re_evaluate()``. This follows the shared native
-automatic policy, not an evaluator-specific override: single-return expressions
-are interpreted and multi-statement Menudet programs prefer JIT. Explicit
-global/context JIT settings and the ``ME_DSL_JIT`` environment
-override retain their existing precedence. To opt in for one call::
+``evaluate()``, ``prepare_evaluate()`` and ``re_evaluate()`` share the Menudet
+automatic policy. Eligible single-return expressions use direct SIMD when
+available and otherwise run through the native interpreter. To also try a
+compiler for one call::
 
     result = blosc2.evaluate("x + y * 2", local_dict={"x": x, "y": y}, jit=True)
 

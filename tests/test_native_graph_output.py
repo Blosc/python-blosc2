@@ -129,7 +129,8 @@ def test_public_native_sources_preserve_strided_output():
     assert result is output
     np.testing.assert_array_equal(result, x + 1)
     assert report["maximum_reader_items"] <= 7
-    assert report["interpreter_stages"] == 1
+    assert report["jit_stages"] == int(plan.has_jit)
+    assert report["interpreter_stages"] == int(not plan.has_jit)
 
 
 @pytest.mark.parametrize("layout", ["C", "F", "reverse", "stepped"])

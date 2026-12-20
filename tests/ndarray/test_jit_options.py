@@ -500,7 +500,8 @@ def test_evaluation_time_and_udf_policy(capfd, native_graph_runtime):
     udf = blosc2.lazyudf(kernel, (arr,), dtype=arr.dtype, jit=False)
     with blosc2.jit_options(jit=True, jit_backend="tcc", trace=True):
         np.testing.assert_array_equal(expr.compute()[:], np.arange(32) + 1)
-        assert "jit runtime built:" in capfd.readouterr().err
+        assert "request=1" in capfd.readouterr().err
+        assert expr._native_execution_report["jit_calls"] > 0
         np.testing.assert_array_equal(udf[:], np.arange(32) * 2 + 1)
         assert "request=2" in capfd.readouterr().err
     assert blosc2.get_jit_options()["trace"] is False

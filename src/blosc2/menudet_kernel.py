@@ -447,7 +447,13 @@ def _prepare_menudet_kernel(
     from . import jit_config
 
     # Compare resolved captures and policy, never retain bound array objects.
-    key = recipe, inputs, jit, jit_config.configured_execution_options(), specialization_environment()
+    key = (
+        recipe,
+        inputs,
+        jit,
+        jit_config.configured_execution_options(),
+        jit_config.specialization_environment(),
+    )
     cached = getattr(_cache_owner, "_dsl_specialization", None)
     if cached is not None and cached[0] == key:
         return cached[1]
@@ -484,24 +490,6 @@ _EXECUTION_FIELDS = {
     "ulp": "sleef_accuracy",
 }
 _EXECUTION_OPTIONS = {"math": "math_backend", "compiler": "jit_backend"}
-
-
-def specialization_environment():
-    """Environment overrides that can change compiled code or execution policy."""
-    return tuple(
-        (name, os.environ.get(name))
-        for name in (
-            "ME_DSL_JIT",
-            "BLOSC_ME_JIT",
-            "ME_DSL_JIT_COMPILER",
-            "ME_SIMD_MATH_BACKEND",
-            "ME_DSL_FP_MODE",
-            "CC",
-            "CFLAGS",
-            "ME_DSL_JIT_TCC_OPTIONS",
-            "ME_DSL_JIT_LIBTCC_PATH",
-        )
-    )
 
 
 def menudet_execution_environment():
