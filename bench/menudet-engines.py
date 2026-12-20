@@ -14,7 +14,8 @@ output allocation are timed, and no result buffer is reused. The evaluate column
 always returns NumPy output for elementwise expressions, as do NumPy, numexpr
 and LazyExpr-NumPy. LazyExpr always returns Blosc2 output. Menudet returns Blosc2
 output for Blosc2 inputs and NumPy output for NumPy inputs. ``--codec`` and
-``--clevel`` configure compressed inputs and outputs (defaults: blosclz, 5; filters: SHUFFLE then BYTEDELTA).
+``--clevel`` configure compressed inputs and outputs (defaults: blosclz, 5).
+Blizz selects its own filters. Other codecs use SHUFFLE then BYTEDELTA.
 Blosc2 outputs use the input chunk/block layout for Blosc2 inputs.
 Engines with unsupported dtypes or different numerical results are reported as N/A.
 Floating-point arrays use rtol=atol=4*eps of the reference's real dtype;
@@ -43,6 +44,7 @@ Usage::
     python bench/menudet-engines.py --jit cc
     python bench/menudet-engines.py --math-backend accelerate
     python bench/menudet-engines.py --dtype int16 --codec lz4 --clevel 3
+    python bench/menudet-engines.py --operands blosc2 --codec blizz
     python bench/menudet-engines.py --dtype int64 --jit cc --allocation-control
     python bench/menudet-engines.py --expr "x * y + z"
 
@@ -146,9 +148,8 @@ def menudet_author(expression, reduc=None):
 
 
 def benchmark_cparams(codec=blosc2.Codec.BLOSCLZ, clevel=5):
-    return blosc2.CParams(
-        codec=codec, clevel=clevel, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA]
-    )
+    filters = [] if codec == blosc2.Codec.BLIZZ else [blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA]
+    return blosc2.CParams(codec=codec, clevel=clevel, filters=filters)
 
 
 def build_operands(size, kind, dtype="float64", cparams=None, expression=EXPRESSION):
@@ -574,7 +575,8 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
         f"blosc2 {blosc2.__version__} | numpy {np.__version__} | numexpr {ne.__version__}"
         f" | dtype {args.dtype} | threads {args.threads} | samples {args.samples}"
     )
-    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel} | SHUFFLE then BYTEDELTA")
+    filters = " then ".join(f.name for f in cparams.filters) or "internal filters"
+    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel} | {filters}")
     print(f"Miniexpr JIT backend request: {os.environ.get('ME_DSL_JIT_COMPILER', 'runtime default')}")
     print(f"Miniexpr math backend request: {args.math_backend or 'runtime default'}")
     print()

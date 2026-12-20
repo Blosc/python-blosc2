@@ -24,6 +24,18 @@ def test_cold_selected_engine_results(engine_benchmark, reduc):
         np.testing.assert_array_equal(result, expected)
 
 
+def test_blizz_inputs_and_results(engine_benchmark):
+    params = engine_benchmark["benchmark_cparams"](blosc2.Codec.BLIZZ)
+    inputs, expected = engine_benchmark["build_operands"](4097, "blosc2", cparams=params)
+    engines = engine_benchmark["make_engines"](inputs, "blosc2", cparams=params)
+    results = engines["LazyExpr"](), engines["Menudet"]()
+    for array in (*inputs.values(), *results):
+        assert array.schunk.cparams.codec == blosc2.Codec.BLIZZ
+        assert not any(f.value for f in array.schunk.cparams.filters)
+    for result in results:
+        np.testing.assert_array_equal(result[:], expected)
+
+
 def test_cold_samples_rebuild_after_qualification(engine_benchmark):
     created = []
     previous = os.environ.get("ME_DSL_JIT_CACHE_DIR")
