@@ -1,6 +1,9 @@
 /* Private staged bridge. No adapter or serialization is involved. */
 #ifndef B2_EXEC_STAGES_BRIDGE_H
 #define B2_EXEC_STAGES_BRIDGE_H
+#ifndef B2ND_EXEC_STAGED_WORKERS_API
+#define B2ND_EXEC_STAGED_WORKERS_API 0
+#endif
 typedef struct {
     size_t stage;
     uint32_t node;
@@ -13,7 +16,7 @@ typedef struct {
     b2_exec_callback_report stages[32];
     size_t entered_stages, intermediate_bytes, live_intermediate_bytes;
     size_t failed_stage, failed_node;
-    b2_exec_report total;
+    b2_exec_storage_report total;
 } b2_st_report;
 
 static int b2_st_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
@@ -203,7 +206,7 @@ static void b2_st_fill_report(b2_st_report *report, const b2nd_exec_report_t *pu
     memset(report, 0, sizeof(*report));
     report->failed_stage = pub->failed_stage;
     report->failed_node = pub->failed_node;
-    b2_exec_fill_report(&report->total, pub);
+    b2_exec_fill_storage_report(&report->total, pub);
     if (pub->entered_stages > 0) {
         size_t lim = pub->entered_stages <= B2ND_EXEC_MAX_STAGES
             ? pub->entered_stages : B2ND_EXEC_MAX_STAGES;
@@ -219,13 +222,17 @@ static void b2_st_fill_report(b2_st_report *report, const b2nd_exec_report_t *pu
     }
 }
 
-static int b2_st_execute_common(const void *schedule, const b2_exec_source *sources,
-                                const b2_exec_view *views, size_t ninputs,
-                                const b2nd_output_t *out_op, unsigned raise_mask,
-                                size_t gather, b2_st_report *report, me_error *error) {
+static int b2_st_execute_into(const void *schedule, const void *const *arrays,
+                              const b2_exec_source *sources, const b2_exec_view *views, size_t ninputs,
+                              const b2_exec_output_view *output, unsigned raise_mask, size_t decode,
+                              size_t gather, size_t workers, int has_budget, size_t budget,
+                              b2_st_report *report, me_error *error) {
+    if (!output) return ME_ERR_INVALID_ARG;
+    b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
+    b2_exec_init_view_output(output, 0, 0, &out_op);
     b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
     b2_exec_cb_wrap wraps[B2ND_EXEC_MAX_INPUTS];
-    int prep = b2_exec_fill_operands(NULL, views, sources, ninputs, ops, wraps);
+    int prep = b2_exec_fill_operands(arrays, views, sources, ninputs, ops, wraps);
     if (prep != ME_SUCCESS) {
         return prep;
     }
@@ -233,44 +240,19 @@ static int b2_st_execute_common(const void *schedule, const b2_exec_source *sour
     for (size_t s = 0; s < B2ND_EXEC_MAX_STAGES; s++) {
         stage_reps[s] = (b2nd_stage_report_t)B2ND_STAGE_REPORT_INITIALIZER;
     }
-    b2nd_run_options_t ropts = b2_exec_make_run_options(raise_mask, 0, gather, 0, 1, 0, 0);
+    b2nd_run_options_t ropts = b2_exec_make_run_options(
+        raise_mask, decode, gather, 0, workers, has_budget, budget);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     pub_rep.stage_reports = stage_reps;
     pub_rep.stage_reports_cap = B2ND_EXEC_MAX_STAGES;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
-        (const b2nd_schedule_t *)schedule, ninputs ? ops : NULL, ninputs, out_op,
+        (const b2nd_schedule_t *)schedule, ninputs ? ops : NULL, ninputs, &out_op,
         &ropts, &pub_rep, &pub_err);
     if (st != B2ND_EXEC_SUCCESS) {
         b2_exec_copy_error(error, &pub_err);
     }
     b2_st_fill_report(report, &pub_rep, stage_reps, (int)st);
     return (int)st;
-}
-
-static int b2_st_execute(const void *schedule, const b2_exec_source *sources,
-                         const b2_exec_view *views, size_t ninputs,
-                         void *output, size_t capacity, unsigned raise_mask,
-                         size_t gather, b2_st_report *report, me_error *error) {
-    b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    int prep = b2_exec_init_buffer_output(schedule, output, capacity, &out_op);
-    if (prep != ME_SUCCESS) {
-        return prep;
-    }
-    return b2_st_execute_common(schedule, sources, views, ninputs, &out_op,
-                                raise_mask, gather, report, error);
-}
-
-static int b2_st_execute_into(const void *schedule, const b2_exec_source *sources,
-                              const b2_exec_view *views, size_t ninputs,
-                              const b2_exec_output_view *output, unsigned raise_mask,
-                              size_t gather, b2_st_report *report, me_error *error) {
-    if (!output) {
-        return ME_ERR_INVALID_ARG;
-    }
-    b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    b2_exec_init_view_output(output, 0, 0, &out_op);
-    return b2_st_execute_common(schedule, sources, views, ninputs, &out_op,
-                                raise_mask, gather, report, error);
 }
 #endif

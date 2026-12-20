@@ -10,7 +10,11 @@ import pytest
 import blosc2
 from blosc2.graph_plan import NativeGraph
 from blosc2.typed_exec import lower_typed_graph, prepare_typed_plan
-from conftest import requires_fp_observation, requires_parallel_threads
+from conftest import admitted_tasks, check_tasks, requires_fp_observation, requires_parallel_threads
+
+requires_staged_workers = pytest.mark.skipif(
+    not blosc2.blosc2_ext._staged_workers, reason="C-Blosc2 lacks native staged workers"
+)
 
 
 @pytest.mark.parametrize(
@@ -100,6 +104,8 @@ def test_general_source_stage_preflight_and_no_replay():
         "sum(x, axis=0) + max(x, axis=0)", {"x": "float64"}, jit=False, _executor="c-blosc2"
     )
     schedule = graph.specialize({"x": (source.dtype, source.shape)}, tile_items=2)
+    with pytest.raises(ValueError, match="workers=1"):
+        schedule.execute_sources({"x": source}, workers=2)
     with pytest.raises(blosc2.MenudetError, match="budget"):
         schedule.execute_sources({"x": source}, max_gather_bytes=0)
     assert source.calls == 0
@@ -131,6 +137,103 @@ def test_compressed_stages_without_materialization(monkeypatch):
         graph.evaluate_sources({"x": array}, out=array)
     schedule = graph.specialize({"x": (array.dtype, array.shape)})
     assert not schedule.admit_array_output({"x": array}, array)
+
+
+@requires_staged_workers
+@pytest.mark.parametrize("stored", [False, True])
+def test_staged_lazy_workers(stored):
+    x = np.linspace(0.5, 1.3, 300_003)
+    values = (
+        blosc2.asarray(x, chunks=(100_000,), blocks=(4096,), cparams={"codec": blosc2.Codec.BLIZZ})
+        if stored
+        else x
+    )
+    expr = blosc2.lazyexpr("(x - mean(x)) / std(x)", {"x": values})
+    old = blosc2.set_nthreads(2)
+    try:
+        result = expr.compute(_getitem=True)
+    finally:
+        blosc2.set_nthreads(old)
+    np.testing.assert_allclose(result, (x - x.mean()) / x.std(), atol=1e-12, rtol=1e-12)
+    report = expr._native_execution_report
+    assert report["entered_stages"] == 3
+    check_tasks(report, 2)
+    assert report["intermediate_bytes"] == 16
+    assert report["input_materialization_bytes"] == report["live_intermediate_bytes"] == 0
+    assert bool(report["decodes"]) == stored
+
+
+@requires_staged_workers
+def test_staged_mixed_preflight_and_strided_output(tmp_path):
+    x = np.arange(1, 4098, dtype=np.float64)
+    path = tmp_path / "source.b2nd"
+    y = blosc2.asarray(x[::-1], chunks=(256,), blocks=(64,), urlpath=path, mode="w")
+    graph = NativeGraph.from_expression("y / max(x)", {"x": x.dtype, "y": y.dtype})
+    inputs = {"x": x, "y": y}
+    backing = np.full(2 * x.size, -1.0)
+    out = backing[::-2]
+    for limits in ({"max_decode_bytes": 2047}, {"max_worker_scratch": 0}):
+        with pytest.raises(blosc2.MenudetError, match="budget") as exc:
+            graph.evaluate_sources(inputs, workers=4, tile_items=128, out=out, **limits)
+        assert exc.value.stage == 1
+        assert np.all(backing == -1)
+    result, report = graph.evaluate_sources(
+        inputs, workers=4, tile_items=128, out=out, max_decode_bytes=8192, return_report=True
+    )
+    assert result is out
+    assert report["tasks"] == admitted_tasks(4)
+    assert 0 < report["decode_bytes"] <= 8192
+    assert [s["read_items"] for s in report["stage_reports"]] == [0, x.size]
+    assert report["maximum_reader_items"] == 128
+    np.testing.assert_array_equal(out, x[::-1] / x.max())
+    assert np.all(backing[::2] == -1)
+
+
+@requires_staged_workers
+@pytest.mark.parametrize(
+    ("size", "workers", "tasks"), [(65_537, 4, 1), (100_000, 4, 2), (262_143, 1, 1), (262_143, 4, 4)]
+)
+def test_staged_single_chunk(size, workers, tasks):
+    x = np.arange(size, dtype=np.float64)
+    a = blosc2.asarray(x, chunks=(size,), blocks=(8192,), cparams={"codec": blosc2.Codec.BLIZZ})
+    expr = blosc2.lazyexpr("x - mean(x)", {"x": a})
+    old = blosc2.set_nthreads(workers)
+    try:
+        np.testing.assert_array_equal(expr[:], x - x.mean())
+    finally:
+        blosc2.set_nthreads(old)
+    report = expr._native_execution_report
+    check_tasks(report, tasks)
+    if tasks == 1:
+        assert report["decodes"] == 1
+
+
+@requires_staged_workers
+@pytest.mark.parametrize("slots", [4, 8])
+def test_staged_decode_budget_retains_chunk_columns(slots):
+    x = np.arange(128 * 256, dtype=np.float64).reshape(128, 256)
+    a = blosc2.asarray(x, chunks=(32, 128), blocks=(8, 64))
+    graph = NativeGraph.from_expression("x - mean(x)", {"x": x.dtype})
+    budget = slots * a.schunk.chunksize
+    result, report = graph.evaluate_sources(
+        {"x": a}, workers=4, tile_items=128, max_decode_bytes=budget, return_report=True
+    )
+    np.testing.assert_array_equal(result, x - x.mean())
+    assert report["tasks"] == admitted_tasks(slots // 2)
+    assert report["decode_bytes"] <= budget
+    assert report["decodes"] == 2 * a.schunk.nchunks
+
+
+@requires_staged_workers
+@pytest.mark.parametrize("reducer", ["sum", "mean"])
+def test_staged_worker_order(reducer):
+    x = np.random.default_rng(42).standard_normal(8195)
+    x[::17] *= 1e15
+    graph = NativeGraph.from_expression(f"x - {reducer}(x)", {"x": x.dtype})
+    serial = graph.evaluate({"x": x}, tile_items=128)
+    parallel, report = graph.evaluate({"x": x}, workers=4, tile_items=128, return_report=True)
+    assert report["tasks"] == admitted_tasks(4)
+    assert serial.tobytes() == parallel.tobytes()
 
 
 @pytest.mark.parametrize("shape", [(0, 4), (2, 0), ()])

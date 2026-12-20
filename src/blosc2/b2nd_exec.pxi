@@ -347,6 +347,7 @@ def _b2nd_exec_narrowed_complex_scan_available():
 
 
 cdef extern from "b2nd_exec_bridge.h":
+    int B2ND_EXEC_STAGED_WORKERS_API
     ctypedef struct b2_st_diag:
         size_t stage
         uint32_t node
@@ -357,7 +358,7 @@ cdef extern from "b2nd_exec_bridge.h":
         b2_exec_callback_report stages[32]
         size_t entered_stages, intermediate_bytes, live_intermediate_bytes
         size_t failed_stage, failed_node
-        b2_exec_report total
+        b2_exec_storage_report total
     int b2_st_prepare(const b2_exec_node *, size_t, size_t, uint32_t, int, int, int, int, int, int,
                       const me_jit_options *, void **, b2_st_diag *, me_error *) nogil
     void b2_st_free(void *)
@@ -372,11 +373,13 @@ cdef extern from "b2nd_exec_bridge.h":
     int b2_st_specialize(const void *, const b2_exec_meta *, size_t, size_t, size_t, size_t,
                          void **, b2_st_diag *, me_error *) nogil
     int b2_st_stage(const void *, size_t, b2_st_info *)
-    int b2_st_execute(const void *, const b2_exec_source *, const b2_exec_view *, size_t,
-                      void *, size_t, unsigned, size_t, b2_st_report *, me_error *) nogil
-    int b2_st_execute_into(const void *, const b2_exec_source *, const b2_exec_view *, size_t,
-                           const b2_exec_output_view *, unsigned, size_t, b2_st_report *,
+    int b2_st_execute_into(const void *, const void *const *, const b2_exec_source *, const b2_exec_view *,
+                           size_t, const b2_exec_output_view *, unsigned, size_t, size_t, size_t,
+                           int, size_t, b2_st_report *,
                            me_error *) nogil
+
+
+_staged_workers = bool(B2ND_EXEC_STAGED_WORKERS_API)
 
 
 def _typed_exec_error(status, message, flags, supported, line, column):
@@ -1662,6 +1665,9 @@ def _execute_selected_schedule(schedule, owners, selections, out=None, row_ids=N
                         raise state.error
             report["source_chunk_decodes"] = {name: decodes[k] for k, name in enumerate(bound)
                                               if name in arrays or name in text}
+            if report.get("stages", 1) > 1:
+                # The staged executor sees these bound readers as callbacks.
+                report["decodes"] = sum(report["source_chunk_decodes"].values())
             if generated:
                 report["source_block_decodes"] = {name: decodes[k] for k, name in enumerate(bound)
                                                   if name in generated}
@@ -2742,12 +2748,10 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
 
     def execute(self, inputs, unsigned raise_mask=0, *, out=None, size_t workers=1,
                 max_worker_scratch=None, size_t max_gather_bytes=67108864):
-        if max_worker_scratch is not None:
-            raise NotImplementedError("Staged execution uses explicit per-stage gather/mapped budgets")
         if any(type(value) is not np.ndarray for value in inputs):
             raise TypeError("Staged resident execution requires explicit NumPy buffers")
         return self.execute_sources(inputs, raise_mask, out=out, workers=workers,
-                                     max_gather_bytes=max_gather_bytes)
+                                     max_worker_scratch=max_worker_scratch, max_gather_bytes=max_gather_bytes)
 
     def admit_array_output(self, inputs, NDArray out):
         # A staged schedule is a different native handle with a resident final sink.
@@ -2762,9 +2766,11 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
         raise NotImplementedError("Aliased staged output is not admitted")
 
     def execute_sources(self, inputs, unsigned raise_mask=0, *, out=None, sink=None,
-                        size_t workers=1, size_t max_gather_bytes=67108864):
+                        size_t workers=1, size_t max_gather_bytes=67108864,
+                        size_t max_decode_bytes=67108864, max_worker_scratch=None):
         from .storage_readers import ReaderState
 
+        cdef const void *arrays[128]
         cdef b2_exec_source sources[128]
         cdef b2_exec_view views[128]
         cdef b2_exec_output_view out_view
@@ -2774,23 +2780,29 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
         cdef _TypedSourceState cb_state
         cdef size_t n = len(inputs), i, j
         cdef int rc
-        cdef void *out_ptr
-        cdef size_t out_bytes
-        if workers != 1 or sink is not None:
-            raise NotImplementedError("Staged execution requires one worker and resident output")
+        cdef size_t budget = 0
+        cdef int has_budget = max_worker_scratch is not None
+        if has_budget:
+            if type(max_worker_scratch) is not int or max_worker_scratch < 0:
+                raise ValueError("max_worker_scratch must be a non-negative integer")
+            budget = max_worker_scratch
+        if sink is not None or isinstance(out, NDArray):
+            raise NotImplementedError("Staged execution requires resident output")
         if not self._schedule or n != self._info.ninputs or n > 128:
             raise ValueError("Invalid staged execution bindings")
+        memset(arrays, 0, sizeof(arrays))
         memset(sources, 0, sizeof(sources))
         memset(views, 0, sizeof(views))
         memset(&error, 0, sizeof(error))
         memset(&report, 0, sizeof(report))
         values = tuple(inputs)
         owners, callbacks = [], []
+        stored = []
         for i, obj in enumerate(values):
             dtype, shape = self._metadata[i]
             if isinstance(obj, NDArray):
-                raise TypeError("Bind stored stage inputs through a typed view")
-            if type(obj) is np.ndarray:
+                stored.append(i)
+            elif type(obj) is np.ndarray:
                 if obj.dtype.newbyteorder("=") != dtype or tuple(obj.shape) != shape:
                     raise ValueError("Staged input dtype/shape mismatch")
                 value = obj
@@ -2827,16 +2839,29 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
                 raise ValueError("Staged output dtype/shape mismatch")
             output = out
         owners.append(typed_output_view_binding(output, &out_view))
-        with nogil:
-            rc = b2_st_execute_into(self._schedule, sources, views, n, &out_view,
-                                    raise_mask, max_gather_bytes, &report, &error)
+        with HandleLocks(values[i] for i in stored):
+            for i in stored:
+                obj = values[i]
+                if obj.schunk._has_postfilter or _reads_need_python((<NDArray>obj).array.sc):
+                    raise NotImplementedError("Stored stages require a native reader")
+                arrays[i] = <const void *>(<NDArray>obj).array
+            if _nogil_enter(not callbacks):
+                with nogil:
+                    rc = b2_st_execute_into(self._schedule, arrays, sources, views, n, &out_view,
+                                            raise_mask, max_decode_bytes, max_gather_bytes, workers,
+                                            has_budget, budget, &report, &error)
+                _nogil_exit()
+            else:
+                rc = b2_st_execute_into(self._schedule, arrays, sources, views, n, &out_view,
+                                        raise_mask, max_decode_bytes, max_gather_bytes, workers,
+                                        has_budget, budget, &report, &error)
         for cb_state in callbacks:
             if cb_state.error is not None:
                 raise cb_state.error
         if rc:
             exception = _typed_exec_error(
                 rc, (<bytes>error.message).decode("utf-8", "replace"),
-                report.total.fp.flags, report.total.fp.supported, 0, 0)
+                report.total.execution.fp.flags, report.total.execution.fp.supported, 0, 0)
             if report.failed_stage < self._stage_count:
                 exception.stage = report.failed_stage
             if report.failed_node != <uint32_t>-1:
@@ -2855,6 +2880,7 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
                 "interpreter_calls": report.stages[i].execution.interpreter_calls,
                 "read_calls": report.stages[i].read_calls,
                 "read_items": report.stages[i].read_items,
+                "max_read_items": report.stages[i].max_read_items,
                 "gathered_bytes": report.stages[i].execution.gathered_bytes,
                 "temporary_bytes": report.stages[i].execution.mapped_bytes,
                 "fp_flags": report.stages[i].execution.fp.flags,
@@ -2864,12 +2890,14 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
         return output, {
             "route": "c-blosc2-typed-staged", "stages": self._stage_count,
             "entered_stages": report.entered_stages, "stage_reports": tuple(stage_reports),
-            "empty_statistic": bool(report.total.empty_statistic), "invalid_dof": bool(report.total.invalid_dof),
-            "mean_divide_flags": report.total.mean_divide_flags, "cast_flags": report.total.cast_flags,
-            "scan_arithmetic_flags": report.total.scan_arithmetic_flags,
+            "empty_statistic": bool(report.total.execution.empty_statistic),
+            "invalid_dof": bool(report.total.execution.invalid_dof),
+            "mean_divide_flags": report.total.execution.mean_divide_flags,
+            "cast_flags": report.total.execution.cast_flags,
+            "scan_arithmetic_flags": report.total.execution.scan_arithmetic_flags,
             "intermediate_bytes": report.intermediate_bytes,
             "live_intermediate_bytes": report.live_intermediate_bytes,
-            "fp_flags": report.total.fp.flags, "fp_supported": bool(report.total.fp.supported),
+            "fp_flags": report.total.execution.fp.flags, "fp_supported": bool(report.total.execution.fp.supported),
             "has_jit": bool(jit_stages), "jit_stages": jit_stages,
             "interpreter_stages": report.entered_stages - jit_stages,
             "jit_calls": sum(r["jit_calls"] for r in stage_reports),
@@ -2879,5 +2907,9 @@ cdef class _TypedStagedSchedule(_TypedExecSchedule):
             "evaluated_tiles": sum(r["map_calls"] for r in stage_reports),
             "tiles": sum(r["tiles"] for r in stage_reports),
             "gathered_bytes": sum(r["gathered_bytes"] for r in stage_reports),
-            "input_materialization_bytes": 0, "tasks": 1,
+            "input_materialization_bytes": 0, "tasks": report.total.execution.tasks or 1,
+            "worker_bytes": report.total.execution.worker_bytes,
+            "maximum_reader_items": max((r["max_read_items"] for r in stage_reports), default=0),
+            "decode_bytes": report.total.decode_bytes, "decodes": report.total.decodes,
+            "decoded_bytes": report.total.decoded_bytes, "read_spans": report.total.read_spans,
         }

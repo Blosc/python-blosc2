@@ -170,7 +170,8 @@ class NativeGraph:
         Compressed operands and metadata-only source adapters are read only for
         requested tiles, never materialized. Optional streaming ``sink`` callbacks
         receive bounded elementwise tiles (or completed reduction results).
-        Staged graphs require a resident output and one worker.
+        Staged graphs require a resident output. Native stages can use multiple
+        workers within a stage. Generic reader callbacks remain serial.
         Reader participation masks require the explicit C executor.
         Unsupported bindings raise before numerical reads, without adapter replay.
         """
@@ -187,13 +188,15 @@ class NativeGraph:
                 status="unsupported_requirement",
             )
         all_native = all(isinstance(value, (blosc2_ext.NDArray, np.ndarray)) for value in inputs.values())
+        native_stages = self.stages > 1 and blosc2_ext._staged_workers
         if (
             all_native
             and not (self._handle.reduction_info() or {}).get("where")
             and sink is None
-            and not budgets
+            and (native_stages or not budgets)
             and (
-                out is None
+                native_stages
+                or out is None
                 or isinstance(out, blosc2_ext.NDArray)
                 or (isinstance(out, np.ndarray) and out.flags.c_contiguous)
             )
@@ -201,7 +204,7 @@ class NativeGraph:
             schedule = self.specialize(
                 {name: (value.dtype, value.shape) for name, value in inputs.items()}, tile_items
             )
-            result, report = schedule.execute_arrays(inputs, raise_mask, out=out, workers=workers)
+            result, report = schedule.execute_arrays(inputs, raise_mask, out=out, workers=workers, **budgets)
             report["reader_bytes"] = (
                 sum(v.size * v.dtype.itemsize for v in inputs.values() if isinstance(v, blosc2_ext.NDArray))
                 if report.get("decodes", 0) > 0

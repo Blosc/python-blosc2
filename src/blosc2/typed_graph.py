@@ -707,7 +707,7 @@ class TypedGraphSchedule:
         }
 
     def execute_arrays(self, inputs, raise_mask=0, *, out=None, workers=1, **budgets):
-        if self._plan_info["stages"] > 1:
+        if self._plan_info["stages"] > 1 and not blosc2_ext._staged_workers:
             return self.execute_sources(inputs, raise_mask, out=out, workers=workers, **budgets)
         if type(workers) is not int or workers < 1:
             raise ValueError("workers must be a positive integer")
@@ -730,6 +730,11 @@ class TypedGraphSchedule:
             workers=workers,
             **budgets,
         )
+        if self._plan_info["stages"] > 1 and report.get("decodes"):
+            stored = [name for name, value in inputs.items() if isinstance(value, blosc2_ext.NDArray)]
+            # Only a single stored input can be identified from the aggregate counter.
+            if len(stored) == 1:
+                report["source_chunk_decodes"] = {stored[0]: report["decodes"]}
         return result, _normalize_exec_report(report, self._plan_info, self.info())
 
     def admit_array_output(self, inputs, out):

@@ -2,10 +2,11 @@
 
 ## Python next and C compute-migration
 
-The current work starts from Python `e289f952`, C `e4430485` and MiniExpr
-`fee26debc`. The Python build pins C-Blosc2 `60440d34` for execution
-API version 2. Both consumers pin MiniExpr `3194e1d0`. The sections below
-this update describe earlier checkpoints.
+Python `next` pins C-Blosc2 `a2345d21` (execution API version 2).
+Both builds pin MiniExpr `de0db955`. The bundled C library supports
+parallel stages and compressed result buffer reuse. With older C headers
+that lack `B2ND_EXEC_STAGED_WORKERS_API`, staged reads remain serial.
+Earlier qualification results below describe their original builds.
 
 ### Ownership and verification
 
@@ -55,8 +56,9 @@ preceding Python/C pair and 38 with earlier revisions. The historical
 prototype was reconstructed from the two changes to reduction admission.
 The original archive was unavailable. The [benchmarks](../bench/compute-migration/README.md)
 also compare public calls with installed C clients, including explicit
-memory limits. System-compiler JIT measurements are separate from the
-default interpreter. Use the per-call budget for short operations such
+memory limits. Those runs measured the system compiler and interpreter
+separately. Current builds let MiniExpr choose the backend automatically.
+Use `ME_DSL_JIT=0` for an interpreter control. Use the per-call budget for short operations such
 as vector dot products, which can add a few microseconds. The 41 reductions
 and constructors that exceeded the budget in a separate single-run comparison
 passed repeated measurements in balanced order with same-wheel controls.
@@ -85,11 +87,20 @@ passed repeated measurements in balanced order with same-wheel controls.
   take precedence in either interface. A borrowed Menudet map reports the
   resolved backend, including system math on WebAssembly.
 
-* `NativeGraph.evaluate_sources` and explicit native execution also bind
-  compressed inputs to the staged reader. A repeated input may be decoded
-  on multiple stages. The logical reader size counts each bound source
-  once. The per-input decode counters include rereads. Multi-stage plans
-  use one worker with resident final output, including strided NumPy views.
+* With `B2ND_EXEC_STAGED_WORKERS_API`, whole-array expressions such as
+  `x - mean(x)` can use workers within a stage. Stages run in dependency
+  order. The executor checks all bindings and budgets before reading data,
+  preserves fixed reduction trees and keeps ordered reductions and generic
+  callbacks serial. Final output is a disjoint resident view, possibly
+  strided. A serial single-chunk expression can reuse its decoded input.
+  Parallel stages may decode the input again. Counts include rereads.
+  A row scan limits workers when it can keep all column chunks cached.
+  Task and scratch figures are peaks across stages.
+* For elementwise compressed output, C can hand an encoded buffer to an
+  in-memory chunk directly. Frames and highly compressed chunks reuse the
+  temporary buffer. Compare fresh output with a caller-provided `out=` using
+  `python bench/menudet-engines.py --allocation-control --operands blosc2 --codec blizz`.
+  The control matches the codec, level, chunk and block sizes for each pair.
 
 * Stored scalar, dictionary and UTF-8 column membership uses `b2nd_isin`.
   It reuses the grouping hash table for candidates and the existing

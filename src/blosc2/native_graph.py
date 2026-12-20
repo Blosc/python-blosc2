@@ -1386,6 +1386,34 @@ def _bind_reduction_scalar(expr, operands, options):
     return None
 
 
+def _execute_reduction_sources(plan, schedule, owners, selections):
+    import blosc2
+
+    from .resident_execution import typed_storage_inputs_eligible
+
+    selected = _select_owners(owners, selections, not selections)
+    workers = 1 if blosc2.IS_WASM else max(1, blosc2.nthreads)
+    single = next(iter(selected.values())) if len(selected) == 1 else None
+    # Keep one decoded chunk across stages if the second worker gets less than half a tile.
+    reuse_chunk = (
+        type(single) is blosc2.NDArray
+        and single.schunk.nchunks == 1
+        and (workers == 1 or single.size < 1.5 * schedule.info()["tile_items"])
+    )
+    if (
+        plan.stages > 1
+        and blosc2.blosc2_ext._staged_workers
+        and not selections
+        and not reuse_chunk
+        and typed_storage_inputs_eligible(selected)
+        and not any(_needs_bound_view(v) for v in selected.values())
+    ):
+        values, report = schedule.execute_arrays(selected, workers=workers)
+        report.update(requested_workers=workers, threads=report["tasks"])
+        return values, report
+    return blosc2.blosc2_ext._execute_selected_schedule(schedule, selected, selections)
+
+
 def compute_expression_reduction(expr, operands, item, options):
     """Reduce inside a string expression before slicing its result."""
     import blosc2
@@ -1437,8 +1465,7 @@ def compute_expression_reduction(expr, operands, item, options):
         from .ndarray import warn_complex_cast
 
         warn_complex_cast(*adapter.complex_cast)
-    selected = _select_owners(owners, selections, not selections)
-    result = blosc2.blosc2_ext._execute_selected_schedule(schedule, selected, selections)
+    result = _execute_reduction_sources(plan, schedule, owners, selections)
     if result is None:
         return None
     values, expr._native_execution_report = result
@@ -4494,12 +4521,14 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
     if full_selection and storage_ok:
         # Hand off the whole logical domain before any compatibility helper can
         # partition it in Python or create a discarded compression destination.
-        workers = max(1, blosc2.nthreads) if automatic and parallel_reductions else 1
+        staged_workers = plan.stages > 1 and blosc2.blosc2_ext._staged_workers
+        workers = max(1, blosc2.nthreads) if automatic and (parallel_reductions or staged_workers) else 1
+        if blosc2.IS_WASM:
+            workers = 1
         budget = 64 * 1024 * 1024
         tile = schedule.info()["tile_items"]
         use_pairwise = schedule.info().get("pairwise_sum", False)
-        if plan.stages > 1:
-            # Staged execution owns separate per-stage mapped/gather budgets.
+        if plan.stages > 1 and not staged_workers:
             workers = 1
             typed_result = schedule.execute_sources(inputs, out=output)
         elif compressed or type(output) is blosc2.NDArray:
