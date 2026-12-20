@@ -231,6 +231,30 @@ def test_allocation_control_outputs(engine_benchmark):
     np.testing.assert_array_equal(reused, expected)
 
 
+@pytest.mark.parametrize("codec", [blosc2.Codec.BLOSCLZ, blosc2.Codec.BLIZZ])
+@pytest.mark.parametrize("expression", ["x + (y - 1)", "y > x"])
+def test_compressed_allocation_control(engine_benchmark, codec, expression):
+    params = engine_benchmark["benchmark_cparams"](codec, 3)
+    inputs, expected = engine_benchmark["build_operands"](
+        257, "blosc2", cparams=params, expression=expression
+    )
+    controls = engine_benchmark["make_allocation_engines"](inputs, expression)
+    for engine in ("LazyExpr", "Menudet"):
+        for mode in ("fresh", "reused"):
+            run = controls[f"{engine} {mode}"]
+            result = run()
+            np.testing.assert_array_equal(result[:], expected)
+            result[:] = np.zeros_like(expected)
+            again = run()
+            assert (again is result) == (mode == "reused")
+            assert again.schunk.cparams.codec == codec
+            assert again.schunk.cparams.clevel == 3
+            assert again.chunks == inputs["x"].chunks
+            assert again.blocks == inputs["x"].blocks
+            assert again.dtype == expected.dtype
+            np.testing.assert_array_equal(again[:], expected)
+
+
 def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
     monkeypatch.setattr(
         sys,
@@ -244,7 +268,9 @@ def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
             "--warmups",
             "1",
             "--operands",
-            "numpy",
+            "both",
+            "--codec",
+            "blizz",
             "--allocation-control",
         ],
     )
@@ -253,6 +279,9 @@ def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
     assert "main table above remains fresh-output" in text
     assert "numexpr reused" in text
     assert "evaluate reused" in text
+    assert "LazyExpr reused" in text
+    assert "Menudet reused" in text
+    assert "N/A" not in text
 
 
 @pytest.mark.parametrize("backend", [None, "tcc", "cc"])
