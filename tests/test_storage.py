@@ -181,7 +181,6 @@ def test_blizz_defaults(tmp_path):
     assert reopened.cparams.codec is codec
     np.testing.assert_array_equal(reopened[:], data)
 
-    # A Blizz destination must use buffered writes instead of a compression prefilter.
     src = blosc2.asarray(data, chunks=(512,), blocks=(128,))
     result = (src + 1).compute(cparams={"codec": codec})
     assert result.cparams.codec is codec
