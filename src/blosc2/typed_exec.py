@@ -192,10 +192,10 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
     return axes, bool(node["keepdims"]), init_dtype, init_scalar, init_weak, ddof
 
 
-def lower_typed_graph(expression, operands, *, input_dtypes=None, syntax=None, allow_stages=False):
+def lower_typed_graph(expression, operands, *, input_dtypes=None, allow_stages=False):
     from .native_graph import GraphAdapter
 
-    tree = expression_syntax(expression)[0].body if syntax is None else syntax
+    tree = expression_syntax(expression)[0].body
     if sum(1 for _ in ast.walk(tree)) > 1024:
         raise TypedGraphNotAdmitted
     adapter = GraphAdapter(operands, input_dtypes=input_dtypes)

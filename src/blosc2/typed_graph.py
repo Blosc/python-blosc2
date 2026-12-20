@@ -4,7 +4,6 @@ Preparation captures compiler, FP and math preferences before any operand reads.
 Specialization and execution retain that immutable policy without adapter replay.
 """
 
-import ast
 import io
 import json
 import os
@@ -15,6 +14,7 @@ from functools import lru_cache
 import numpy as np
 
 from . import blosc2_ext
+from .expression_graph import expression_syntax
 from .jit_config import compiler_options_key
 from .menudet_kernel import MenudetError, menudet_execution_environment
 from .typed_exec import (
@@ -225,7 +225,7 @@ def _expression_graph_document(expression, dtypes, optimization):
     from .native_graph import GraphAdapter, _graph_document
 
     adapter = GraphAdapter({}, input_dtypes=dtypes)
-    root = adapter.visit(ast.parse(expression, mode="eval").body)
+    root = adapter.visit(expression_syntax(expression)[0].body)
     adapter.nodes = _clean_graph_nodes(adapter.nodes)
     return _graph_document(adapter, root, optimization)
 
@@ -453,10 +453,8 @@ class TypedGraphHandle:
         dtypes = _normalize_typed_dtypes(input_dtypes)
         try:
             with blosc2_ext._TypedFPScope():
-                # Do not reuse an AST cached under a caller's rounding mode.
-                syntax = ast.parse(expression, mode="eval").body
                 nodes, names, root, reduction = lower_typed_graph(
-                    expression, {}, input_dtypes=dtypes, syntax=syntax, allow_stages=True
+                    expression, {}, input_dtypes=dtypes, allow_stages=True
                 )
         except (TypedGraphNotAdmitted, SyntaxError, RecursionError) as error:
             raise NotImplementedError("Expression is outside the typed resident family") from error

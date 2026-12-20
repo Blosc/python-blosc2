@@ -3688,7 +3688,7 @@ def _compile_plan(graph, jit, input_dtypes, optimization):
         # Transport syntax and dtype metadata only. Native typed lowering owns
         # integer-power qualification; no Python algebraic rewrite is performed.
         adapter = GraphAdapter({name: np.empty((), dtype=dtype) for name, dtype in input_dtypes})
-        root = adapter.visit(ast.parse(graph, mode="eval").body)
+        root = adapter.visit(expression_syntax(graph)[0].body)
         plan = NativeGraph(_graph_document(adapter, root, optimization), jit=jit)
         plan._frontend = "declarative-json"
     else:

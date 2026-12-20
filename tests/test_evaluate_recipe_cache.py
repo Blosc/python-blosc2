@@ -120,6 +120,7 @@ def test_numpy_preparation_shares_readonly_syntax(monkeypatch, native_graph_runt
         graph.expression_syntax,
         graph.parse_expression,
         native._native_first_syntax,
+        native.compile_plan,
         module._evaluate_recipe_names,
     ):
         function.cache_clear()
@@ -137,16 +138,18 @@ def test_numpy_preparation_shares_readonly_syntax(monkeypatch, native_graph_runt
     text = "x + (y - 1)"
     x = np.arange(1000, dtype="float64")
     y = x + 1
-    with blosc2.jit_options(jit=None):
+    with blosc2.jit_options(jit=None, math_backend="system"):
         expected_parses = [text]
         if engine == "lazyexpr":
             expr = blosc2.lazyexpr(text, {"x": x, "y": y})
-            if graph._NUMPY_VALUE_PROMOTION:
-                # The NumPy 1 promotion check also inspects the renamed expression.
+            if expr.expression != text:
+                # The native plan binds the canonical operand names.
                 expected_parses.append(expr.expression)
             result = expr[:]
+            np.testing.assert_array_equal(expr[:], result)
         else:
             result = blosc2.evaluate(text, local_dict={"x": x, "y": y})
+            np.testing.assert_array_equal(blosc2.evaluate(text, local_dict={"x": x, "y": y}), result)
         np.testing.assert_array_equal(result, x + (y - 1))
         assert parsed == expected_parses
         syntax, nodes = graph.expression_syntax(text)

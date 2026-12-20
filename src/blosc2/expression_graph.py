@@ -1443,7 +1443,11 @@ class ExpressionGraph:
 @functools.lru_cache(maxsize=512)
 def expression_syntax(text):
     """Share read-only syntax and its traversal; transformations must copy before editing."""
-    tree = ast.parse(text, mode="eval")
+    from .blosc2_ext import _TypedFPScope
+
+    # Cached numerical literals must be independent of the caller's rounding mode.
+    with _TypedFPScope():
+        tree = ast.parse(text, mode="eval")
     return tree, tuple(ast.walk(tree))
 
 
