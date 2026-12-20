@@ -7,6 +7,7 @@ import blosc2
 from blosc2.dsl_kernel import SourceKernel
 from blosc2.graph_plan import NativeGraph
 from blosc2.native_graph import scalar_descriptor
+from conftest import COMPILER_JIT_AVAILABLE
 
 pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
@@ -17,20 +18,18 @@ def test_weak_integral_capture_boundaries(dtype):
     # Weak integer transport is signed int64, even next to uint64 arrays.
     values = (max(int(limits.min), -(2**63)), min(int(limits.max), 2**63 - 1), 1)
     x = np.array([0, 1, 2], dtype=dtype)
-    oracle = NativeGraph.from_expression("x + x", {"x": dtype}, jit=True)
     for value in values:
         expression = f"x + {value}"
         plan = NativeGraph.from_expression(expression, {"x": dtype}, jit=True)
         reference = NativeGraph.from_expression(expression, {"x": dtype}, jit=False)
-        if oracle.has_jit:
+        if COMPILER_JIT_AVAILABLE:
             assert plan.has_jit
         for tile in (1, 64):
             result, report = plan.evaluate({"x": x}, tile_items=tile, return_report=True)
             expected = reference.evaluate({"x": x}, tile_items=tile)
             assert result.dtype == expected.dtype
             assert result.tobytes() == expected.tobytes()
-            if oracle.has_jit:
-                assert report["jit_stages"] == 1
+            assert report["jit_stages"] == int(plan.has_jit)
         restored = NativeGraph.from_json(plan.to_json(), jit=True)
         assert restored.evaluate({"x": x}).tobytes() == expected.tobytes()
 
@@ -39,10 +38,9 @@ def test_weak_integral_capture_boundaries(dtype):
     ("dtype", "expression"), [("int32", "x % 7"), ("int32", "x << 2"), ("int8", "int16(x) * 2")]
 )
 def test_graph_benchmark_integer_cases_jit(dtype, expression):
-    oracle = NativeGraph.from_expression("x + x", {"x": dtype}, jit=True)
     plan = NativeGraph.from_expression(expression, {"x": dtype}, jit=True)
     reference = NativeGraph.from_expression(expression, {"x": dtype}, jit=False)
-    if oracle.has_jit:
+    if COMPILER_JIT_AVAILABLE:
         assert plan.has_jit
     x = np.array([-10, -3, 0, 5, 20], dtype=dtype)
     assert plan.evaluate({"x": x}).tobytes() == reference.evaluate({"x": x}).tobytes()
@@ -83,12 +81,11 @@ def test_bool_capture_is_checked_before_integer_specialization():
 def test_capture_values_are_part_of_jit_cache_identity():
     source = SourceKernel.from_source("def k(x, c):\n    return x % c\n")
     x = np.array([-10, -3, 0, 5, 20], dtype="int32")
-    oracle = NativeGraph.from_expression("x + x", {"x": "int32"}, jit=True)
     kernels = []
     for value in (7, 3, 11, 7):
         artifact = source.export({"x": "int32"}, "int32", constants={"c": value}, version="0.1")
         kernel = blosc2.MenudetKernel.from_json(artifact, jit=True)
-        if oracle.has_jit:
+        if COMPILER_JIT_AVAILABLE:
             assert kernel.has_jit
         kernels.append((kernel, value))
     # Keep all kernels alive while compiling others and replay in reverse order.

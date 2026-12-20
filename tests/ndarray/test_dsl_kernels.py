@@ -20,39 +20,18 @@ import blosc2
 from blosc2.dsl_kernel import DSLSyntaxError, validate_dsl
 from blosc2.dsl_kernel import SourceKernel as DSLKernel
 from blosc2.lazyexpr import _apply_jit_backend_pragma
+from conftest import COMPILER_JIT_AVAILABLE
 from conftest import source_kernel_from_python as kernel_from_source
 
 where = np.where
 clip = np.clip
 
-
-def _jit_backend_available():
-    """Whether the miniexpr runtime JIT backend is bundled in this build.
-
-    The JIT compiler is not shipped on every platform (e.g. the Windows wheels lack
-    it); there a DSL kernel still compiles and runs, but via the interpreter rather
-    than a JIT kernel.  Probe a trivial kernel once so the JIT-specific assertions can
-    be gated on the platform actually having a JIT backend."""
-    try:
-
-        @DSLKernel
-        def _probe(a):
-            return a + 1.0
-
-        return bool(blosc2.validate_dsl_jit(_probe, [np.float64], np.float64).get("jit"))
-    except Exception:
-        return False
-
-
-JIT_AVAILABLE = _jit_backend_available()
 native_menudet = pytest.mark.skipif(blosc2.IS_WASM, reason="Tests native Menudet dispatch")
 
 
 def _expect_jit(status):
-    """Assert *status* compiled, and that it produced a runtime JIT kernel where the
-    platform actually has a JIT backend (see :func:`_jit_backend_available`)."""
     assert status["compiled"]
-    if JIT_AVAILABLE:
+    if COMPILER_JIT_AVAILABLE:
         assert status["jit"]
 
 

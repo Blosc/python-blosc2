@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_native_first, resident_map_kernel
-from conftest import admitted_tasks, orthogonal_cases, typed_graph_route
+from conftest import admitted_tasks, check_map_backend, orthogonal_cases, typed_graph_route
 
 pytestmark = pytest.mark.skipif(blosc2.IS_WASM, reason="Native graph JIT is unavailable on WASM")
 
@@ -72,11 +72,9 @@ def test_half_view_scan_and_reversed_reduction(native_graph_runtime):
 @pytest.fixture
 def native_first_runtime(native_graph_runtime):
     expr = blosc2.lazyexpr("x + 1", {"x": np.arange(4.0)})
-    plan = prepare_native_first(expr, ())
+    plan = prepare_native_first(expr, (), jit=True)
     if plan is None or not plan[0].has_jit:
         pytest.skip("Automatic native execution requires an available graph JIT")
-    # These tests qualify the JIT route explicitly; automatic expression policy
-    # is covered separately and now selects interpretation.
     with blosc2.jit_options(jit=True):
         yield
 
@@ -95,7 +93,7 @@ def test_native_first_arithmetic(dtype, safe, native_first_runtime, monkeypatch)
     monkeypatch.setattr(blosc2.LazyExpr, "_compute_expr", forbidden)
     expected = x == y if dtype == "bool" else x + (y - 1)
     np.testing.assert_array_equal(expr[:], expected)
-    assert expr._native_execution_report["backend"] == "menudet-jit"
+    check_map_backend(expr._native_execution_report, expression, {"x": dtype, "y": dtype})
     np.testing.assert_array_equal(expr.compute()[:], expected)
     x[:] = 0
     expected = x == y if dtype == "bool" else x + (y - 1)
@@ -120,7 +118,8 @@ def test_native_first_borrows_validated_menudet_map(native_first_runtime, monkey
     np.testing.assert_array_equal(kernel.evaluate_block(prepared[1]), x + (y - 1))
 
     np.testing.assert_array_equal(expr[:], x + (y - 1))
-    assert expr._native_execution_report["route"] == "parallel-resident"
+    route = "parallel-resident" if admitted_tasks(2) > 1 else "native-resident"
+    assert expr._native_execution_report["route"] == route
     assert expr._native_execution_report["backend"] == "menudet-jit"
 
 
@@ -274,7 +273,7 @@ def test_native_first_numeric_coverage(dtype, expression, native_first_runtime):
     expr = blosc2.lazyexpr(expression, {"x": x})
     expected = eval(expression, {"x": x})  # fixed test expressions only
     np.testing.assert_array_equal(expr[:], expected)
-    assert expr._native_execution_report["backend"] == "menudet-jit"
+    check_map_backend(expr._native_execution_report, expression, {"x": dtype})
 
 
 @pytest.mark.parametrize("layout", ["strided", "fortran", "scalar"])

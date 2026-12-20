@@ -7,7 +7,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import requires_compressed_prefilter_sink, requires_fp_observation, requires_jit
+from conftest import requires_cc_jit, requires_compressed_prefilter_sink, requires_fp_observation
 
 
 def test_m8_math_environment_precedence(monkeypatch):
@@ -61,7 +61,7 @@ def test_m8_native_auto_policy(monkeypatch):
         assert not NativeGraph.from_expression("x + 1", {"x": "float64"}, jit=True).has_jit
 
 
-@requires_jit
+@requires_cc_jit
 def test_m8_direct_handle_auto_jit(monkeypatch):
     from blosc2.blosc2_ext import NativeGraphHandle
 
@@ -198,7 +198,7 @@ def test_m8_accuracy_preference_fallback_and_cache(monkeypatch):
 
 @pytest.mark.parametrize("fp", ["contract", "fast"])
 @requires_fp_observation
-@requires_jit
+@requires_cc_jit
 def test_m8_fp_policy_required_system_jit(monkeypatch, fp):
     monkeypatch.setenv("ME_DSL_FP_MODE", fp)
     with blosc2.compute_options(jit_backend="cc", math_backend="system", fp_accuracy=blosc2.FPAccuracy.HIGH):

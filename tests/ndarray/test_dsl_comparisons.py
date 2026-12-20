@@ -7,6 +7,7 @@ import pytest
 
 import blosc2
 from blosc2.dsl_compare import lower_chained_comparisons
+from conftest import COMPILER_JIT_AVAILABLE
 from conftest import source_kernel_from_python as kernel_from_source
 
 
@@ -106,12 +107,10 @@ def test_temporary_names_do_not_collide():
 
 
 def test_chain_actual_native_jit():
-    baseline = kernel_from_source("def k(x):\n    return x + 1\n", "k")
-    available = blosc2.validate_dsl_jit(baseline, [np.float64], np.float64)
     kernel = kernel_from_source("def k(x):\n    return 0 < x < 5\n", "k")
     status = blosc2.validate_dsl_jit(kernel, [np.float64], np.float64)
     assert status["compiled"]
-    if available["jit"]:
+    if COMPILER_JIT_AVAILABLE:
         assert status["jit"]
 
 

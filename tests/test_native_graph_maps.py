@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from conftest import orthogonal_cases
+from conftest import admitted_tasks, orthogonal_cases
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +45,7 @@ def test_parallel_compressed_map(backend, dtype, mixed, comparison, monkeypatch)
     np.testing.assert_array_equal(result, expected)
     report = expression._native_execution_report
     assert report["route"] == "c-blosc2-typed-storage"
-    assert report["threads"] == 2
+    assert report["threads"] == admitted_tasks(2)
     # Dynamic jobs can all finish on one worker before another starts. Only
     # workers that actually decode a block need per-input native contexts.
     compressed_inputs = 1 if mixed else 2
@@ -230,7 +230,7 @@ def test_map_crossover_policy(dtype, threads, size, monkeypatch):
     result = expr[:]
     np.testing.assert_array_equal(result, values + 1)
     report = expr._native_execution_report
-    assert report["threads"] > x.schunk.nchunks
+    assert admitted_tasks(x.schunk.nchunks + 1) <= report["threads"] <= admitted_tasks(threads)
     assert report["route"] == "c-blosc2-typed-storage"
     assert 0 < report["tile_items"] <= size
     assert report["worker_scratch_bytes"] <= 64 * 1024**2

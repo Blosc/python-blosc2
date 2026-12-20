@@ -76,6 +76,20 @@ requires_jit = pytest.mark.skipif(
 )
 
 
+# A simple map can use direct SIMD even when neither C compiler is available.
+with pytest.MonkeyPatch.context() as _probe:
+    _probe.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
+    COMPILER_JIT_AVAILABLE = jit_available()
+    with blosc2.compute_options(jit_backend="cc", math_backend="system"):
+        requires_cc_jit = pytest.mark.skipif(not jit_available(), reason="System C JIT unavailable")
+
+
+def check_map_backend(report, expression, inputs):
+    """A compiler supports all these maps. Direct SIMD eligibility depends on the operation and dtype."""
+    compiled = COMPILER_JIT_AVAILABLE or NativeGraph.from_expression(expression, inputs, jit=True).has_jit
+    assert report["backend"] == ("menudet-jit" if compiled else "menudet-interpreter")
+
+
 _NETWORK_ERRORS = ()
 try:
     import httpx

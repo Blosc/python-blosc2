@@ -15,6 +15,7 @@ from conftest import (
     admitted_storage_tasks,
     admitted_tasks,
     check_tasks,
+    requires_cc_jit,
     requires_compressed_prefilter_sink,
     requires_fp_observation,
     requires_jit,
@@ -112,7 +113,7 @@ def test_native_required_ordered_reduction_stays_in_c():
 
 
 @requires_parallel_threads
-@requires_jit
+@requires_cc_jit
 def test_configured_borrowed_kernel_retains_policy_and_owner():
     x = np.arange(524_291, dtype=np.float64)
     with blosc2.compute_options(jit_backend="cc", math_backend="system"):

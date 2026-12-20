@@ -41,7 +41,10 @@ def backend(request, monkeypatch, tmp_path):
             pytest.skip("Clang is not installed")
         monkeypatch.setenv("CC", compiler)
     try:
-        probe = make("x + y", "float64", jit=True)
+        # Exercise the requested compiler even on hosts with a direct SIMD emitter.
+        with monkeypatch.context() as probe_env:
+            probe_env.setenv("ME_DSL_JIT_SIMD_FUSED", "0")
+            probe = make("x + y", "float64", jit=True)
     except blosc2.MenudetError as error:
         if "unsupported Menudet artifact version" not in str(error):
             raise

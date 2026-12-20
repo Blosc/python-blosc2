@@ -5,6 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -122,7 +123,7 @@ def test_evaluate_configured_resident(backend, parallel, explicit_output, monkey
             np.testing.assert_array_equal(result, x**2 + y**2 <= 2 * x * y + 1)
             x[:] = 0.25  # Rebinding/current buffers, not cached numerical values.
     assert len(reports) == 2
-    assert all(report["tasks"] == (2 if parallel else 1) for report in reports)
+    assert all(report["tasks"] == admitted_tasks(2 if parallel else 1) for report in reports)
     assert all(report["normalization_bytes"] == 0 for report in reports)
 
 

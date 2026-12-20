@@ -5,6 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
+from conftest import admitted_tasks, check_map_backend
 
 
 @pytest.fixture(autouse=True)
@@ -37,8 +38,8 @@ def test_native_graph_parallel(parallel_runtime, dtype, expression):
         np.testing.assert_array_equal(expr[:], expected)
     report = expr._native_execution_report
     assert report["route"] == "c-blosc2-typed-resident"
-    assert report["backend"] == "menudet-jit"
-    assert report["threads"] == 4
+    check_map_backend(report, expression, {"x": dtype, "y": dtype})
+    assert report["threads"] == admitted_tasks(4)
     assert report["input_materialization_bytes"] == 0
     assert report["normalization_bytes"] == 0
 
