@@ -1,5 +1,9 @@
 # Release notes
 
+## Changes from 4.18.0 to 4.18.1
+
+XXX version-specific blurb XXX
+
 ## Changes from 4.17.0 to 4.18.0
 
 ### Blizz codec and C-Blosc2 3.10.1

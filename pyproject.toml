@@ -38,7 +38,7 @@ dependencies = [
     "msgpack",
     "threadpoolctl; platform_machine != 'wasm32'",
 ]
-version = "4.18.0"
+version = "4.18.1.dev0"
 [project.entry-points."array_api"]
 blosc2 = "blosc2"
 
