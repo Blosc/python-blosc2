@@ -1,23 +1,34 @@
-Announcing Python-Blosc2 4.17.0
+Announcing Python-Blosc2 4.18.0
 ===============================
 
-Python-Blosc2 4.17.0 introduces a new storage format for saved Menudet
-expressions, giving users a way to adopt the format ahead of Python-Blosc2 5
-without changing execution engines.
+Python-Blosc2 4.18.0 exposes the new Blizz adaptive codec from C-Blosc2 3.10.1,
+adds the ``b2info`` CLI for instant container inspection, trims core runtime
+dependencies and wheel sizes, and adds a memory-mapped storage guide.
 
-- **Menudet 0.2 for new kernels.** New source supports optional dtype
-  annotations. Saved Menudet expressions and new Menudet columns in a
-  ``CTable`` use structured MessagePack recipes (v2).
+- **Blizz 1.0.0beta1 codec (``Codec.BLIZZ``).** Opt-in built-in adaptive
+  lossless codec (ID 6) that handles filtering internally (byte shuffle, byte
+  shuffle + ByteDelta, or bitshuffle per block) and supports lossless BF16
+  packing at levels 1–5. Python-Blosc2 automatically configures unsplit blocks
+  and no outer filters for Blizz, and C-Blosc2 3.10.1 adds parallel Blizz block
+  assembly for tiled B2ND writes. Readers need Python-Blosc2 >= 4.18
+  (C-Blosc2 >= 3.10) to decompress Blizz-encoded data.
 
-- **Existing data stays readable.** Opening a legacy v1 JSON record doesn't
-  rewrite it. Explicitly resaving a legacy Menudet expression, or using
-  ``CTable.save()`` to save a table copy, writes v2 while preserving the
-  legacy kernel's language version and binding contract. Explicit Menudet
-  JSON interchange remains supported.
+- **C-Blosc2 3.10.1 bundled.** Includes BloscLZ 2.7.2 and parallel
+  decompression/STUNE speedups, big-endian (``s390x``) and strict-alignment
+  fixes, and security/robustness improvements for frame and metalayer parsing.
 
-**For shared stores, upgrade all readers before writers start saving Menudet
-entries with 4.17.** Older readers may not be able to open v2 entries. Plain
-arrays are unaffected by this storage change.
+- **Lighter core dependencies and smaller wheels.** ``pydantic``,
+  ``httpx[http2]``, and ``rich`` are no longer required core dependencies. Use
+  ``pip install "blosc2[remote]"`` for remote Caterva2/HTTP access. Native and
+  WASM wheels are also significantly smaller while keeping C-Blosc2 headers and
+  libraries available in native wheels.
+
+- **New ``b2info`` command-line tool.** Quickly inspect ``.b2nd``,
+  ``.b2frame``, ``.b2d``, and ``.b2z`` containers without decompressing data,
+  with optional ``--tree``, ``--attrs``, and ``--json`` output.
+
+- **Memory-mapped storage guide.** New documentation covering ``mmap_mode``,
+  double-partition alignment, concurrency, and memory profiling.
 
 Install it with::
 
@@ -26,7 +37,7 @@ Install it with::
 
 For more info, see the release notes at:
 
-https://github.com/Blosc/python-blosc2/releases/tag/v4.17.0
+https://github.com/Blosc/python-blosc2/releases/tag/v4.18.0
 
 What is Python-Blosc2?
 ----------------------

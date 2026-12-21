@@ -57,8 +57,12 @@ headers and libraries.
 Command line tools
 ==================
 
-Two CLI tools are installed along with the package:
+Three CLI tools are installed along with the package:
 
+- ``b2info``: inspects ``.b2nd``, ``.b2frame``, ``.b2d``, and ``.b2z``
+  containers without decompressing data, with optional ``--tree``,
+  ``--attrs``, and ``--json`` output
+  (`guide <https://www.blosc.org/python-blosc2/guides/b2info.html>`_).
 - ``b2view``: an interactive terminal browser (TUI) for TreeStore bundles
   (``.b2d`` directories or ``.b2z`` files), with paged views of NDArray and
   CTable data of any size

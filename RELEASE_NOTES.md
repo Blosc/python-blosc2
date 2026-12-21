@@ -1,8 +1,62 @@
 # Release notes
 
-## Changes from 4.17.0 to 4.17.1
+## Changes from 4.17.0 to 4.18.0
 
-XXX version-specific blurb XXX
+### Blizz codec and C-Blosc2 3.10.1
+
+- Expose **Blizz 1.0.0beta1** (`blosc2.Codec.BLIZZ`, codec ID 6), an opt-in
+  adaptive built-in lossless codec from C-Blosc2 3.10+. Blizz selects byte
+  shuffle, byte shuffle with ByteDelta, or bitshuffle per block internally,
+  supports extended LZ tokens, sparse/separated/palette/plane modes,
+  four-stream canonical Huffman coding, and lossless BF16 packing at levels
+  1–5. Python-Blosc2 automatically defaults `Codec.BLIZZ` to no outer filters
+  (`Filter.NOFILTER`) and unsplit blocks (`SplitMode.NEVER_SPLIT`), uses
+  buffered writes instead of storage prefilters for Blizz destinations, and
+  remains compatible with older system C-Blosc2 builds (>= 3.8.0) that do not
+  include Blizz. Readers need Python-Blosc2 >= 4.18 (C-Blosc2 >= 3.10) to
+  decompress data written with `Codec.BLIZZ`.
+- Bundle **C-Blosc2 3.10.1** (up from 3.9.0 in 4.17.0), bringing:
+  - Parallel Blizz block assembly for tiled B2ND writes (including partial
+    updates).
+  - **BloscLZ 2.7.2** and core performance improvements, including faster
+    compression and decompression, dynamic block scheduling during parallel
+    decompression, and automatic STUNE block sizing for BloscLZ, LZ4, and
+    Blizz.
+  - Big-endian (`s390x`) support and strict-alignment fixes for lazychunk
+    trailers.
+  - Security and robustness fixes: stricter frame-size validation, metalayer
+    capacity bounds, short `vlmetalayer` header validation, `ndcell`/`ndmean`
+    error-logging use-after-free fix, and safer `blosc2_get_complib_info()`
+    handling for unknown codecs.
+  - Portability and packaging improvements for Cygwin, OpenBSD, Android, and
+    static `blosc2.pc` metadata.
+
+### Packaging and dependencies
+
+- Remove `pydantic`, `httpx[http2]`, and `rich` from core runtime dependencies
+  (#807):
+  - Add the `blosc2[remote]` optional extra (`httpx[http2]`) for remote
+    Caterva2/HTTP access (`C2Array`, `RemoteCTable`, and `b2view` remote
+    downloads), raising a clear `ImportError` when `httpx` is not installed.
+  - Replace top-level `pydantic` row validation in `schema_validation.py` with
+    lightweight Python/NumPy validation while keeping `build_validator_model()`
+    as an optional lazy helper.
+- Shrink native and WASM wheels (#807): link `blosc2_ext` dynamically against
+  the bundled `blosc2_shared` library instead of duplicating `blosc2_static`
+  (while keeping static/shared libraries, headers, and CMake/pkg-config files
+  in native wheels), exclude internal Cython/C build sources from wheels, and
+  omit unused native C-Blosc2 libraries/headers from WASM/Pyodide wheels.
+
+### CLI and documentation
+
+- Add the `b2info` command-line tool for inspecting `.b2nd`, `.b2frame`,
+  `.b2d`, and `.b2z` containers without decompressing data, with `--tree`,
+  `--attrs`, and `--json` output options and a new
+  [b2info guide](https://www.blosc.org/python-blosc2/guides/b2info.html)
+  (#803). Thanks to [@nikprasa31](https://github.com/nikprasa31).
+- Add a [Memory-Mapped Storage guide](https://www.blosc.org/python-blosc2/guides/memory_mapped_storage.html)
+  covering `mmap_mode`, double-partition alignment, concurrency, and memory
+  profiling (#805). Thanks to Lance Uymatiao ([@lanceu0128](https://github.com/lanceu0128)).
 
 ## Changes from 4.16.1 to 4.17.0
 
