@@ -2908,5 +2908,10 @@ def test_str_linspace_int_and_pow():
     assert infer_shape("arange(int(1e2))", {}) == (100,)
     assert infer_shape("zeros((2**3, 10**2))", {}) == (8, 100)
     assert infer_shape("a[:int(1e2)]", {"a": (1000,)}) == (100,)
+    assert infer_shape("a[-3:]", {"a": (10,)}) == (3,)
+    assert infer_shape("a[::-1]", {"a": (10,)}) == (10,)
+    assert infer_shape("a[8:2:-2]", {"a": (10,)}) == (3,)
+    assert infer_shape("a[5:100]", {"a": (10,)}) == (5,)
+    assert infer_shape("a[::-1, -2:]", {"a": (10, 4)}) == (10, 2)
     with pytest.raises(ValueError, match="linspace requires either shape or num argument"):
         infer_shape("linspace(0, 1, 10**1000000)", {})
