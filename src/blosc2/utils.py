@@ -542,11 +542,9 @@ def slice_shape(shape, slices):
         if isinstance(sl, int):  # indexing removes the axis
             continue
         if isinstance(sl, slice):
-            start = sl.start or 0
-            stop = sl.stop if sl.stop is not None else dim
-            step = sl.step or 1
-            length = max(0, (stop - start + (step - 1)) // step)
-            result.append(length)
+            # slice.indices applies Python rules for negative and out-of-range bounds.
+            start, stop, step = sl.indices(dim)
+            result.append(len(range(start, stop, step)))
         else:
             raise ValueError(f"Unsupported slice type: {sl}")
     result.extend(shape[len(slices) :])  # untouched trailing dims
