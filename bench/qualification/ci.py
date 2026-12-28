@@ -42,13 +42,13 @@ def resolve(output):
     subprocess.run(["git", "cat-file", "-e", f"{baseline}^{{commit}}"], check=True)
     if platform.machine() != os.environ["EXPECTED_ARCH"]:
         raise ValueError("Allocated runner architecture differs from the required profile")
-    if mode not in ("smoke", "observation", "calibration", "larger"):
+    if mode not in ("smoke", "observation", "calibration", "larger", "reductions", "migration"):
         raise ValueError("Unknown measurement mode")
     data = {
         "baseline": baseline,
         "candidate": exact_sha(candidate),
         "mode": mode,
-        "profile": os.environ["PROFILE"],
+        "profile": "compute-reductions" if mode == "reductions" else os.environ["PROFILE"],
         "machine": platform.machine(),
         "image_version": os.environ.get("ImageVersion"),  # noqa: SIM112 -- GitHub runner spelling
         "image_os": os.environ.get("ImageOS"),  # noqa: SIM112 -- GitHub runner spelling
@@ -80,7 +80,12 @@ def environments(output):
 
 
 def measure(identity, envs):
+    from qualification.compute_guards import compare
+
     mode, profile = identity["mode"], identity["profile"]
+    if mode == "migration":
+        compare(envs, Path("artifacts/compute-guards.json"), ("--migration",))
+        return
     common = [
         "--baseline-python",
         envs["baseline"],
@@ -122,6 +127,8 @@ def measure(identity, envs):
             "authored-slabs-compressed",
         ]
     subprocess.run([sys.executable, str(Path(__file__).parent / script), *common, *options], check=True)
+    if mode in {"observation", "calibration"}:
+        compare(envs, Path("artifacts/compute-guards.json"))
 
 
 def summary(artifacts):
@@ -129,8 +136,19 @@ def summary(artifacts):
     text = (
         "\n".join(p.read_text() for p in summaries)
         if summaries
+        else ""
+        if (artifacts / "compute-guards.json").is_file()
         else "Qualification incomplete: no measurement summary. Inspect build logs.\n"
     )
+    guards = artifacts / "compute-guards.json"
+    if guards.is_file():
+        text += "\n### Warm compute comparison\n\n| Workload | Median change | Upper 95% | Within 5% |\n"
+        text += "| --- | ---: | ---: | --- |\n"
+        for name, result in json.loads(guards.read_text())["cases"].items():
+            text += (
+                f"| {name} | {result['median_ratio'] - 1:+.1%} | {result['upper_95'] - 1:+.1%} | "
+                f"{'yes' if result['within_5_percent'] else 'no'} |\n"
+            )
     destination = os.environ.get("GITHUB_STEP_SUMMARY")
     if destination:
         with Path(destination).open("a") as stream:
@@ -176,6 +194,7 @@ def main():
                         lock=args.lock,
                         output=Path("artifacts/builds") / arm,
                         jobs=2,
+                        patch=None,
                     )
                 )
         elif args.action == "measure":

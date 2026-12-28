@@ -180,9 +180,8 @@ def test_other_keys_and_dtypes():
     b.read_into(out, (blosc2.asarray(np.array([1, 3])), slice(None)))  # a blosc2 index array in a tuple
     np.testing.assert_array_equal(out, a[[1, 3]])
     out = np.empty(int((a > 10).sum()), dtype=np.int16)
-    # a mask (lazy expression); its values come in chunk order, as from b[b > 10][:]
     b.read_into(out, b > 10)
-    np.testing.assert_array_equal(out, b[b > 10][:])
+    np.testing.assert_array_equal(out, a[a > 10])
     s = blosc2.asarray(np.array([(1.5, 2), (3.5, 4)], dtype=[("x", "f4"), ("y", "i4")]))
     out = np.empty(2, dtype=np.float32)
     s.read_into(out, "x")  # a field
@@ -352,3 +351,13 @@ def test_random_views(seed):
         np.testing.assert_array_equal(
             parent, ref, err_msg=f"{it} {shape} {chunks} {blocks} {key} {sel} {reverse}"
         )
+
+
+def test_selection_broadcasts_predicate_in_logical_order():
+    values = np.arange(60, dtype=np.int32).reshape(6, 10)
+    thresholds = np.arange(10, dtype=np.int32) * 4
+    x = blosc2.asarray(values, chunks=(2, 4), blocks=(1, 2))
+    t = blosc2.asarray(thresholds, chunks=(3,), blocks=(2,))
+    expr = x[x > t]
+    np.testing.assert_array_equal(expr.compute(_use_index=False)[:], values[values > thresholds])
+    assert expr._native_execution_report["route"] == "compressed-selection"

@@ -18,11 +18,12 @@ def normalize(raw, kernel=None, default_route=None):
         "effective_fp_mode": info.get("fp_mode"),
         "effective_sleef_accuracy": info.get("sleef_accuracy"),
         "tasks": raw.get("tasks"),
-        "workers": raw.get("threads"),
+        "workers": raw.get("threads", raw.get("tasks")),
         "normalization_bytes": raw.get("normalization_bytes"),
         "gather_bytes": raw.get("gathered_bytes"),
         "report_scope": "whole-operation"
-        if raw.get("route", default_route) in ("menudet-prefilter", "authored-flat", "c-blosc2-typed-storage")
+        if raw.get("route", default_route)
+        in ("menudet-prefilter", "authored-flat", "c-blosc2-typed-storage", "c-blosc2-typed-storage-sink")
         else "unavailable",
         "raw": raw,
     }
@@ -42,6 +43,19 @@ def owner_report(owner):
     return None
 
 
+def reduction_report(owner, reports):
+    report = owner_report(owner) or (
+        reports[-1] if reports else normalize({}, default_route="python-compatibility")
+    )
+    return {
+        **report,
+        "observed_requests": len(reports),
+        "whole_reduction_delegated": len(reports) == 1
+        and (report["route"] or "").startswith("c-blosc2-typed-"),
+        "child_routes": [item["route"] for item in reports],
+    }
+
+
 @contextmanager
 def resident_reports():
     import blosc2
@@ -50,7 +64,8 @@ def resident_reports():
     original = native.execute_resident
     original_kernel = native.configured_map_kernel
     kernels = []
-    original_compute = blosc2.LazyExpr._compute_expr
+    original_compute = blosc2.LazyExpr.compute
+    original_graph = native.compute_native_graph
     reports = []
 
     def capture(prepared, inputs, *, out=None):
@@ -95,36 +110,53 @@ def resident_reports():
             )
         return result
 
-    blosc2.LazyExpr._compute_expr = capture_compute
+    blosc2.LazyExpr.compute = capture_compute
+
+    def capture_graph(expr, *args, **kwargs):
+        before = len(reports)
+        result = original_graph(expr, *args, **kwargs)
+        if len(reports) == before:
+            reports.append(normalize(expr._native_execution_report))
+        return result
+
+    native.compute_native_graph = capture_graph
     try:
         yield reports
     finally:
         native.execute_resident = original
         native.configured_map_kernel = original_kernel
-        blosc2.LazyExpr._compute_expr = original_compute
+        blosc2.LazyExpr.compute = original_compute
+        native.compute_native_graph = original_graph
 
 
-def validate_contract(case, reports, size, threads):
+def validate_contract(case, reports, size, threads):  # noqa: C901 -- per-route qualification checks
     if len(reports) != 1:
         raise AssertionError("Expected one resident execution; fallback or missing report")
     report = reports[0]
     observed_math = report.get("effective_math_backend")
     if observed_math is not None and observed_math != case.math_backend:
         raise AssertionError("Effective math backend differs from requested numerical policy")
+    if case.route == "reduction":
+        if not report.get("route"):
+            raise AssertionError("Reduction execution route is unavailable")
+        return report
     if case.route == "fallback":
         if report["route"] and report["route"].startswith("resident."):
             raise AssertionError("Conservative fallback unexpectedly entered resident route")
         return report
     if case.route != "resident":
-        if report["route"] != case.route:
+        # Old baseline wheels name the retired Cython sink in their reports.
+        legacy = case.route == "c-blosc2-typed-storage-sink" and report["route"] == "menudet-prefilter"
+        if report["route"] != case.route and not legacy:
             raise AssertionError(f"Expected {case.route}, observed {report['route']}")
         expected_engine = "menudet-jit" if case.jit else "menudet-interpreter"
         if report["engine"] != expected_engine:
             raise AssertionError("Required JIT/interpreter execution capability unavailable")
-        if case.route == "menudet-prefilter" and not report["raw"].get("evaluated_blocks"):
-            raise AssertionError("Prefilter did not evaluate physical storage blocks")
-        if case.route == "menudet-prefilter" and threads > 1 and (report["workers"] or 0) < 2:
-            raise AssertionError("Prefilter lost requested parallel workers")
+        if case.route == "c-blosc2-typed-storage-sink":
+            if not report["raw"].get("evaluated_blocks" if legacy else "tiles"):
+                raise AssertionError("The compressed sink evaluated no blocks")
+            if threads > 1 and (legacy or size >= 262144) and (report["workers"] or 0) < 2:
+                raise AssertionError("The compressed sink lost parallel execution")
         return report
     if case.backend is not None and report["route"] != "resident.configured_map":
         raise AssertionError("Explicit backend lost configured resident route")

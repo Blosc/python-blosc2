@@ -1,4 +1,4 @@
-"""NumPy 1 automatic evaluation is bounded NumPy, not native NumPy-2 semantics."""
+"""Automatic evaluation preserves value-dependent NumPy 1 promotions."""
 
 import importlib
 
@@ -21,31 +21,19 @@ def value_promotion_policy(monkeypatch):
 
 
 @pytest.mark.parametrize("persisted", [False, True])
-def test_automatic_evaluation_uses_bounded_numpy(value_promotion_policy, monkeypatch, tmp_path, persisted):
+def test_automatic_evaluation_binds_stable_scalar(value_promotion_policy, monkeypatch, tmp_path, persisted):
     values = np.arange(96, dtype=np.float32).reshape(12, 8)
     options = {"urlpath": str(tmp_path / "a.b2nd")} if persisted else {}
     a = blosc2.asarray(values, chunks=(3, 8), blocks=(1, 4), **options)
 
     def forbidden(*args, **kwargs):
-        pytest.fail("NumPy value-promotion policy reached native numerical execution")
+        pytest.fail("A stable float scalar reached Python chunk evaluation")
 
-    monkeypatch.setattr(native, "lower_native_graph", forbidden)
-    monkeypatch.setattr(native, "compile_plan", forbidden)
-    monkeypatch.setattr(blosc2.NDArray, "_set_pref_expr", forbidden)
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", forbidden)
-    original = lazy.evaluate_chunk
-    sizes = []
-
-    def record(expression, operands=None, **kwargs):
-        sizes.extend(value.size for value in (operands or {}).values() if type(value) is np.ndarray)
-        return original(expression, operands, **kwargs)
-
-    monkeypatch.setattr(lazy, "evaluate_chunk", record)
+    monkeypatch.setattr(lazy, "evaluate_chunk", forbidden)
     expr = blosc2.lazyexpr("a + 0.1", {"a": a})
     expected = values + 0.1
     assert expr.dtype == expected.dtype
     assert expr.shape == expected.shape
-    assert not hasattr(expr, "_metadata_native")
     np.testing.assert_array_equal(expr[:], expected)
     np.testing.assert_array_equal(expr.compute()[:], expected)
     np.testing.assert_allclose(expr.sum(), expected.sum(), rtol=1e-6)
@@ -54,29 +42,33 @@ def test_automatic_evaluation_uses_bounded_numpy(value_promotion_policy, monkeyp
     out = np.empty((12, 16), dtype=expected.dtype)[:, ::2]
     assert expr.compute(out=out) is out
     np.testing.assert_array_equal(out, expected)
-    assert sizes
-    assert max(sizes) <= np.prod(a.chunks)
 
 
-def test_resident_and_cached_evaluate_decline_native(value_promotion_policy, monkeypatch):
+@pytest.mark.parametrize("value", [0.1, 65536, -65537, np.float64(0.1), np.array(0.1)])
+def test_resident_and_cached_scalar_promotion(value_promotion_policy, value):
     x = np.arange(24, dtype=np.float32)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("Automatic resident preparation reached the native compiler")
-
-    monkeypatch.setattr(native, "compile_plan", forbidden)
-    monkeypatch.setattr(native, "lower_native_graph", forbidden)
     for _ in range(2):
-        expr = blosc2.lazyexpr("x + 1", {"x": x})
-        assert not hasattr(expr, "_resident_native")
-        assert not hasattr(expr, "_prepared_native")
-        np.testing.assert_array_equal(blosc2.evaluate("x + 1", local_dict={"x": x}), x + 1)
-        np.testing.assert_array_equal(expr[:], x + 1)
-    assert native.prepare_resident("x + 1", {"x": x}) is None
-    assert native.compute_resident_if_eligible(expr, slice(None)) is None
-    assert native.prepare_native_first(expr, slice(None)) is None
-    assert native.compute_native_prefilter_if_eligible(expr, slice(None)) is None
-    assert evaluator._prepare_typed_map_kernel("x + 1", {"x": x}) is None
+        operands = {"x": x, "y": value}
+        expr = blosc2.lazyexpr("x + y", operands)
+        for actual in (blosc2.evaluate("x + y", local_dict=operands), expr[:]):
+            expected = x + value
+            assert actual.dtype == expected.dtype
+            np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("formula", ["x + 1", "x * x"])
+def test_dtype_stable_maps_and_reductions_use_c(value_promotion_policy, formula, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("A dtype-stable expression reached a Python reduction loop")
+
+    monkeypatch.setattr(lazy, "chunked_eval", forbidden)
+    values = np.arange(60, dtype=np.int16).reshape(6, 10)
+    x = blosc2.asarray(values, chunks=(3, 5), blocks=(1, 3))
+    expr = blosc2.lazyexpr(formula, {"x": x})
+    expected = values + 1 if formula == "x + 1" else values * values
+    np.testing.assert_array_equal(expr[:], expected)
+    assert expr._native_execution_report
+    np.testing.assert_array_equal(expr.sum(axis=0), expected.sum(axis=0))
 
 
 def test_explicit_native_apis_remain_available(value_promotion_policy, native_graph_runtime):
@@ -104,3 +96,25 @@ def test_fallback_metadata_preserves_scalar_promotion(value_promotion_policy, mo
     comparison = blosc2.lazyexpr("a > scalar", {"a": a, "scalar": scalar})
     np.testing.assert_array_equal(comparison[:], values > scalar)
     assert comparison.sum() == (values > scalar).sum()
+
+
+def test_binding_reuses_scalar_at_different_precisions(value_promotion_policy):
+    a = np.full(27, 0.1, dtype="f4")
+    b = np.ones(27, dtype="f8")
+    k = np.array(0.1, dtype="f8")
+    expr = blosc2.lazyexpr("(a + k) * (b + k)", {"a": blosc2.asarray(a), "b": b, "k": k})
+    for scalar in (0.1, 0.3):
+        k[()] = scalar
+        expected = (a + k) * (b + k)
+        np.testing.assert_array_equal(expr[:], expected)
+        assert expr._native_execution_report
+        assert expr.sum() == pytest.approx(expected.sum())
+
+
+@pytest.mark.skipif(not native._NUMPY_VALUE_PROMOTION, reason="NumPy 1.x value-dependent widening")
+def test_integer_literal_widens_before_reduction():
+    x = np.arange(60, dtype=np.int16)
+    expr = blosc2.lazyexpr("x + 65536", {"x": blosc2.asarray(x)})
+    np.testing.assert_array_equal(expr[:], x + 65536)
+    assert expr._native_execution_report
+    assert expr.sum() == (x + 65536).sum()

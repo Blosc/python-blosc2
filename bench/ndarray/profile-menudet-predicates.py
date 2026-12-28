@@ -1,9 +1,4 @@
-"""Internal legacy control and profiling for the Menudet predicate migration.
-
-SourceKernel and _legacy_source_recipe deliberately select the old native engine;
-they are NOT supported public authoring. All measured routes use identical data,
-output grids and compression. No portable kernel is passed to lazyudf.
-"""
+"""Compare Menudet and LazyUDF on matching predicates, inputs and storage."""
 
 import argparse
 import cProfile
@@ -23,17 +18,17 @@ sin, cos = np.sin, np.cos
 
 
 @SourceKernel
-def legacy1(x):
+def lazyudf1(x):
     return x < 0.5
 
 
 @SourceKernel
-def legacy2(x, y):
+def lazyudf2(x, y):
     return (x**2 + y**2) <= (2 * x * y + 1)
 
 
 @SourceKernel
-def legacy3(x, y, z):
+def lazyudf3(x, y, z):
     return (sin(x) ** 3 + cos(y) ** 2) >= (cos(x) * sin(y) + z)
 
 
@@ -44,7 +39,7 @@ def main():
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--compiler", choices=("tcc", "cc"), default="tcc")
     parser.add_argument("--case", type=int, choices=(1, 2, 3), nargs="+", default=(1, 2, 3))
-    parser.add_argument("--route", choices=("menudet", "legacy"), nargs="+", default=("menudet", "legacy"))
+    parser.add_argument("--route", choices=("menudet", "lazyudf"), nargs="+", default=("menudet", "lazyudf"))
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--profile", type=Path)
     args = parser.parse_args()
@@ -87,9 +82,8 @@ def main():
                     assert kernel.has_jit
                     lazy = kernel.lazy(bindings)
                 else:
-                    author = (legacy1, legacy2, legacy3)[case - 1]
+                    author = (lazyudf1, lazyudf2, lazyudf3)[case - 1]
                     lazy = blosc2.lazyudf(author, inputs, np.bool_, jit=True, jit_backend=args.compiler)
-                    lazy._legacy_source_recipe = True
                 preparation = perf_counter() - start
                 for mode in ("compute", "getitem"):
                     operation = (
@@ -100,18 +94,13 @@ def main():
                     timing = qualified_measure(
                         operation, expected, materialized=mode == "compute", repeat=args.repeat
                     )
-                    probe = None
-                    if route == "legacy" and timing["qualified"]:
-                        probe = inputs[0]._dsl_jit_status(
-                            author.dsl_source, dict(zip(("x", "y", "z")[:case], inputs, strict=True))
-                        )
                     row = dict(
                         case=case,
                         route=route,
                         mode=mode,
                         preparation_s=preparation,
-                        execution_report=execution_report(lazy),
-                        legacy_jit_probe=probe,
+                        execution_report=execution_report(lazy)
+                        or getattr(lazy, "_native_execution_report", None),
                         **timing,
                     )
                     rows.append(row)

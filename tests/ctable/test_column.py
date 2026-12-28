@@ -820,6 +820,34 @@ def test_value_counts_empty():
     assert t["id"].value_counts() == {}
 
 
+def test_column_reductions_bind_physical_rows_once(monkeypatch):
+    table = CTable(Row, new_data=[(x, 1.0, True) for x in [9, 3, 5, 1, 5, 3, 9]])
+    table.delete([1, 6])
+    calls = []
+    original = blosc2.blosc2_ext._group_reduce_native
+
+    def run(columns, nkeys, aggregates, *args):
+        assert columns[0][0] is table.id.raw
+        calls.append((nkeys, aggregates[0][0]))
+        return original(columns, nkeys, aggregates, *args)
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_group_reduce_native", run)
+    assert list(table.id.value_counts().items()) == [(5, 2), (9, 1), (1, 1), (3, 1)]
+    assert table.id.argmin() == 2
+    assert calls == [(1, "size"), (0, "argmin")]
+
+
+def test_column_sum_propagates_execution_error(monkeypatch):
+    table = CTable(Row, new_data=DATA20)
+
+    def fail(*args, **kwargs):
+        raise ArithmeticError("source read failed")
+
+    monkeypatch.setattr(blosc2.NDArray, "sum", fail)
+    with pytest.raises(ArithmeticError, match="source read failed"):
+        table.score.sum()
+
+
 # -------------------------------------------------------------------
 # sample (on CTable)
 # -------------------------------------------------------------------
@@ -851,6 +879,10 @@ def test_sample_seed_reproducible():
     s1 = t.sample(5, seed=7)
     s2 = t.sample(5, seed=7)
     np.testing.assert_array_equal(s1["id"][:], s2["id"][:])
+    live = t[t["id"] % 3 != 0]
+    sample = live.sample(4, seed=7)
+    expected = np.sort(np.random.default_rng(7).choice(len(live), 4, replace=False))
+    np.testing.assert_array_equal(sample["id"][:], live["id"][:][expected])
 
 
 def test_sample_n_larger_than_table():

@@ -119,7 +119,8 @@ def test_native_source_corpus(case, menudet_validator, monkeypatch):
         if outcome == "compile_error":
             assert lines == [outcome]
         else:
-            assert lines[0] == "jit=0"
+            # The runner's "on" policy prefers JIT and allows interpreter fallback.
+            assert lines[0] in {"jit=0", "jit=1"}
             if outcome == "eval_error":
                 assert lines[1:] == [outcome]
             else:

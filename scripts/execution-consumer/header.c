@@ -1,6 +1,6 @@
 #include <b2nd_exec.h>
 
-typedef char execution_api_version_check[B2ND_EXEC_API_VERSION == 1 ? 1 : -1];
+typedef char execution_api_version_check[B2ND_EXEC_API_VERSION == 2 ? 1 : -1];
 
 int execution_header_check(void) {
     b2nd_exec_options_t options = B2ND_EXEC_OPTIONS_INITIALIZER;

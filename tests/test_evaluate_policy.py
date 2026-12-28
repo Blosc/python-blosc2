@@ -1,4 +1,4 @@
-"""String-evaluator defaults are local, explicit overrides remain authoritative."""
+"""String evaluators share native execution policy and respect explicit overrides."""
 
 import importlib
 from concurrent.futures import ThreadPoolExecutor
@@ -44,7 +44,7 @@ def policy_probe(monkeypatch, native_graph_runtime):
 
 
 @pytest.mark.parametrize("output", [False, True])
-def test_default_is_interpretation_only_for_evaluate(policy_probe, output):
+def test_evaluate_and_lazyexpr_share_auto_policy(policy_probe, output):
     x = np.arange(32.0)
     out = np.empty_like(x) if output else None
     result = blosc2.evaluate("x + 1", local_dict={"x": x}, out=out)

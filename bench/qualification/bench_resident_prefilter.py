@@ -1,8 +1,4 @@
-"""Same-artifact, interleaved Python-scheduler versus resident-prefilter probe.
-
-Geometry sweeps are diagnostic only. Preparation/context construction is reported
-separately; the warm table never includes compilation or input generation.
-"""
+"""Compare serial and parallel executions of one C-Blosc2 resident schedule."""
 
 import argparse
 import hashlib
@@ -19,7 +15,6 @@ import numpy as np
 
 import blosc2
 from blosc2.native_graph import prepare_resident
-from blosc2.resident_execution import evaluate_resident
 
 
 def timed(call):
@@ -28,31 +23,26 @@ def timed(call):
     return result, time.perf_counter_ns() - start
 
 
-def compare(
-    inputs, expected, schedule, workers, block_items, chunk_items, explicit, samples, seed, expression
-):
-    context, setup_ns = timed(
-        lambda: schedule.kernel._handle.resident_prefilter(
-            expected.shape, workers, block_items, chunk_items, graph=schedule.plan._handle
-        )
-    )
+def compare(inputs, expected, schedule, workers, explicit, samples, seed, expression):
     outputs = {
-        name: np.empty_like(expected) if explicit else None for name in ("python", "prefilter", "numexpr")
+        name: np.empty_like(expected) if explicit else None for name in ("serial", "parallel", "numexpr")
     }
     for out in outputs.values():
         if out is not None:
             out.fill(0)
 
-    def python():
-        return evaluate_resident(schedule.kernel, inputs, expected.shape, workers, out=outputs["python"])
+    def serial():
+        return schedule.execute(inputs, out=outputs["serial"], workers=1)
 
-    def prefilter():
-        return context.evaluate(inputs, out=outputs["prefilter"])
+    def parallel():
+        return schedule.execute(
+            inputs, out=outputs["parallel"], workers=workers, max_worker_scratch=64 * 1024**2
+        )
 
     def numexpr():
         return ne.evaluate(expression, local_dict=inputs, out=outputs["numexpr"]), {"route": "numexpr"}
 
-    operations = {"python": python, "prefilter": prefilter, "numexpr": numexpr}
+    operations = {"serial": serial, "parallel": parallel, "numexpr": numexpr}
     first = {}
     for name, operation in operations.items():
         (result, report), elapsed = timed(operation)
@@ -81,10 +71,7 @@ def compare(
         np.testing.assert_array_equal(result, expected)
         del result
     return {
-        "block_items": block_items,
-        "chunk_items": chunk_items,
         "explicit_output": explicit,
-        "context_setup_ns": setup_ns,
         "first_execution": first,
         "samples_ns": times,
         "medians_ms": {name: statistics.median(values) / 1e6 for name, values in times.items()},
@@ -95,8 +82,6 @@ def compare(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--items", type=int, nargs="+", default=[1000000, 8000000])
-    parser.add_argument("--block-items", type=int, nargs="+", default=[8192, 16384, 32768, 65536, 131072])
-    parser.add_argument("--chunk-items", type=int, nargs="+", default=[0])
     parser.add_argument("--threads", type=int, default=12)
     parser.add_argument("--samples", type=int, default=31)
     parser.add_argument("--expr", default="(x**2 - 1)")
@@ -119,8 +104,7 @@ def main():
         "threads": args.threads,
         "rows": rows,
         "limitations": [
-            "Local geometry controls, not independent calibrated evidence.",
-            "Python and prefilter arms execute the same artifact; NumExpr is contextual.",
+            "Local timing only. NumExpr provides an independent reference.",
         ],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -138,32 +122,21 @@ def main():
                 if prepared is None:
                     raise RuntimeError("Resident admission failed")
                 schedule = prepared[2]
-                if args.jit in ("cc", "tcc") and not schedule.kernel.has_jit:
+                has_jit = getattr(schedule, "kernel", prepared[1]).has_jit
+                if args.jit in ("cc", "tcc") and not has_jit:
                     raise RuntimeError("Required JIT capability unavailable")
-                for block in args.block_items:
-                    for chunk in args.chunk_items:
-                        row = compare(
-                            inputs,
-                            expected,
-                            schedule,
-                            args.threads,
-                            block,
-                            chunk,
-                            args.out,
-                            args.samples,
-                            42,
-                            args.expr,
-                        )
-                        row.update(size=size, preparation_ns=preparation, has_jit=schedule.kernel.has_jit)
-                        rows.append(row)
-                        med = row["medians_ms"]
-                        print(
-                            f"{size:>9} block={block:>6} chunk={chunk:>9} "
-                            f"Python={med['python']:.3f} prefilter={med['prefilter']:.3f} "
-                            f"NumExpr={med['numexpr']:.3f} ms",
-                            flush=True,
-                        )
-                        args.output.write_text(json.dumps(result, indent=2) + "\n")
+                row = compare(
+                    inputs, expected, schedule, args.threads, args.out, args.samples, 42, args.expr
+                )
+                row.update(size=size, preparation_ns=preparation, has_jit=has_jit)
+                rows.append(row)
+                med = row["medians_ms"]
+                print(
+                    f"{size:>9} serial={med['serial']:.3f} parallel={med['parallel']:.3f} "
+                    f"NumExpr={med['numexpr']:.3f} ms",
+                    flush=True,
+                )
+                args.output.write_text(json.dumps(result, indent=2) + "\n")
 
 
 if __name__ == "__main__":

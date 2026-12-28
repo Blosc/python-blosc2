@@ -11,8 +11,6 @@ from blosc2.menudet_legacy import decode_legacy_artifact
 
 @pytest.fixture
 def released_json():
-    if not blosc2.blosc2_ext.menudet_artifact_available():
-        pytest.skip("Differential checks require the legacy native adapter")
     fixture = Path(__file__).parent / "data" / "legacy_menudet_v1" / "kernel.b2nd"
     return blosc2.open(fixture, mode="r").kernel.to_json()
 

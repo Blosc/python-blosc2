@@ -1,16 +1,11 @@
-"""Rollout of typed numerical expressions without uniform-dtype replay.
-
-Storage traversal remains in lazyexpr. This module selects the numerical route
-and adapts admitted typed graph maps to the shared compression prefilter.
-Unsupported signatures use the existing bounded typed-graph/NumPy chunk path.
-"""
+"""Typed map preparation and public scalar promotion rules."""
 
 import operator
 from types import SimpleNamespace
 
 import numpy as np
 
-from .expression_graph import _NUMPY_VALUE_PROMOTION
+from .expression_graph import _NUMPY_VALUE_PROMOTION, requires_numpy1_semantics
 from .proxy_source import convert_dtype
 
 _BINARY_OPERATIONS = {
@@ -70,10 +65,7 @@ def _prepare_typed_map_kernel(
     )
     from .storage_readers import storage_reader_eligible
 
-    extension = blosc2.blosc2_ext
-    if blosc2.IS_WASM or _NUMPY_VALUE_PROMOTION:
-        return None
-    if not getattr(extension, "menudet_prefilter_available", lambda: False)():
+    if _NUMPY_VALUE_PROMOTION and requires_numpy1_semantics(expression, operands):
         return None
     # Opaque, half/complex/non-native inputs retain explicit NumPy semantics.
     for value in operands.values():
@@ -130,7 +122,37 @@ def _prepare_typed_map_kernel(
     return kernel, inputs
 
 
-def compute_typed_prefilter(  # noqa: C901 -- explicit metadata-only admission before native execution
+def _text_map(expression, operands, dtype, getitem, out, jit, options, item):
+    import blosc2
+
+    from .menudet_kernel import prepare_menudet_kernel
+
+    first = next((v for v in operands.values() if type(v) is blosc2.NDArray), None)
+    partitions = (
+        first.blocks if first is not None and all(v.ndim <= first.ndim for v in operands.values()) else None
+    )
+    recipe = SimpleNamespace(
+        dsl_source=f"def text_map({', '.join(operands)}):\n    return {expression}\n",
+        __name__="text_map",
+        input_names=tuple(operands),
+        func=None,
+    )
+    try:
+        kernel = prepare_menudet_kernel(recipe, {k: v.dtype for k, v in operands.items()}, dtype, jit=jit)
+    except blosc2.MenudetError as error:
+        if error.status in {"invalid_signature", "unsupported", "invalid_source", "binding_error"}:
+            return None
+        raise
+    mapped = kernel.lazy(operands, partitions=partitions)
+    if out is not None and (type(out) is np.ndarray or any(v is out for v in operands.values())):
+        out[...] = mapped[() if item is None else item]
+        return out
+    if getitem and out is None:
+        return mapped[() if item is None else item]
+    return mapped.compute(item, **options) if out is None else mapped.compute(item, out=out)
+
+
+def compute_typed_map(
     expression,
     operands,
     *,
@@ -144,24 +166,27 @@ def compute_typed_prefilter(  # noqa: C901 -- explicit metadata-only admission b
     candidate_blocks=None,
     prune_chunks=False,
     optimization="moderate",
+    item=None,
 ):
-    """Prepare a typed map before IO; execution errors never fall back/replay.
-
-    Return None only for metadata/preparation declines. No scalar specialization
-    takes place: graph capture descriptors preserve exact values and strong types.
-    Native admission excludes WASM and non-flat N-D layouts. Older bindings
-    admit fewer layouts and retain the same bounded chunk fallback.
-    """
+    """Bind the compiled map before executing any chunk reads or writes."""
     import blosc2
 
+    from .resident_execution import typed_storage_inputs_eligible
     from .storage_readers import compute_storage_if_eligible
 
-    extension = blosc2.blosc2_ext
-    dtype = np.dtype(dtype)
-    if (candidate_blocks is not None or prune_chunks) and not getattr(
-        extension, "menudet_prefilter_reductions_available", lambda: False
-    )():
+    # Fixed-width text kernels require their logical groups, including on NumPy
+    # 1.26 where there is no string addition ufunc.
+    if (
+        candidate_blocks is None
+        and not prune_chunks
+        and all(type(v) in (blosc2.NDArray, np.ndarray) and v.dtype.isnative for v in operands.values())
+        and any(v.dtype.kind in "SU" for v in operands.values())
+        and (out is None or type(out) in (np.ndarray, blosc2.NDArray))
+    ):
+        return _text_map(expression, operands, dtype, getitem, out, jit, options, item)
+    if item is not None or getitem or type(out) is np.ndarray or candidate_blocks is None:
         return None
+
     prepared = _prepare_typed_map_kernel(
         expression,
         operands,
@@ -173,159 +198,25 @@ def compute_typed_prefilter(  # noqa: C901 -- explicit metadata-only admission b
     if prepared is None:
         return None
     kernel, inputs = prepared
-    if kernel.output_dtype != dtype:
-        return None
-    if not extension.menudet_prefilter_inputs_eligible(inputs, output_dtype=dtype):
+    if kernel.output_dtype != np.dtype(dtype) or not typed_storage_inputs_eligible(inputs):
         return None
     first = next(iter(inputs.values()))
-    if any(
-        options.get(name) is not None and tuple(options[name]) != getattr(first, name)
-        for name in ("chunks", "blocks")
-    ):
+    if any(v.shape != first.shape for v in inputs.values()):
         return None
-    if candidate_blocks is not None or prune_chunks:
-        if candidate_blocks is None or first.ndim != 1:
-            return None
-        bitmap = np.asarray(candidate_blocks, dtype=np.uint8)
-        blocks_per_chunk = -(-first.chunks[0] // first.blocks[0])
-        if bitmap.ndim != 1 or bitmap.size < first.schunk.nchunks * blocks_per_chunk:
-            return None
-        if prune_chunks and (getitem or type(out) is np.ndarray):
-            return None
-        if getitem or type(out) is np.ndarray:
-            if out is not None and (
-                type(out) is not np.ndarray
-                or out.shape != first.shape
-                or out.dtype != dtype
-                or not out.flags.c_contiguous
-                or not out.flags.aligned
-                or not out.flags.writeable
-            ):
-                return None
-            return kernel._handle.evaluate_prefilter(inputs, numpy_out=out, _candidate_blocks=bitmap)[0]
-        if out is not None:
-            if (
-                type(out) is not blosc2.NDArray
-                or out.shape != first.shape
-                or out.dtype != dtype
-                or out.chunks != first.chunks
-                or out.blocks != first.blocks
-                or any(out is source for source in inputs.values())
-            ):
-                return None
-            target = out
-        else:
-            storage = dict(options)
-            storage["chunks"] = first.chunks
-            storage["blocks"] = first.blocks
-            if "cparams" in storage and storage["cparams"] is None:
-                storage["cparams"] = {}
-            target = blosc2.uninit(first.shape, dtype=dtype, **storage)
-        return kernel._handle.evaluate_prefilter(
-            inputs, out=target, _candidate_blocks=bitmap, _prune_chunks=prune_chunks
-        )[0]
-    if getitem or type(out) is np.ndarray:
-        if out is not None and (
-            type(out) is not np.ndarray
-            or out.shape != first.shape
-            or out.dtype != dtype
-            or not out.flags.c_contiguous
-            or not out.flags.aligned
-            or not out.flags.writeable
+    if first.ndim != 1:
+        return None
+    for key in ("chunks", "blocks"):
+        grid = getattr(first, key)
+        if (options.get(key) is not None and tuple(options[key]) != grid) or (
+            out is not None and getattr(out, key, None) != grid
         ):
             return None
-        # Runtime starts here. Never catch execution failures below this point.
-        return kernel._handle.evaluate_prefilter(inputs, numpy_out=out)[0]
-    lazy = SimpleNamespace(kernel=kernel, inputs=inputs, _domain=first.shape, shape=first.shape, dtype=dtype)
-    storage = dict(options)
-    if out is not None:
-        storage["out"] = out
-    result = compute_storage_if_eligible(lazy, storage)
-    return None if result is None else result[0]
-
-
-def _reduction_dtypes(reduce_op_str, map_dtype, explicit_dtype):
-    if reduce_op_str in {"sum", "prod"}:
-        if explicit_dtype is not None:
-            target_dtype = np.dtype(explicit_dtype)
-        elif map_dtype.kind == "u":
-            target_dtype = np.dtype(np.uint64)
-        elif map_dtype.kind in "bi":
-            target_dtype = np.dtype(np.int64)
-        elif map_dtype == np.float32:
-            target_dtype = np.dtype(np.float32)
-        else:
-            target_dtype = np.dtype(np.float64)
-        if not target_dtype.isnative:
-            return None
-        if target_dtype.kind == "b":
-            # NumPy casts every mapped element to bool before accumulating:
-            # sum is OR and prod is AND, not a numeric partial cast afterward.
-            return target_dtype, target_dtype
-        if target_dtype in (np.float32, np.float64):
-            return target_dtype, target_dtype
-        if target_dtype.kind in "biu" and map_dtype.kind in "biu":
-            return target_dtype, np.dtype(np.uint64)
-        return None
-    if reduce_op_str in {"min", "max"}:
-        if explicit_dtype is not None and np.dtype(explicit_dtype) != map_dtype:
-            return None
-        acc_dtype = np.dtype(
-            np.float64 if map_dtype.kind == "f" else (np.int64 if map_dtype.kind == "i" else np.uint64)
-        )
-        return map_dtype, acc_dtype
-    if explicit_dtype is not None and np.dtype(explicit_dtype) != np.bool_:
-        return None
-    return np.dtype(np.bool_), np.dtype(np.bool_)
-
-
-def compute_typed_reduction(
-    expression,
-    operands,
-    *,
-    reduce_op,
-    reduce_op_str,
-    explicit_dtype,
-    fp_accuracy=None,
-    optimization="moderate",
-):
-    """Evaluate a full-domain scalar reduction with typed map blocks and NumPy reduction rules."""
-    import blosc2
-
-    extension = blosc2.blosc2_ext
-    if reduce_op_str not in {"sum", "prod", "min", "max", "any", "all"}:
-        return None
-    if not getattr(extension, "menudet_prefilter_reductions_available", lambda: False)():
-        return None
-    prepared = _prepare_typed_map_kernel(
-        expression, operands, fp_accuracy=fp_accuracy, optimization=optimization
+    candidate_blocks = np.asarray(candidate_blocks, dtype=np.uint8)
+    blocks_per_chunk = -(-first.chunks[0] // first.blocks[0])
+    if candidate_blocks.ndim != 1 or candidate_blocks.size < first.schunk.nchunks * blocks_per_chunk:
+        raise ValueError("Invalid candidate block mask for the chunk/block grid")
+    lazy = SimpleNamespace(kernel=kernel, inputs=inputs, shape=first.shape, dtype=dtype)
+    result = compute_storage_if_eligible(
+        lazy, {**options, "out": out}, candidate_blocks=candidate_blocks, prune_chunks=prune_chunks
     )
-    if prepared is None:
-        return None
-    kernel, inputs = prepared
-    map_dtype = np.dtype(kernel.output_dtype)
-    if not extension.menudet_prefilter_inputs_eligible(inputs, allow_numpy=True, output_dtype=map_dtype):
-        return None
-    dtypes = _reduction_dtypes(reduce_op_str, map_dtype, explicit_dtype)
-    if dtypes is None:
-        return None
-    target_dtype, acc_dtype = dtypes
-    first = next(iter(inputs.values()))
-    block_items = int(np.prod(first.blocks))
-    active_blocks = (first.size + block_items - 1) // block_items
-    partials = np.empty(active_blocks, dtype=acc_dtype)
-    native_op = reduce_op_str
-    if target_dtype.kind == "b" and reduce_op_str in {"sum", "prod"}:
-        native_op = "any" if reduce_op_str == "sum" else "all"
-    # Runtime starts here. Never catch execution failures below this point.
-    kernel._handle.evaluate_prefilter(inputs, _reduction_op=native_op, _reduction_out=partials)
-    if native_op == "any":
-        return np.any(partials)
-    if native_op == "all":
-        return np.all(partials)
-    if reduce_op_str in {"min", "max"}:
-        return reduce_op.value.reduce(partials, axis=0).astype(target_dtype)
-    reduced = reduce_op.value.reduce(partials, axis=0, dtype=acc_dtype)
-    if target_dtype.kind == "i":
-        return reduced.view(np.int64).astype(target_dtype)
-    return reduced.astype(target_dtype)
+    return None if result is None else result[0]

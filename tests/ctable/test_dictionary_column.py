@@ -268,6 +268,7 @@ class TestCTableBehavior:
         ct.append({"vendor": None, "fare": 0.0})
         ct.delete(0)
         assert ct["vendor"].is_null().tolist() == [False, False, False, True]
+        assert ct["vendor"].null_count() == 1
         assert ct["vendor"].to_numpy(masked=True).mask.tolist() == [False, False, False, True]
 
     def test_null_count(self):
@@ -764,7 +765,7 @@ def test_sort_by_keys_on_ranks_not_decoded_strings():
     """sort_by must not decode a dictionary column to sort it.
 
     Sorting by alphabetical rank is sorting by decoded value, so the key can
-    stay int32 -- which skips both the decode and lexsort's string
+    stay int32 and skip both the decode and string
     comparisons.  Correctness alone would not notice the difference, so
     assert on the key dtype as well as the order.
     """
@@ -778,8 +779,10 @@ def test_sort_by_keys_on_ranks_not_decoded_strings():
     t = CTable(Row, new_data={"c": values, "x": list(range(len(values)))})
 
     live = np.arange(len(values))
-    keys = t._build_lex_keys(["c"], [True], live, len(values))
-    assert keys[0].dtype == np.int32
+    keys, descending = t._build_lex_keys(["c"], [True], live)
+    assert descending == [False, False]
+    assert keys[0].dtype == np.bool_
+    assert keys[1].dtype == np.int32
 
     # Ranks must order exactly as Python orders the decoded strings.
     assert list(t.sort_by("c")["c"][:]) == sorted(values)

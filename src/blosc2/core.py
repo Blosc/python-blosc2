@@ -97,7 +97,8 @@ def compress(
         The filter to be activated. The
         default is :py:obj:`Filter.SHUFFLE <Filter>`.
     codec: :class:`Codec` (optional)
-        The compressor used internally in Blosc. The default is :py:obj:`Codec.BLOSCLZ <Codec>`.
+        The default is :py:obj:`Codec.ZSTD <Codec>`. With :py:obj:`Codec.BLIZZ <Codec>`,
+        the default shuffle is omitted because Blizz chooses filters per block.
     _ignore_multiple_size : bool (optional)
         If True, ignores the requirement that the length of `src` must be a multiple of `typesize`.
 
@@ -1301,8 +1302,8 @@ def set_nthreads(nthreads: int) -> int:
     variable (e.g., ``export BLOSC_NTHREADS=1``), which :attr:`~blosc2.nthreads`
     then starts from. While it is set, C-Blosc2 uses it for every compression and
     decompression, over this function and the ``nthreads`` of :class:`CParams` and
-    :class:`DParams`. Expression execution uses native miniexpr scheduling or
-    explicit NumPy fallbacks; NumExpr thread settings do not affect Blosc2.
+    :class:`DParams`. C-Blosc2 schedules built-in expressions.
+    NumExpr thread settings do not affect Blosc2.
 
     The maximum number of threads for Blosc is :math:`2^{31} - 1`. In some
     cases, Blosc gets better results if you set the number of threads
@@ -1430,8 +1431,14 @@ def compressor_list(plugins: bool = False) -> list:
     :func:`~blosc2.set_compressor`
 
     """
-    cap = blosc2.GLOBAL_REGISTERED_CODECS_STOP if plugins else blosc2.DEFINED_CODECS_STOP
-    return [key for key in blosc2.Codec if key.value <= cap]
+    # Older extensions do not expose the native compressor list.
+    builtin = getattr(blosc2_ext, "BUILTIN_CODECS", ("BLOSCLZ", "LZ4", "LZ4HC", "ZLIB", "ZSTD"))
+    return [
+        key
+        for key in blosc2.Codec
+        if key.name in builtin
+        or (plugins and blosc2.DEFINED_CODECS_STOP < key.value <= blosc2.GLOBAL_REGISTERED_CODECS_STOP)
+    ]
 
 
 def set_blocksize(blocksize: int = 0) -> None:

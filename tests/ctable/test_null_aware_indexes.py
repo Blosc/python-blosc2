@@ -211,7 +211,7 @@ def test_the_sentinel_storage_gets_the_same_answer(tmp_path):
     assert t["a"].max() == max(live)
 
 
-def test_nulls_in_the_straddling_block_are_skipped_by_hand(tmp_path):
+def test_native_summary_fold_skips_tail_nulls(tmp_path, monkeypatch):
     """The one block the summaries cannot cover is rescanned, and that rescan
     has to apply the same rule they did."""
     n = 100_003  # big enough for several whole blocks, and not a multiple of one
@@ -227,7 +227,16 @@ def test_nulls_in_the_straddling_block_are_skipped_by_hand(tmp_path):
     t["a"][tail_start + 1] = None
     t.rebuild_index("a")
     assert t["a"]._index_summary_minmax("min") == 0
+    summarize = blosc2.blosc2_ext._index_summaries
+    calls = []
+
+    def observe(*args, **kwargs):
+        calls.append((kwargs["count"], kwargs["prefix_len"]))
+        return summarize(*args, **kwargs)
+
+    monkeypatch.setattr(blosc2.blosc2_ext, "_index_summaries", observe)
     assert t["a"].min() == 0
+    assert calls == [(n, segment_len)]
     assert t["a"].null_count() == 1
 
 

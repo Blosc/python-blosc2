@@ -33,6 +33,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v7
+    - name: Fetch pinned compute dependencies from their GitHub mirrors
+      if: github.ref == 'refs/heads/compute-migration'
+      shell: bash
+      run: bash .github/scripts/use-compute-mirrors.sh
 
     # Experimental tests require the explicit native pair, not the unchanged
     # release dependency. Keep this source override local to numpy-compat CI.

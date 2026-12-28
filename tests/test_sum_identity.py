@@ -6,7 +6,7 @@ import pytest
 import blosc2
 
 pytestmark = pytest.mark.skipif(
-    blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)(),
+    (blosc2.IS_WASM),
     reason="Requires native fixed-leaf sums",
 )
 
@@ -19,11 +19,8 @@ pytestmark = pytest.mark.skipif(
         ("float32", 65, 5, blosc2.Codec.ZSTD),
     ],
 )
-def test_identity_sum(monkeypatch, automatic_native_runtime, dtype, chunks, blocks, codec):
-    from blosc2 import native_graph, resident_execution
+def test_identity_sum(monkeypatch, native_graph_runtime, dtype, chunks, blocks, codec):
 
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
-    monkeypatch.setattr(resident_execution, "MINIMUM_WORKER_ITEMS", 1)
     values = np.random.default_rng(42).normal(size=2051).astype(dtype)
     array = blosc2.asarray(values, chunks=(chunks,), blocks=(blocks,), cparams={"codec": codec})
     baseline = None
@@ -76,11 +73,8 @@ def test_identity_delta_filter():
 
 
 @pytest.mark.parametrize("invalid", [False, True])
-def test_pairwise_fp_flags_with_map_evaluation(monkeypatch, automatic_native_runtime, invalid):
-    from blosc2 import native_graph, resident_execution
+def test_pairwise_fp_flags_with_map_evaluation(monkeypatch, native_graph_runtime, invalid):
 
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
-    monkeypatch.setattr(resident_execution, "MINIMUM_WORKER_ITEMS", 1)
     values = np.zeros(1024)
     values[0] = np.inf if invalid else np.finfo("float64").max
     values[128] = -np.inf if invalid else np.finfo("float64").max

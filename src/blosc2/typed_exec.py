@@ -1,4 +1,4 @@
-"""Opt-in resident lowering to C-Blosc2's private typed boundary.
+"""Resident lowering to C-Blosc2's private typed boundary.
 
 This is Python-expression adaptation, not the restricted native text frontend.
 Numerical validation/inference belongs to core preparation. Admission is
@@ -13,7 +13,46 @@ from functools import lru_cache
 import numpy as np
 
 from . import blosc2_ext
-from .expression_graph import _NUMPY_VALUE_PROMOTION, expression_syntax
+from .expression_graph import (
+    _NUMPY_VALUE_PROMOTION,
+    expression_syntax,
+    parse_expression,
+    requires_numpy1_semantics,
+)
+
+
+@lru_cache(maxsize=32)
+def numpy_complex_contraction(dtype, length, strided, *, map_product=False):
+    """Identify the fused terms in the installed NumPy multiply or accumulate loop."""
+    delta = 2.0 ** (-13 if dtype == np.dtype("complex64") else -27)
+    high, low = 1 + delta, 1 - delta
+    mode = 0
+    for bit, first, second in (
+        (1, complex(high, 1), complex(low, 1)),
+        (2, complex(1, high), complex(1, low)),
+        (4, complex(high, -1), complex(1, low)),
+        (8, complex(1, high), complex(low, -1)),
+    ):
+        # Cancellation leaves delta squared only when the indicated product is fused.
+        if map_product:
+            value = np.multiply(np.full(length, first, dtype), np.full(length, second, dtype))[0]
+        else:
+            probe = np.ones((length, 3) if strided else (length,), dtype=dtype)
+            probe[0], probe[1] = first, second
+            value = np.cumprod(probe, axis=0)[1].flat[0]
+        if (value.real if bit < 4 else value.imag) != 0:
+            mode |= bit
+    return mode
+
+
+@lru_cache(maxsize=2)
+def numpy_complex_division_fused(dtype):
+    delta = 2.0 ** (-13 if dtype == np.dtype("complex64") else -27)
+    # The real numerator cancels exactly unless the multiplication and addition fuse.
+    numerator = np.array([complex(-1, 1 + delta)], dtype)
+    denominator = np.array([complex(1, 1 - delta)], dtype)
+    return bool((numerator / denominator)[0].real)
+
 
 TYPED_RESIDENT_DTYPES = {
     "bool",
@@ -45,9 +84,12 @@ _OPS = {
     "argmax": 13,
     "var": 14,
     "std": 15,
+    "mean": 39,
 }
-_REDUCERS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std"}
+_REDUCERS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std", "mean"}
 _RESIDENT_OPS = frozenset(_OPS)
+_OPS.update({"cumulative_sum": 40, "cumulative_prod": 41})
+_REDUCERS.update({"cumulative_sum", "cumulative_prod"})
 _OPS.update(
     {
         "div": 16,
@@ -77,7 +119,7 @@ _OPS.update(
 )
 
 
-class TypedGraphNotAdmitted(Exception):
+class TypedGraphNotAdmitted(NotImplementedError):
     pass
 
 
@@ -107,7 +149,27 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
         (not is_root and not allow_stages)
         or (
             node["dtype"] != "auto"
-            and (op not in {"sum", "prod", "min", "max"} or node["dtype"] not in TYPED_RESIDENT_DTYPES)
+            and (
+                op
+                not in {
+                    "sum",
+                    "prod",
+                    "min",
+                    "max",
+                    "mean",
+                    "var",
+                    "std",
+                    "cumulative_sum",
+                    "cumulative_prod",
+                }
+                or (
+                    node["dtype"] not in TYPED_RESIDENT_DTYPES
+                    and not (
+                        op in {"sum", "prod", "mean", "var", "std", "cumulative_sum", "cumulative_prod"}
+                        and node["dtype"] in {"complex64", "complex128"}
+                    )
+                )
+            )
         )
         or (node["where"] is not None and not allow_stages)
     ):
@@ -118,7 +180,7 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
             raise TypedGraphNotAdmitted
         axes = tuple(node["axes"])
     ddof = float(node.get("ddof", 0.0))
-    if not math.isfinite(ddof) or ddof < 0.0:
+    if not math.isfinite(ddof):
         raise TypedGraphNotAdmitted
     if op not in {"var", "std"} and ddof != 0.0:
         raise TypedGraphNotAdmitted
@@ -130,64 +192,13 @@ def _lower_reduction_options(op, node, is_root, allow_stages=False):
     return axes, bool(node["keepdims"]), init_dtype, init_scalar, init_weak, ddof
 
 
-def _make_typed_graph_adapter_cls():
+def lower_typed_graph(expression, operands, *, input_dtypes=None, allow_stages=False):
     from .native_graph import GraphAdapter
 
-    class _TypedGraphAdapter(GraphAdapter):
-        def visit(self, node):
-            if isinstance(node, ast.Call):
-                from .utils import MINIEXPR_FUNCTION_ALIASES
-
-                method = False
-                if isinstance(node.func, ast.Name):
-                    name = node.func.id
-                elif isinstance(node.func, ast.Attribute):
-                    name = node.func.attr
-                    method = not (
-                        isinstance(node.func.value, ast.Name) and node.func.value.id in {"np", "numpy"}
-                    )
-                    if method and name not in _REDUCERS:
-                        return super().visit(node)
-                else:
-                    return super().visit(node)
-                name = MINIEXPR_FUNCTION_ALIASES.get(name, name)
-                if name in {"argmin", "argmax", "var", "std"}:
-                    if (method and node.args) or (not method and len(node.args) != 1):
-                        raise ValueError("Native reductions require one expression and keyword options")
-                    value = self.visit(node.func.value if method else node.args[0])
-                    options = {}
-                    for keyword in node.keywords:
-                        if keyword.arg in options:
-                            raise ValueError("Duplicate native reduction keyword")
-                        if keyword.arg == "where":
-                            raise ValueError("Typed executor does not admit reduction where")
-                        if keyword.arg == "dtype" and isinstance(keyword.value, ast.Name):
-                            options[keyword.arg] = keyword.value.id
-                        elif (
-                            keyword.arg == "dtype"
-                            and isinstance(keyword.value, ast.Attribute)
-                            and isinstance(keyword.value.value, ast.Name)
-                            and keyword.value.value.id in {"np", "numpy"}
-                        ):
-                            options[keyword.arg] = keyword.value.attr
-                        else:
-                            options[keyword.arg] = ast.literal_eval(keyword.value)
-                    ddof = options.pop("ddof", 0.0)
-                    if name not in {"var", "std"} and ddof != 0.0:
-                        raise ValueError("Only var/std accept ddof")
-                    idx = self.reduction(name, value, options)
-                    self.nodes[idx]["ddof"] = float(ddof)
-                    return idx
-            return super().visit(node)
-
-    return _TypedGraphAdapter
-
-
-def lower_typed_graph(expression, operands, *, input_dtypes=None, syntax=None, allow_stages=False):
-    tree = expression_syntax(expression)[0].body if syntax is None else syntax
+    tree = expression_syntax(expression)[0].body
     if sum(1 for _ in ast.walk(tree)) > 1024:
         raise TypedGraphNotAdmitted
-    adapter = _make_typed_graph_adapter_cls()(operands, input_dtypes=input_dtypes)
+    adapter = GraphAdapter(operands, input_dtypes=input_dtypes)
     try:
         root = adapter.visit(tree)
     except (ValueError, KeyError, TypeError):
@@ -210,6 +221,18 @@ def lower_typed_graph(expression, operands, *, input_dtypes=None, syntax=None, a
             or (op in _REDUCERS and node.get("dtype", "auto") != "auto")
             else None
         )
+        # NativeGraph AUTO widens to 64 bits. Public expressions follow NumPy's platform width.
+        if (
+            operands
+            and index == root
+            and op in {"sum", "prod"}
+            and dtype is None
+            and np.dtype(np.intp).itemsize == 4
+        ):
+            inferred = parse_expression(expression).infer_dtype(operands)
+            if inferred is None:
+                raise TypedGraphNotAdmitted
+            dtype = inferred.name
         if dtype is not None and dtype not in TYPED_RESIDENT_DTYPES:
             raise TypedGraphNotAdmitted
         scalar = b""
@@ -238,10 +261,7 @@ def lower_typed_graph(expression, operands, *, input_dtypes=None, syntax=None, a
         )
         if op == "function":
             function = node["name"]
-            if function == "where":
-                nodes[-1] = (37, *nodes[-1][1:])
-            else:
-                nodes[-1] = (*nodes[-1], function)
+            nodes[-1] = (37, *nodes[-1][1:]) if function == "where" else (*nodes[-1], function)
         if op in _REDUCERS and node["where"] is not None:
             nodes[-1] = (*nodes[-1], "", node["where"])
     if len(nodes) > 1024 or sum(n[0] == 1 for n in nodes) > 128:
@@ -261,6 +281,7 @@ def prepare_typed_plan(
     integer_powers=False,
     fp_mode=0,
     math_accuracy=0,
+    compiler_cache_key=(),
 ):
     # Cache only descriptor semantics/exact captures. Neither arrays nor results
     # reach this key or the native plan.
@@ -329,12 +350,12 @@ def _typed_input_record(node, overrides, dtypes):
     dtype = np.dtype(expected if declared == "auto" else declared).newbyteorder("=")
     if expected is not None and dtype != np.dtype(expected):
         raise ValueError("Explicit graph input dtype mismatch")
-    if dtype.name not in TYPED_RESIDENT_DTYPES:
+    if dtype.name not in TYPED_RESIDENT_DTYPES and dtype.name not in {"complex64", "complex128"}:
         raise ValueError("Unsupported typed graph input dtype")
     return name, dtype
 
 
-def _typed_node_record(index, original, overrides, dtypes, names):
+def _typed_node_record(index, original, overrides, dtypes, names):  # noqa: C901 -- typed node dispatch
     node = dict(original)
     op = node["op"]
     if op not in _OPS:
@@ -356,7 +377,7 @@ def _typed_node_record(index, original, overrides, dtypes, names):
         dtype, scalar, weak = _encode_scalar_descriptor(node)
         result.update(dtype=dtype, scalar=scalar, weak=weak)
     elif op == "cast":
-        if node["dtype"] not in TYPED_RESIDENT_DTYPES:
+        if node["dtype"] not in TYPED_RESIDENT_DTYPES | {"complex64", "complex128"}:
             raise ValueError("Unsupported typed graph cast")
         result["dtype"] = node["dtype"]
     elif op == "function":
@@ -369,6 +390,12 @@ def _typed_node_record(index, original, overrides, dtypes, names):
         if axes is not None:
             result["axes"] = axes
         result["keepdims"] = keepdims
+        if node.get("array_statistics"):
+            result["array_statistics"] = True
+        if op in {"cumulative_sum", "cumulative_prod"}:
+            result["include_initial"] = node.get("include_initial", False)
+            if "binary16_scan" in node:
+                result["binary16_scan"] = node["binary16_scan"]
         if dtype is not None:
             result.update(initial_dtype=dtype, initial_scalar=scalar, initial_weak=weak)
         if node["where"] is not None:
@@ -386,6 +413,25 @@ def typed_nodes_from_records(records, overrides=None):
     for index, original in enumerate(records):
         descriptor.append(_typed_node_record(index, original, overrides, dtypes, names))
     return descriptor, tuple(names), dtypes
+
+
+def extended_records(nodes, shape, operation):
+    """Reuse the typed graph encoding. Raw sources carry their physical dtype separately."""
+    records, names = [], []
+    for i, node in enumerate(nodes):
+        if node["op"] == "input":
+            records.append({"op": _OPS["input"], "slot": len(names)})
+            names.append(node["name"])
+        else:
+            records.append(_typed_node_record(i, node, None, {}, names))
+    root = records[-1]
+    if operation in {"cumulative_sum", "cumulative_prod"}:
+        dims = list(shape) if "axes" in root else [math.prod(shape)]
+        dims[root.get("axes", (0,))[0]] += root.get("include_initial", False)
+        result = tuple(dims)
+    else:
+        result = _resident_reduction_geometry(shape, root.get("axes"), root.get("keepdims"), operation)[0]
+    return records, names, result
 
 
 def _resident_broadcast_shape(operands, selection):
@@ -500,9 +546,8 @@ def compute_typed_resident_if_eligible(expr, item, tile, options):
 
     output = options.get("out", getattr(expr, "_output", None))
     if (
-        _NUMPY_VALUE_PROMOTION
-        or not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)()
-        or type(expr) is not blosc2.LazyExpr
+        type(expr) is not blosc2.LazyExpr
+        or (_NUMPY_VALUE_PROMOTION and requires_numpy1_semantics(expr.expression, expr.operands))
         or options.keys() - {"_getitem", "out"}
         or type(tile) is not int
         or not 0 < tile < 2**63

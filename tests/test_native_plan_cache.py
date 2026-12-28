@@ -11,7 +11,7 @@ import pytest
 import blosc2
 from blosc2 import native_graph
 
-pytestmark = pytest.mark.usefixtures("automatic_native_runtime")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 def _plan_cache():

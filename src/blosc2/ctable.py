@@ -927,30 +927,32 @@ class RowTransformer:
         if arr.ndim == 0:
             arr = arr.reshape((1,))
         arr = self._apply_selection(arr)
+        return self._batch_result(arr, None)
+
+    def _batch_result(self, values, projection):
+        from .native_graph import compute_column_norm, compute_selected_source
+
+        shape = values.shape if projection is None else projection[2]
         if self.op is None:
-            return np.asarray(arr)
-        axis = self._row_axis_to_batch_axis(arr.ndim, none_means_all_item=True)
-        if self.op == "sum":
-            return np.asarray(np.sum(arr, axis=axis))
-        if self.op == "mean":
-            return np.asarray(np.mean(arr, axis=axis))
-        if self.op == "min":
-            return np.asarray(np.min(arr, axis=axis))
-        if self.op == "max":
-            return np.asarray(np.max(arr, axis=axis))
-        if self.op == "argmin":
-            if self.axis is None:
-                return np.asarray(np.argmin(arr.reshape((arr.shape[0], -1)), axis=1), dtype=np.int64)
-            return np.asarray(np.argmin(arr, axis=axis), dtype=np.int64)
-        if self.op == "argmax":
-            if self.axis is None:
-                return np.asarray(np.argmax(arr.reshape((arr.shape[0], -1)), axis=1), dtype=np.int64)
-            return np.asarray(np.argmax(arr, axis=axis), dtype=np.int64)
+            if projection is None:
+                return np.asarray(values)
+            item, rows, shape = projection
+            expr = blosc2.lazyexpr("values", operands={"values": values})
+            result = compute_selected_source(expr, item, row_ids=rows, source_shape=shape)
+            if result is None:
+                raise TypeError("Unsupported row projection")
+            return result
+        axis = self._row_axis_to_batch_axis(len(shape), none_means_all_item=True)
+        if self.axis is None and self.op in {"argmin", "argmax", "norm"}:
+            if projection is None:
+                values = values.reshape((shape[0], -1))
+            axis = 1
         if self.op == "norm":
-            if self.axis is None:
-                return np.asarray(np.linalg.norm(arr.reshape((arr.shape[0], -1)), ord=self.ord, axis=1))
-            return np.asarray(np.linalg.norm(arr, ord=self.ord, axis=axis))
-        raise ValueError(f"Unsupported row-transformer op {self.op!r}")
+            return np.asarray(compute_column_norm(values, self.ord, axis, projection=projection))
+        if self.op not in {"sum", "mean", "min", "max", "argmin", "argmax"}:
+            raise ValueError(f"Unsupported row-transformer op {self.op!r}")
+        result = _array_reduction(values, self.op, axis=axis, projection=projection)
+        return np.asarray(result, dtype=np.int64 if self.op.startswith("arg") else None)
 
     def evaluate_row(self, row: Mapping[str, Any]):
         arr = np.asarray(row[self.source])
@@ -958,24 +960,103 @@ class RowTransformer:
             arr = arr[self.selection]
         if self.op is None:
             return arr
-        if self.op == "sum":
-            return np.sum(arr, axis=self.axis)
-        if self.op == "mean":
-            return np.mean(arr, axis=self.axis)
-        if self.op == "min":
-            return np.min(arr, axis=self.axis)
-        if self.op == "max":
-            return np.max(arr, axis=self.axis)
-        if self.op == "argmin":
-            return np.asarray(np.argmin(arr, axis=self.axis), dtype=np.int64)
-        if self.op == "argmax":
-            return np.asarray(np.argmax(arr, axis=self.axis), dtype=np.int64)
         if self.op == "norm":
-            return np.linalg.norm(arr, ord=self.ord, axis=self.axis)
-        raise ValueError(f"Unsupported row-transformer op {self.op!r}")
+            from .native_graph import compute_column_norm
+
+            return compute_column_norm(np.asarray(arr), self.ord, self.axis)
+        if self.op not in {"sum", "mean", "min", "max", "argmin", "argmax"}:
+            raise ValueError(f"Unsupported row-transformer op {self.op!r}")
+        result = _array_reduction(np.asarray(arr), self.op, axis=self.axis)
+        return np.asarray(result, dtype=np.int64) if self.op.startswith("arg") else result
 
     def evaluate_existing(self, table: CTable) -> np.ndarray:
-        return self.evaluate_batch({self.source: table[self.source][:]})
+        from .native_graph import column_selection
+
+        col = table[self.source]
+        values = col._raw_col
+        if self.op is None and values.dtype.kind not in "biufc":
+            return self.evaluate_batch({self.source: col[:]})
+        flatten = self.axis is None and self.op in {"argmin", "argmax", "norm"}
+        projection = column_selection(values.shape, col._live_rows(), self.selection, flatten=flatten)
+        return self._batch_result(values, projection)
+
+
+def _column_operand(raw):
+    if raw is None or isinstance(raw, (blosc2.NDArray, blosc2.LazyExpr)):
+        return raw
+    return blosc2.lazyexpr("values", operands={"values": raw})
+
+
+def _array_reduction(values, op, *, axis=None, dtype=None, ddof=0, rows=None, projection=None):
+    """Map selected rows, optionally reducing with NumPy accumulator conventions."""
+    from .expression_graph import reduction_axes
+    from .native_graph import column_selection, compute_selected_source
+
+    if isinstance(axis, tuple):
+        if op.startswith("arg"):
+            raise TypeError("an integer is required for the axis")
+        axis = tuple(map(operator.index, axis))
+    elif axis is not None:
+        axis = operator.index(axis)
+    item, ids, shape = projection or column_selection(values.shape, rows)
+    axes = reduction_axes(shape, axis)
+    if dtype is None and op in {"sum", "mean", "std"}:
+        dtype = values.dtype.newbyteorder("=")
+        if dtype.kind in "biu":
+            dtype = (
+                np.promote_types(dtype, np.uintp if dtype.kind == "u" else np.intp)
+                if op == "sum"
+                else np.dtype("f8")
+            )
+        elif op == "std" and dtype.kind == "c":
+            dtype = None
+    if op in {"mean", "std"} and axes and any(shape[a] == 0 for a in axes):
+        import warnings
+
+        message = "Mean of empty slice." if op == "mean" else "Degrees of freedom <= 0 for slice"
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+        result = np.full(tuple(n for i, n in enumerate(shape) if i not in axes), np.nan, dtype=dtype)
+    else:
+        expr = (
+            values
+            if type(values) is blosc2.LazyExpr
+            else blosc2.lazyexpr("values", operands={"values": values})
+        )
+        result = compute_selected_source(
+            expr,
+            item,
+            operation=op,
+            axis=axis,
+            dtype=dtype,
+            ddof=ddof,
+            row_ids=ids,
+            source_shape=shape if projection is not None else None,
+        )
+        if result is None:
+            raise TypeError(f"Unsupported {op} for array column with dtype {values.dtype}")
+    return result[()] if result.ndim == 0 else result
+
+
+def _column_statistic(values, op, mask, **kwargs):
+    try:
+        return float(getattr(values, op)(dtype=np.float64, where=mask, **kwargs))
+    except ValueError as exc:
+        if "mean of an empty array" not in str(exc):
+            raise
+        return float("nan")
+
+
+def _column_extremum(values, op, mask, subject):
+    if mask is None:
+        return getattr(values, op)()
+    # A filtered reduction signals an empty domain. An identity-filled
+    # reduction would need a separate count to distinguish that case.
+    try:
+        return getattr(mask.where(values), op)()
+    except ValueError as exc:
+        if not any(msg in str(exc) for msg in ("zero-size array to reduction", "Extremum of an empty")):
+            raise
+        raise ValueError(f"{op}() called on {subject} where all values are null.") from None
 
 
 class NullableExpr:
@@ -1170,24 +1251,14 @@ class NullableExpr:
 
     def mean(self, *, where=None):
         """Mean of live, non-null values; NaN when every value is null."""
-        try:
-            return float(self._expr.mean(where=self._reduction_mask(where), dtype=np.float64))
-        except ValueError:
-            return float("nan")
+        return _column_statistic(self._expr, "mean", self._reduction_mask(where))
 
     def std(self, ddof: int = 0, *, where=None):
-        """Standard deviation of live, non-null values; NaN when every value is null."""
-        try:
-            return float(self._expr.std(where=self._reduction_mask(where), dtype=np.float64, ddof=ddof))
-        except ValueError:
-            return float("nan")
+        """Standard deviation of live, non-null values. Return NaN when every value is null."""
+        return _column_statistic(self._expr, "std", self._reduction_mask(where), ddof=ddof)
 
     def _minmax(self, op: str, where):
-        mask = self._reduction_mask(where)
-        count = int(mask.where(blosc2.ones(self._expr.shape, dtype=np.int64), 0).sum(dtype=np.int64))
-        if count == 0:
-            raise ValueError(f"{op}() called on an expression where all values are null.")
-        return getattr(self._expr, op)(where=mask)
+        return _column_extremum(self._expr, op, self._reduction_mask(where), "an expression")
 
     def min(self, *, where=None):
         """Minimum of live, non-null values; raises ``ValueError`` if all are null."""
@@ -1347,26 +1418,21 @@ class NullableBoolExpr(blosc2.LazyExpr):
     # Reading the third value
     # ------------------------------------------------------------------
 
-    def _logical(self, pred) -> np.ndarray:
-        """A physical boolean channel as one flag per live row."""
-        arr = pred.compute() if isinstance(pred, blosc2.LazyExpr) else pred
-        return np.asarray(arr[:])[_live_positions(self._table)]
-
     def is_null(self) -> np.ndarray:
         """Boolean array, True where this predicate's value is unknown.
 
         One flag per live row, matching :meth:`Column.is_null`.  These are
         exactly the rows ``where()`` drops without them being false.
         """
-        return self._logical(self._null)
+        return _array_reduction(self._null, None, rows=_live_positions(self._table))
 
     def notnull(self) -> np.ndarray:
         """Boolean array, True where this predicate has a definite value."""
-        return ~self.is_null()
+        return _array_reduction(self._null == 0, None, rows=_live_positions(self._table))
 
     def null_count(self) -> int:
         """How many live rows this predicate is unknown for."""
-        return int(self.is_null().sum())
+        return int(_column_operand(self._null).sum(where=self._table._valid_rows))
 
     def fillna(self, value: bool):
         """Resolve the unknown rows to *value*, giving a two-valued predicate.
@@ -1396,7 +1462,27 @@ def _live_positions(table) -> np.ndarray:
     slp = getattr(table, "_cached_live_positions", None)
     if slp is not None and table.base is not None:
         return slp
-    return np.where(table._valid_rows[:])[0]
+    return blosc2.blosc2_ext._mask_positions(table._valid_rows)
+
+
+def _membership_literals(values, dtype):
+    """Keep only values that survive a round trip through the storage dtype."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        result = []
+        for value in values:
+            if isinstance(value, complex | np.complexfloating) and dtype.kind != "c":
+                value = value.real
+            try:
+                if dtype.kind in "iu":
+                    # NumPy 1 warns on direct construction from an out-of-range integer.
+                    converted = np.asarray(value).astype(dtype, copy=False).item()
+                else:
+                    converted = np.asarray(value, dtype=dtype).item()
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if converted in values:
+                result.append(converted)
+    return np.asarray(result, dtype=dtype)
 
 
 class Column:
@@ -1549,7 +1635,7 @@ class Column:
         slp = getattr(self._table, "_cached_live_positions", None)
         if slp is not None and self._table.base is not None:
             return slp
-        return np.where(self._valid_rows[:])[0]
+        return blosc2.blosc2_ext._mask_positions(self._valid_rows)
 
     def _physical_index(self, key: int) -> int:
         """Physical position of logical row *key*, honouring the view's order."""
@@ -1664,6 +1750,9 @@ class Column:
                 pos_true = int(_slp[key])
             else:
                 pos_true = _find_physical_index(self._valid_rows, key)
+            if self.is_computed:
+                cc = self._table._computed_cols[self._col_name]
+                return self._table._computed_values(cc, slice(pos_true, pos_true + 1)).reshape(())
             mask = self._nulls.valid_array()
             if mask is not None and not mask[int(pos_true)]:
                 return None
@@ -1672,6 +1761,18 @@ class Column:
             return self._maybe_decode_timestamp_values(self._raw_col[int(pos_true)])
 
         elif isinstance(key, slice):
+            if self.is_computed:
+                rows = self._live_rows()
+                if rows is None:
+                    rows = key
+                elif isinstance(rows, slice):
+                    chosen = range(*rows.indices(len(self._valid_rows)))[key]
+                    if not chosen:
+                        return np.empty(0, dtype=self.dtype)
+                    rows = slice(chosen.start, None if chosen.stop < 0 else chosen.stop, chosen.step)
+                else:
+                    rows = rows[key]
+                return self._table._computed_values(self._table._computed_cols[self._col_name], rows)
             # Identity fast path: when logical positions equal physical ones, a
             # logical slice is a physical slice.  Read it straight from the
             # underlying NDArray, skipping the O(nrows) live-position scan and
@@ -1681,12 +1782,7 @@ class Column:
             # UTF8Array slices itself efficiently (offsets+bytes span read),
             # so it takes the fast path too instead of the index-gather one.
             if (
-                not (
-                    self.is_computed
-                    or self.is_list
-                    or self.is_dictionary
-                    or (self.is_varlen_scalar and not self.is_utf8)
-                )
+                not (self.is_list or self.is_dictionary or (self.is_varlen_scalar and not self.is_utf8))
                 and self._has_identity_positions()
             ):
                 return self._mask_selected_values(
@@ -1705,10 +1801,6 @@ class Column:
                     spec = self._table._schema.columns_by_name[self._col_name].spec
                     return np.empty((0, *spec.item_shape), dtype=self.dtype)
                 return np.array([], dtype=self.dtype)
-            if self.is_computed:
-                lo, hi = int(selected_pos.min()), int(selected_pos.max())
-                chunk = np.asarray(self._raw_col[lo : hi + 1])
-                return chunk[selected_pos - lo]
             if self.is_list or self.is_varlen_scalar or self.is_dictionary:
                 return self._mask_selected_values(self._raw_col[selected_pos], selected_pos)
             return self._mask_selected_values(
@@ -1724,8 +1816,7 @@ class Column:
             all_pos = self._resolve_live_positions()
             phys_indices = all_pos[key]
             if self.is_computed:
-                raw_np = np.asarray(self._raw_col[:])
-                return raw_np[phys_indices]
+                return self._table._computed_values(self._table._computed_cols[self._col_name], phys_indices)
             if self.is_list or self.is_varlen_scalar or self.is_dictionary:
                 return self._mask_selected_values(self._raw_col[phys_indices], phys_indices)
             return self._mask_selected_values(
@@ -1736,8 +1827,7 @@ class Column:
             real_pos = self._resolve_live_positions()
             phys_indices = np.array([real_pos[i] for i in key], dtype=np.int64)
             if self.is_computed:
-                raw_np = np.asarray(self._raw_col[:])
-                return raw_np[phys_indices]
+                return self._table._computed_values(self._table._computed_cols[self._col_name], phys_indices)
             if self.is_list or self.is_varlen_scalar or self.is_dictionary:
                 return self._mask_selected_values(self._raw_col[phys_indices], phys_indices)
             return self._mask_selected_values(
@@ -1787,7 +1877,7 @@ class Column:
                 raise IndexError(
                     f"Boolean mask length {len(key)} does not match number of live rows {n_live}."
                 )
-            all_pos = np.where(self._valid_rows[:])[0]
+            all_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
             phys_indices = all_pos[key]
             mask_np = np.zeros(len(self._table._valid_rows), dtype=np.bool_)
             mask_np[phys_indices] = True
@@ -1875,7 +1965,7 @@ class Column:
                 raise IndexError(
                     f"Boolean mask length {len(key)} does not match number of live rows {n_live}."
                 )
-            all_pos = np.where(self._valid_rows[:])[0]
+            all_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
             phys_indices = all_pos[key]
             value, valid = self._nulls.coerce_batch(value, len(phys_indices))
             value = self._coerce_timestamp_write(value)
@@ -1999,7 +2089,7 @@ class Column:
             yield from self._iter_chunks_computed(size=None)
             return
         if self.is_list or self.is_varlen_scalar:
-            yield from self._raw_col[np.where(self._valid_rows[:])[0]]
+            yield from self._raw_col[blosc2.blosc2_ext._mask_positions(self._valid_rows)]
             return
         for chunk_start, actual_size, mask_chunk in _iter_true_segments(self._valid_rows):
             data_chunk = self._raw_col[chunk_start : chunk_start + actual_size]
@@ -2026,7 +2116,7 @@ class Column:
             if slp is not None and self._table.base is not None:
                 preview_pos = np.asarray(slp[:preview_len])
             else:
-                preview_pos = np.where(self._valid_rows[:])[0][:preview_len]
+                preview_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)[:preview_len]
             if self.is_dictionary or self.is_varlen_scalar:
                 preview_values = self._raw_col[preview_pos]
             elif len(preview_pos) == 0:
@@ -2095,13 +2185,15 @@ class Column:
         if cbytes is not None:
             lines.append(f"  cbytes     : {format_nbytes_info(cbytes)}")
         if rows and self.dtype is not None and self.dtype.kind in "biufc":
-            flat = np.asarray(self[:]).reshape(rows, -1)
-            norms = np.linalg.norm(flat, axis=1)
+            from .native_graph import column_selection, compute_column_norm
+
+            projection = column_selection(raw.shape, self._live_rows(), flatten=True)
+            norms = compute_column_norm(raw, None, 1, projection=projection)
             lines.append(
                 "  row stats  : "
-                f"min(norm(axis=1))={norms.min():.6g}, "
-                f"mean(norm(axis=1))={norms.mean():.6g}, "
-                f"max(norm(axis=1))={norms.max():.6g}"
+                f"min(norm(axis=1))={_array_reduction(norms, 'min'):.6g}, "
+                f"mean(norm(axis=1))={_array_reduction(norms, 'mean'):.6g}, "
+                f"max(norm(axis=1))={_array_reduction(norms, 'max'):.6g}"
             )
         text = "\n".join(lines)
         print(text)
@@ -2595,41 +2687,6 @@ class Column:
             return self._null_aware_compare(other, self._raw_col == int(not other))
         return self._null_aware_compare(other, self._raw_col != self._coerce_timestamp_operand(other))
 
-    def _utf8_chunked_bool(self, fn, *, chunk_size: int = 65536) -> np.ndarray:
-        """Apply ``fn(chunk, start, stop)`` over this utf8 column's logical rows.
-
-        *fn* returns a boolean array for each ``StringDType`` chunk read from
-        the underlying :class:`~blosc2._utf8_array.UTF8Array`.  Returns a
-        physical-length (``_valid_rows``-length) boolean NumPy array; rows
-        beyond the column's logical length are left ``False``.
-        """
-        arr = self._raw_col
-        n_phys = len(self._table._valid_rows)
-        n_logical = len(arr)
-        result = np.zeros(n_phys, dtype=np.bool_)
-        for start in range(0, n_logical, chunk_size):
-            stop = min(start + chunk_size, n_logical)
-            result[start:stop] = fn(arr[start:stop], start, stop)
-        return result
-
-    def _utf8_chunked_bytes(self, fn, *, chunk_size: int = 65536) -> np.ndarray:
-        """Apply ``fn(arr, start, stop)`` over this utf8 column's logical rows.
-
-        Like :meth:`_utf8_chunked_bool`, but *fn* operates directly on the
-        underlying :class:`~blosc2._utf8_array.UTF8Array` (raw offsets/bytes)
-        instead of a materialized ``StringDType`` chunk, so no per-row decode
-        happens.  Returns a physical-length boolean NumPy array; rows beyond
-        the column's logical length are left ``False``.
-        """
-        arr = self._raw_col
-        n_phys = len(self._table._valid_rows)
-        n_logical = len(arr)
-        result = np.zeros(n_phys, dtype=np.bool_)
-        for start in range(0, n_logical, chunk_size):
-            stop = min(start + chunk_size, n_logical)
-            result[start:stop] = fn(arr, start, stop)
-        return result
-
     def _utf8_compare(self, numpy_op, other):
         """Comparison predicate for a utf8 column.
 
@@ -2654,85 +2711,47 @@ class Column:
             f"or another utf8 Column, got {type(other).__name__!r}."
         )
 
+    _UTF8_OPERATIONS: ClassVar[dict] = {
+        np.equal: "eq",
+        np.not_equal: "ne",
+        np.less: "lt",
+        np.less_equal: "le",
+        np.greater: "gt",
+        np.greater_equal: "ge",
+    }
+
     def _utf8_compare_column(self, numpy_op, other: Column):
-        """Column-vs-Column comparison, evaluated chunk by chunk on decoded
-        ``StringDType`` values since the expression engines do not operate on them.
-        """
-        other_arr = other._raw_col
-        nv = self.null_value
-        other_nv = other.null_value
-        # Mask storage keeps nullity out of the values, so the side channel is
-        # the only thing that can exclude a null here; the fill it left behind
-        # ("" for utf8) is an ordinary string that compares like any other.
-        valid = self._nulls.valid_array()
-        other_valid = other._nulls.valid_array()
-
-        def fn(chunk, start, stop):
-            rhs = other_arr[start:stop]
-            res = numpy_op(chunk, rhs)
-            if nv is not None:
-                res &= chunk != nv
-            if other_nv is not None:
-                res &= rhs != other_nv
-            if valid is not None:
-                res &= np.asarray(valid[start:stop], dtype=bool)
-            if other_valid is not None:
-                res &= np.asarray(other_valid[start:stop], dtype=bool)
-            return res
-
-        raw = self._utf8_chunked_bool(fn)
+        values = self._raw_col
+        rhs = other._raw_col
+        size = np.broadcast_shapes(values.shape, rhs.shape)[0]
+        raw = values.compare_span(
+            rhs,
+            self._UTF8_OPERATIONS[numpy_op],
+            0,
+            size,
+            size=len(self._table._valid_rows),
+            valid=self._nulls.valid_array(),
+            sentinel=self.null_value,
+            other_valid=other._nulls.valid_array(),
+            other_sentinel=other.null_value,
+        )
         return self._utf8_kleene(blosc2.asarray(raw) & self._lazy_valid_rows(), other)
 
     def _utf8_scalar_mask(self, numpy_op, value: str) -> np.ndarray:
-        """Raw physical-length boolean mask for ``column <numpy_op> value``.
-
-        Compares raw UTF-8 bytes with no decode to ``StringDType``, via
-        :meth:`~blosc2._utf8_array.UTF8Array.equal_mask_span` /
-        :meth:`~blosc2._utf8_array.UTF8Array.order_masks_span`.  A null never
-        satisfies any comparison.  Not intersected with the live-row mask --
-        see :meth:`_utf8_compare_scalar` for that.
-        """
-        nv = self.null_value
-        # Under mask storage there is no sentinel string to compare away: a null
-        # row holds the empty-string fill, which is a perfectly ordinary value
-        # here (and one other rows may legitimately share).  The sidecar is the
-        # only thing that can tell the two apart.
-        valid = self._nulls.valid_array()
-
+        """Physical mask with null rows excluded, before applying row visibility."""
         indexed = self._utf8_index_mask(numpy_op, value)
         if indexed is not None:
             return indexed
-
-        if numpy_op in (np.equal, np.not_equal):
-
-            def fn(arr, start, stop):
-                res = arr.equal_mask_span(value, start, stop)
-                if numpy_op is np.not_equal:
-                    res = ~res
-                if nv is not None:
-                    res &= ~arr.equal_mask_span(nv, start, stop)
-                if valid is not None:
-                    res &= np.asarray(valid[start:stop], dtype=bool)
-                return res
-        else:
-
-            def fn(arr, start, stop):
-                lt, gt = arr.order_masks_span(value, start, stop)
-                if numpy_op is np.less:
-                    res = lt
-                elif numpy_op is np.less_equal:
-                    res = ~gt
-                elif numpy_op is np.greater:
-                    res = gt
-                else:  # np.greater_equal
-                    res = ~lt
-                if nv is not None:
-                    res = res & ~arr.equal_mask_span(nv, start, stop)
-                if valid is not None:
-                    res = res & np.asarray(valid[start:stop], dtype=bool)
-                return res
-
-        return self._utf8_chunked_bytes(fn)
+        values = self._raw_col
+        return values.compare_span(
+            value,
+            self._UTF8_OPERATIONS[numpy_op],
+            0,
+            len(values),
+            size=len(self._table._valid_rows),
+            valid=self._nulls.valid_array(),
+            sentinel=self.null_value,
+        )
 
     #: Rank predicate implied by each comparison, given the literal's insertion
     #: point ``lo`` and whether the literal is itself in the vocabulary.
@@ -2815,7 +2834,7 @@ class Column:
         nv = self.null_value
         if nv is None:
             return None
-        return self._utf8_chunked_bytes(lambda arr, start, stop: arr.equal_mask_span(nv, start, stop))
+        return self._raw_col.compare_span(nv, "eq", 0, len(self._raw_col), size=n_phys)
 
     def _utf8_kleene(self, true_pred, other: Column | None = None):
         """Attach the deferred null channel to a utf8 comparison result."""
@@ -2864,7 +2883,8 @@ class Column:
         sorted_vocab = cache.get(key)
         if sorted_vocab is None:
             cache.clear()
-            sorted_vocab = np.sort(np.asarray(list(dc.dictionary), dtype=np.str_))
+            vocab = np.asarray(dc.dictionary, dtype="U")
+            sorted_vocab = vocab[blosc2.blosc2_ext._native_order_keys([vocab])]
             cache[key] = sorted_vocab
         lo = int(np.searchsorted(sorted_vocab, value, side="left"))
         if lo >= len(sorted_vocab) or sorted_vocab[lo] != value:
@@ -2969,7 +2989,7 @@ class Column:
         rows :meth:`is_null` reports, and nothing else.  ``pandas.NA`` and a
         ``NaT`` are accepted as spellings of the same request.  A float
         ``NaN`` is **not** one of them -- under mask storage NaN is an ordinary
-        value (decision 6 of the mask-nulls design), so it is matched as data.
+        value (decision 6 of the mask-nulls design), so it compares unequal even to another NaN.
 
         Deliberately **two-valued**, unlike a comparison (see
         :class:`NullableBoolExpr`): this returns a materialized array, and the
@@ -2981,49 +3001,62 @@ class Column:
         testing (no decoding of all values).  Values absent from the
         dictionary are treated as not-present.
 
-        For non-dictionary columns this decodes all live values and tests
-        membership in a set.
+        For scalar and UTF-8 columns the native engine keeps a set of
+        candidates and compares the stored values in bounded batches.
         """
-        if self.is_dictionary:
-            # Its own path already answers None with the reserved null code.
-            return self._dictionary_isin(values)
+        self._ensure_not_stale()
         values = list(values)
         wants_null = any(is_na_marker(v) for v in values)
         test_set = {v for v in values if not is_na_marker(v)}
+        if (
+            self.is_dictionary
+            or self.is_utf8
+            or (self.dtype is not None and self.dtype.kind in "biufcSUmM" and not self.is_ndarray)
+        ):
+            return self._scalar_isin(test_set, wants_null)
 
+        # Object equality for variable-length Python objects may invoke user code.
         live_values = self[:]
         if isinstance(live_values, np.ndarray):
             live_values = live_values.tolist()
         found = np.array([v in test_set for v in live_values], dtype=bool)
-
-        nulls = self._nulls.null_mask()
-        if nulls.any():
-            found[nulls] = wants_null
+        found[self._nulls.null_mask()] = wants_null
         return found
 
-    def _dictionary_isin(self, values) -> np.ndarray:
-        """Return a boolean array for in-membership tests against a dictionary column."""
-        dc = self._raw_col  # DictionaryColumn
-        spec = self._table._schema.columns_by_name[self._col_name].spec
-        valid = self._valid_rows
-        live_pos = np.where(valid[:])[0]
-        if len(live_pos) == 0:
-            return np.zeros(0, dtype=bool)
-        # Map requested values to codes, ignoring absent values.
-        target_codes: set[int] = set()
-        for v in values:
-            if v is None:
-                target_codes.add(spec.null_code)
-            elif isinstance(v, str):
-                with contextlib.suppress(KeyError):
-                    target_codes.add(dc.value_to_code(v))
-        if not target_codes:
-            return np.zeros(len(live_pos), dtype=bool)
-        live_codes = dc.codes[live_pos]
-        mask = np.zeros(len(live_codes), dtype=bool)
-        for code in target_codes:
-            mask |= live_codes == np.int32(code)
-        return mask
+    def _scalar_input(self):
+        if self.is_computed:
+            return np.asarray(self[:]), None, None, False, None, None
+        if self.is_dictionary:
+            spec = self._table._schema.columns_by_name[self._col_name].spec
+            return self._raw_col.codes, None, spec.null_code, False, None, None
+        return self._group_input()
+
+    def _scalar_isin(self, values, wants_null):
+        rows = None if self.is_computed else self._live_rows()
+        source = self._scalar_input()
+        if self.is_dictionary:
+            dc = self._raw_col
+            codes = []
+            for value in values:
+                if isinstance(value, str):
+                    with contextlib.suppress(KeyError):
+                        codes.append(dc.value_to_code(value))
+            targets = np.asarray(codes, dtype=dc.codes.dtype)
+        else:
+            if self.is_utf8:
+                from ._utf8_array import utf8_literal_column
+
+                right = utf8_literal_column([v for v in values if isinstance(v, str)])
+            else:
+                dtype = source[0].dtype
+                if self._timestamp_spec is not None:
+                    dtype = np.dtype(f"datetime64[{self._timestamp_spec.unit}]")
+                targets = _membership_literals(values, dtype).view(source[0].dtype)
+        if not self.is_utf8:
+            right = (targets, None, None, False, None, None)
+        if isinstance(rows, slice):
+            return blosc2.blosc2_ext._column_isin(source, right, wants_null, rows.stop)
+        return blosc2.blosc2_ext._column_isin(source, right, wants_null, len(self), rows)
 
     def __gt__(self, other):
         if self.is_utf8:
@@ -3194,7 +3227,7 @@ class Column:
             values = list(data)
             if len(values) != len(self):
                 raise ValueError(f"assign() requires {len(self)} values (live rows), got {len(values)}.")
-            live_pos = np.where(self._valid_rows[:])[0]
+            live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
             for pos, cell in zip(live_pos, values, strict=True):
                 self._raw_col[int(pos)] = cell
             root = self._table._root_table
@@ -3227,7 +3260,7 @@ class Column:
             arr = arr.astype(self.dtype)
         except (ValueError, OverflowError) as exc:
             raise TypeError(f"Cannot coerce data to column dtype {self.dtype!r}: {exc}") from exc
-        live_pos = np.where(self._valid_rows[:])[0]
+        live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
         self._raw_col[live_pos] = arr
         # assign() replaces every live value, so validity is replaced wholesale
         # too: rows this batch did not mark null must come back valid even if a
@@ -3275,7 +3308,7 @@ class Column:
             self._assign_validity(np.arange(n_phys, dtype=np.intp), valid)
             return
         current = list(raw[:])
-        live_pos = np.flatnonzero(self._valid_rows[:n_phys])
+        live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
         for pos, value in zip(live_pos, values, strict=True):
             current[int(pos)] = value
         raw.set_all(current)
@@ -3372,41 +3405,72 @@ class Column:
         mask = np.broadcast_to(null.reshape((-1,) + (1,) * (arr.ndim - 1)), arr.shape).copy()
         return np.ma.MaskedArray(arr, mask=mask, copy=False)
 
-    def _nonnull_chunks(self):
-        """Yield chunks of live, non-null values.
+    def _group_input(self):
+        from .groupby import group_column
 
-        Each yielded array has the null values removed.  If this column has no
-        null channel this behaves identically to :meth:`iter_chunks`.
-        """
-        yield from self._nulls.nonnull_chunks()
+        self._ensure_not_stale()
+        if self.is_computed:
+            return self._raw_col, None, None, False, None, None
+        return group_column(self._table, self._col_name)
+
+    def _frequencies(self, *, by_size):
+        live = self._valid_rows
+        if self.is_list or self.is_ndarray or (self.is_varlen_scalar and not self.is_utf8):
+            # Variable Python objects need the host hash/compare protocol.
+            objects = np.fromiter((v for v in self if v is not None), dtype=object)
+            column = (objects, None, None, False, None, None)
+            live = None
+        else:
+            column = self._group_input()
+        (keys, _), (counts, _) = blosc2.blosc2_ext._group_reduce_native(
+            [column], 1, [("size", 0)], live, "size_desc" if by_size else True, True, 0
+        )
+        if self.is_dictionary:
+            keys = self._raw_col.decode_batch(keys)
+        return np.asarray(keys, dtype=self.dtype), counts
 
     def unique(self) -> np.ndarray:
-        """Return sorted array of unique live, non-null values.
-
-        Null sentinel values are excluded.
-        Processes data in chunks — never loads the full column at once.
-        """
-        seen: set = set()
-        for chunk in self._nonnull_chunks():
-            seen.update(chunk.tolist())
-        return np.array(sorted(seen), dtype=self.dtype)
+        """Return sorted unique live, non-null values."""
+        return self._frequencies(by_size=False)[0]
 
     def value_counts(self) -> dict:
-        """Return a ``{value: count}`` dict sorted by count descending.
+        """Return live, non-null value counts in decreasing frequency order.
 
-        Null sentinel values are excluded.
-        Processes data in chunks — never loads the full column at once.
+        Equal counts keep first-occurrence order.
 
         Example
         -------
         >>> t["active"].value_counts()
         {True: 8432, False: 1568}
         """
-        counts: dict = {}
-        for chunk in self._nonnull_chunks():
-            for val in chunk.tolist():
-                counts[val] = counts.get(val, 0) + 1
-        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+        keys, counts = self._frequencies(by_size=True)
+        return dict(zip(keys.tolist(), counts.tolist(), strict=True))
+
+    def _group_extremum(self, op, where=None):
+        if where is not None:
+            return getattr(self._table.where(self._normalize_sum_where(where))[self._col_name], op)()
+        column, live = self._group_input(), self._valid_rows
+        if (
+            op.startswith("arg")
+            and self._table.base is not None
+            and self._table._cached_live_positions is not None
+        ):
+            # Logical row numbers in a sorted view differ from physical traversal order.
+            values = np.asarray(self[:])
+            null = self._reduction_null_mask(values)
+            column = (values, None if null is None else ~null, None, False, None, None)
+            live = None
+        agg = {"all": "min", "any": "max"}.get(op, op)
+        ((items, valid),) = blosc2.blosc2_ext._group_reduce_native(
+            [column], 0, [(agg, 0)], live, False, True, 0
+        )
+        if op in {"any", "all"}:
+            return bool(items[0]) if len(items) and valid[0] else op == "all"
+        if not len(items):
+            raise ValueError(f"{op}() called on an empty column.")
+        if not valid[0]:
+            raise ValueError(f"{op}() called on a column where all values are null.")
+        return int(items[0]) if op.startswith("arg") else items[0]
 
     # ------------------------------------------------------------------
     # Aggregate helpers
@@ -3470,10 +3534,6 @@ class Column:
         columns, which lets the miniexpr reduction fast path run for common
         no-deletes/no-filtered-view cases.
         """
-        raw = self._raw_col
-        if not isinstance(raw, (blosc2.NDArray, blosc2.LazyExpr)):
-            return NotImplemented
-
         table_n_rows = self._table._known_n_rows()
         all_rows_visible = (
             self._mask is None and table_n_rows is not None and table_n_rows == len(self._table._valid_rows)
@@ -3484,47 +3544,7 @@ class Column:
         nonnull = self._nulls.valid_pred()
         if nonnull is not None:
             mask = nonnull if mask is None else mask & nonnull
-        return mask
-
-    def _sum_lazy_fastpath(self, acc_dtype, where=None, *, jit=None, jit_backend=None):
-        """Try to compute ``sum`` as a pushed-down lazy masked reduction."""
-        if self.is_list or self.is_varlen_scalar or self.dtype is None or self.dtype.kind not in "biufc":
-            return NotImplemented
-
-        raw = self._raw_col
-        if not isinstance(raw, (blosc2.NDArray, blosc2.LazyExpr)):
-            return NotImplemented
-
-        # A lazy masked reduction scans the full physical column.  For very
-        # selective filtered views, the existing iterator can skip all-zero mask
-        # chunks and is usually faster.  Explicit sum(where=...) is already a
-        # direct pushed-down aggregate, so do not apply the density guard there.
-        total_rows = len(self._table._valid_rows)
-        if (
-            where is None
-            and self._table.base is not None
-            and total_rows
-            and self._table.nrows / total_rows < 0.25
-        ):
-            return NotImplemented
-
-        mask = self._lazy_nonnull_mask(where=where)
-        if mask is NotImplemented:
-            return NotImplemented
-
-        try:
-            if mask is None:
-                return raw.sum(dtype=acc_dtype, jit=jit, jit_backend=jit_backend)
-            force_miniexpr = jit is True or jit_backend is not None
-            if force_miniexpr and isinstance(raw, blosc2.NDArray):
-                zero = blosc2.zeros(
-                    raw.shape, dtype=np.dtype(acc_dtype), chunks=raw.chunks, blocks=raw.blocks
-                )
-            else:
-                zero = acc_dtype(0)
-            return blosc2.where(mask, raw, zero).sum(dtype=acc_dtype, jit=jit, jit_backend=jit_backend)
-        except Exception:
-            return NotImplemented
+        return _column_operand(mask)
 
     def _reduction_null_mask(self, arr: np.ndarray) -> np.ndarray | None:
         """Per-live-row null flags for already-materialized values *arr*.
@@ -3542,49 +3562,78 @@ class Column:
             return None
         return channel.mask_for_values(arr)
 
-    def _ndarray_values_for_reduction(self, where=None) -> np.ndarray:
-        arr = np.asarray(self[:])
-        null_mask = self._reduction_null_mask(arr)
-        if null_mask is not None and null_mask.any():
-            arr = arr[~null_mask]
-        if where is None:
-            return arr
-        where = self._normalize_sum_where(where)
-        mask = where.compute() if isinstance(where, blosc2.LazyExpr) else where[:]
-        mask = np.asarray(mask, dtype=bool)
-        if mask.ndim != 1:
-            raise ValueError("Column reduction where= must be a 1-D row mask.")
-        if len(mask) != len(self._table._valid_rows):
-            if len(mask) != len(self):
+    def _live_rows(self):
+        """Keep dense prefixes as slices. Row-wise operations also retain null rows."""
+        if self._has_identity_positions():
+            return None
+        table = self._table
+        if (
+            self._mask is None
+            and table.base is None
+            and table._known_n_rows() == table._last_pos is not None
+        ):
+            return slice(None, table._last_pos)
+        return self._resolve_live_positions()
+
+    def _reduce_view(self, op, **options):
+        # Non-default axes use array semantics, including the column's physical dtype.
+        values = self._raw_col
+        if type(values) in (blosc2.NDArray, blosc2.NDField, np.ndarray):
+            return _array_reduction(values, op, rows=self._live_rows(), **options)
+        return _array_reduction(np.asarray(self[:]), op, **options)
+
+    def _ndarray_nulls(self, rows):
+        # A fixed-shape cell is null only if all its elements are sentinels.
+        col = self._raw_col
+        sentinel = self.null_value
+        missing = (
+            blosc2.isnan(col) if is_nan_sentinel(sentinel) else blosc2.LazyExpr(new_op=(col, "==", sentinel))
+        )
+        return _array_reduction(missing, "all", axis=tuple(range(1, col.ndim)), rows=rows)
+
+    def _null_rows(self, valid=None, *, count=False):
+        if valid is not None:
+            result = _array_reduction(~valid, "sum" if count else None, rows=self._live_rows())
+            return int(result) if count else result
+        if self.is_ndarray:
+            mask = self._ndarray_nulls(self._live_rows())
+            return int(_array_reduction(mask, "sum")) if count else mask
+        if not count:
+            return self._scalar_isin((), True)
+        ((size, _), (present, _)) = blosc2.blosc2_ext._group_reduce_native(
+            [self._scalar_input()], 0, [("size", 0), ("count", 0)], self._valid_rows, False, True, 0
+        )
+        return int(size[0] - present[0]) if len(size) else 0
+
+    def _ndarray_rows(self, where):
+        """Ordered physical rows for a fixed-size column reduction."""
+        channel = self._nulls
+        valid = channel.valid_array() if channel.uses_mask else None
+        sentinel = self.null_value
+        if where is None and valid is None and sentinel is None:
+            return self._live_rows()
+        rows = self._resolve_live_positions()
+        if where is not None:
+            mask = np.asarray(self._normalize_sum_where(where)[:], dtype=bool)
+            if mask.ndim != 1:
+                raise ValueError("Column reduction where= must be a 1-D row mask.")
+            if len(mask) == len(self._table._valid_rows):
+                mask = mask[rows]
+            elif len(mask) != len(rows):
                 raise ValueError(
-                    f"Column reduction where= mask length {len(mask)} does not match live rows {len(self)}."
+                    f"Column reduction where= mask length {len(mask)} does not match live rows {len(rows)}."
                 )
-            if null_mask is not None and len(null_mask) == len(mask):
-                mask = mask[~null_mask]
-            return arr[mask]
-        live_pos = np.where(self._valid_rows[:])[0]
-        row_mask = mask[live_pos]
-        if null_mask is not None and len(null_mask) == len(row_mask):
-            row_mask = row_mask[~null_mask]
-        return arr[row_mask]
+            rows = rows[mask]
+        if valid is not None:
+            rows = rows[valid[rows]]
+        elif sentinel is not None and len(rows):
+            rows = rows[~self._ndarray_nulls(rows)]
+        return rows
 
     def _ndarray_reduce(self, op: str, *, axis=None, dtype=None, where=None, ddof: int = 0):
-        arr = self._ndarray_values_for_reduction(where=where)
-        if op == "sum":
-            return np.sum(arr, axis=axis, dtype=dtype)
-        if op == "mean":
-            return np.mean(arr, axis=axis, dtype=dtype)
-        if op == "min":
-            return np.min(arr, axis=axis)
-        if op == "max":
-            return np.max(arr, axis=axis)
-        if op == "argmin":
-            return np.argmin(arr, axis=axis)
-        if op == "argmax":
-            return np.argmax(arr, axis=axis)
-        if op == "std":
-            return np.std(arr, axis=axis, ddof=ddof, dtype=dtype)
-        raise ValueError(f"Unsupported ndarray reduction {op!r}")
+        return _array_reduction(
+            self._raw_col, op, axis=axis, dtype=dtype, ddof=ddof, rows=self._ndarray_rows(where)
+        )
 
     def sum(self, dtype=None, axis=None, *, where=None, jit=None, jit_backend=None):
         """Sum of all live, non-null values.
@@ -3631,7 +3680,7 @@ class Column:
             self._require_kind("biufc", "sum")
             return self._ndarray_reduce("sum", axis=axis, dtype=dtype, where=where)
         if axis not in (None, 0):
-            return np.sum(self[:], axis=axis, dtype=dtype)
+            return self._reduce_view("sum", axis=axis, dtype=dtype)
         self._require_kind("biufc", "sum")
         where = self._normalize_sum_where(where)
         # Use a wide accumulator to reduce overflow risk
@@ -3649,59 +3698,13 @@ class Column:
                 )
             )
 
-        result = self._sum_lazy_fastpath(acc_dtype, where=where, jit=jit, jit_backend=jit_backend)
-        if result is NotImplemented:
-            if where is not None:
-                return self._table.where(where)[self._col_name].sum(
-                    dtype=dtype, jit=jit, jit_backend=jit_backend
-                )
-            result = acc_dtype(0)
-            for chunk in self._nonnull_chunks():
-                result += chunk.sum(dtype=acc_dtype)
-
+        result = _column_operand(self._raw_col).sum(
+            dtype=acc_dtype, where=self._lazy_nonnull_mask(where), jit=jit, jit_backend=jit_backend
+        )
         # Return in the column's natural dtype when it fits, else keep the requested/wide dtype
         if dtype is None and self.dtype.kind in "biu":
             return int(result)
         return result
-
-    def _lazy_aggregate_fastpath(self, op: str, *, where=None, dtype=None, ddof: int = 0):
-        if self.is_list or self.is_varlen_scalar or self.dtype is None or self.dtype.kind not in "biuf":
-            return NotImplemented
-        raw = self._raw_col
-        if not isinstance(raw, (blosc2.NDArray, blosc2.LazyExpr)):
-            return NotImplemented
-        mask = self._lazy_nonnull_mask(where=where)
-        if mask is NotImplemented:
-            return NotImplemented
-        try:
-            count = None
-            if op in {"min", "max"} and mask is not None:
-                count = int(mask.where(blosc2.ones(raw.shape, dtype=np.int64), 0).sum(dtype=np.int64))
-                if count == 0:
-                    raise ValueError(f"{op}() called on a column where all values are null.")
-            if op == "mean":
-                return float(
-                    raw.mean(dtype=dtype or np.float64)
-                    if mask is None
-                    else raw.mean(where=mask, dtype=dtype or np.float64)
-                )
-            if op == "std":
-                return float(
-                    raw.std(dtype=dtype or np.float64, ddof=ddof)
-                    if mask is None
-                    else raw.std(where=mask, dtype=dtype or np.float64, ddof=ddof)
-                )
-            if op == "min":
-                return raw.min() if mask is None else raw.min(where=mask)
-            if op == "max":
-                return raw.max() if mask is None else raw.max(where=mask)
-        except ValueError:
-            if op in {"mean", "std"}:
-                return float("nan")
-            raise
-        except Exception:
-            return NotImplemented
-        return NotImplemented
 
     def _summary_minmax_source(self):
         """Return ``(sidecar_path, dtype, nullable, nan_is_data, segment_len)``
@@ -3784,104 +3787,42 @@ class Column:
             return None
         return path, dtype, nullable, nan_is_data, int(segment_len)
 
-    def _summary_minmax_tail(self, tail_start, n_live, dtype, nullable, nan_is_data, op):
-        """Reduce by hand the one block the summaries could not cover.
-
-        Its tail is capacity padding, so it has no usable summary entry.  The
-        rescan has to apply exactly the rules the summaries applied: skip the
-        nulls, and decline where a NaN is data and would poison the answer the
-        summaries gave.
-
-        Returns the block's extremum, ``None`` when it holds nothing usable, or
-        ``NotImplemented`` to abandon the shortcut altogether.
-        """
-        try:
-            seg = np.asarray(self[tail_start:n_live])
-        except Exception:
-            return NotImplemented
-        if nullable:
-            null = self._nulls.null_mask_slice(seg, tail_start, n_live)
-            if null is not None:
-                seg = seg[~null]
-        if dtype.kind == "f" and seg.shape[0]:
-            nan = np.isnan(seg)
-            if nan.any():
-                if nan_is_data:
-                    return NotImplemented
-                seg = seg[~nan]
-        if not seg.shape[0]:
-            return None
-        if dtype.kind in "US":
-            return min(seg) if op == "min" else max(seg)
-        return seg.min() if op == "min" else seg.max()
-
     def _index_summary_minmax(self, op: str):
-        """Exact ``min``/``max`` from the column index's block summaries, or
-        ``NotImplemented`` when that shortcut is not applicable (see
-        :meth:`_summary_minmax_source`).
+        """Fold the complete summary blocks and rescan just the live part of the final one."""
+        from blosc2.indexing import (
+            _INDEX_MMAP_MODE,
+            FLAG_ALL_NAN,
+            FLAG_HAS_NAN,
+            _open_sidecar_file,
+            _summary_dtype,
+        )
 
-        Every index kind (SUMMARY/FULL/PARTIAL/BUCKET/OPSI) persists per-block
-        ``(min, max, flags)``, so reducing those is decompression-free (~240x
-        faster than scanning tens of millions of rows).
-
-        The summaries cover the column's *physical* extent, which is padded out
-        to the slot capacity with zeros/empty strings — values that beat any real
-        datum on ``min``.  Only whole blocks below ``n_rows`` are read from the
-        sidecar; the single block straddling the boundary is rescanned (one block
-        decompression, so the shortcut is preserved) and blocks past it dropped.
-        """
         source = self._summary_minmax_source()
-        if source is None:
+        if source is None or not (n_live := self._table._root_table._n_rows):
             return NotImplemented
         path, dtype, nullable, nan_is_data, segment_len = source
-        n_live = self._table._root_table._n_rows
-        if n_live is None or n_live == 0:
-            return NotImplemented
-        n_full = n_live // segment_len  # blocks entirely within the live rows
         try:
-            from blosc2.indexing import _INDEX_MMAP_MODE, FLAG_ALL_NAN, FLAG_HAS_NAN, _open_sidecar_file
-
-            # Read the tiny (min, max, flags) arrays and drop the handle: unlike
-            # the cached _open_level_summary_handle, this releases the file
-            # descriptor immediately (min()/max() must not leak one per table).
-            handle = _open_sidecar_file(path, _INDEX_MMAP_MODE)
-            flags = np.asarray(handle["flags"][:])
-            vals = np.asarray(handle[op][:])
-            del handle
-        except Exception:
+            prefix = _open_sidecar_file(path, _INDEX_MMAP_MODE)
+        except (OSError, RuntimeError, ValueError):
             return NotImplemented
-        if vals.shape[0] == 0:
+        if prefix.shape[0] < n_live // segment_len:
             return NotImplemented
-        # Drop the padded tail: keep only blocks lying wholly below n_rows.
-        flags = flags[:n_full]
-        vals = vals[:n_full]
-        # A float column where NaN is *data* makes numpy min/max return NaN,
-        # but the summary dropped those NaNs — they would disagree, so bail.
-        # On a null-aware index FLAG_HAS_NAN is raised over the valid rows
-        # only, so a mask column's NaN fill does not trip this; a genuine NaN
-        # value does, which is exactly the distinction decision 6 draws.
-        if nan_is_data and bool((flags & FLAG_HAS_NAN).any()):
+        validity = self._table._index_validity(self._col_name)[0] if nullable else None
+        valid, sentinel = validity or (None, None)
+        summary = blosc2.blosc2_ext._index_summaries(
+            self._raw_col,
+            [n_live],
+            _summary_dtype(dtype),
+            count=n_live,
+            valid=valid,
+            sentinel=sentinel,
+            prefix=prefix,
+            prefix_len=segment_len,
+        )[0][0]
+        flags = summary["flags"]
+        if flags & FLAG_ALL_NAN or (nan_is_data and flags & FLAG_HAS_NAN):
             return NotImplemented
-        valid = (flags & FLAG_ALL_NAN) == 0  # also clear on all-null segments
-        vals = vals[valid]
-
-        # The straddling block is not summarisable (its tail is padding), so read
-        # just its live rows.  This is also the whole answer when the column is
-        # shorter than one block, in which case no summary entry is usable.
-        if n_live - n_full * segment_len:
-            seg_val = self._summary_minmax_tail(
-                n_full * segment_len, n_live, dtype, nullable, nan_is_data, op
-            )
-            if seg_val is NotImplemented:
-                return NotImplemented
-            if seg_val is not None:
-                vals = np.concatenate([vals, np.asarray([seg_val], dtype=dtype)])
-
-        if vals.shape[0] == 0:
-            return NotImplemented  # nothing usable → let the scan decide/raise
-        if dtype.kind in "US":
-            return min(vals) if op == "min" else max(vals)
-        return vals.min() if op == "min" else vals.max()
+        return summary[op]
 
     def min(self, axis=None, *, where=None):
         """Minimum live, non-null value.
@@ -3895,7 +3836,7 @@ class Column:
             self._require_kind("biuf", "min")
             return self._ndarray_reduce("min", axis=axis, where=where)
         if axis not in (None, 0):
-            return np.min(self[:], axis=axis)
+            return self._reduce_view("min", axis=axis)
         self._require_kind("biufUS", "min")
         where = self._normalize_sum_where(where)
         if where is None:
@@ -3906,22 +3847,11 @@ class Column:
             if fast_idx is not NotImplemented:
                 return fast_idx
             self._require_nonempty("min")
-        fast = self._lazy_aggregate_fastpath("min", where=where)
-        if fast is not NotImplemented:
-            return fast
-        if where is not None:
-            return self._table.where(where)[self._col_name].min()
-        result = None
-        is_str = self.dtype.kind in "US"
-        for chunk in self._nonnull_chunks():
-            # numpy .min()/.max() don't support string dtypes in recent NumPy;
-            # fall back to Python's built-in min/max which work on any comparable type.
-            chunk_min = min(chunk) if is_str else chunk.min()
-            if result is None or chunk_min < result:
-                result = chunk_min
-        if result is None:
-            raise ValueError("min() called on a column where all values are null.")
-        return result
+        if self.dtype.kind in "US":
+            return self._group_extremum("min", where)
+        return _column_extremum(
+            _column_operand(self._raw_col), "min", self._lazy_nonnull_mask(where), "a column"
+        )
 
     def max(self, axis=None, *, where=None):
         """Maximum live, non-null value.
@@ -3935,7 +3865,7 @@ class Column:
             self._require_kind("biuf", "max")
             return self._ndarray_reduce("max", axis=axis, where=where)
         if axis not in (None, 0):
-            return np.max(self[:], axis=axis)
+            return self._reduce_view("max", axis=axis)
         self._require_kind("biufUS", "max")
         where = self._normalize_sum_where(where)
         if where is None:
@@ -3944,20 +3874,11 @@ class Column:
             if fast_idx is not NotImplemented:
                 return fast_idx
             self._require_nonempty("max")
-        fast = self._lazy_aggregate_fastpath("max", where=where)
-        if fast is not NotImplemented:
-            return fast
-        if where is not None:
-            return self._table.where(where)[self._col_name].max()
-        result = None
-        is_str = self.dtype.kind in "US"
-        for chunk in self._nonnull_chunks():
-            chunk_max = max(chunk) if is_str else chunk.max()
-            if result is None or chunk_max > result:
-                result = chunk_max
-        if result is None:
-            raise ValueError("max() called on a column where all values are null.")
-        return result
+        if self.dtype.kind in "US":
+            return self._group_extremum("max", where)
+        return _column_extremum(
+            _column_operand(self._raw_col), "max", self._lazy_nonnull_mask(where), "a column"
+        )
 
     def argmin(self, axis=None, *, where=None):
         """Index of the minimum live, non-null value.
@@ -3971,20 +3892,9 @@ class Column:
             self._require_kind("biuf", "argmin")
             return self._ndarray_reduce("argmin", axis=axis, where=where)
         if axis not in (None, 0):
-            return np.argmin(self[:], axis=axis)
+            return self._reduce_view("argmin", axis=axis)
         self._require_kind("biuf", "argmin")
-        if where is not None:
-            return self._table.where(self._normalize_sum_where(where))[self._col_name].argmin()
-        arr = np.asarray(self[:])
-        if arr.size == 0:
-            raise ValueError("argmin() called on an empty column.")
-        mask = self._reduction_null_mask(arr)
-        if mask is None:
-            mask = np.zeros(len(arr), dtype=np.bool_)
-        if mask.all():
-            raise ValueError("argmin() called on a column where all values are null.")
-        positions = np.where(~mask)[0]
-        return int(positions[np.argmin(arr[positions])])
+        return self._group_extremum("argmin", where)
 
     def argmax(self, axis=None, *, where=None):
         """Index of the maximum live, non-null value.
@@ -3998,20 +3908,9 @@ class Column:
             self._require_kind("biuf", "argmax")
             return self._ndarray_reduce("argmax", axis=axis, where=where)
         if axis not in (None, 0):
-            return np.argmax(self[:], axis=axis)
+            return self._reduce_view("argmax", axis=axis)
         self._require_kind("biuf", "argmax")
-        if where is not None:
-            return self._table.where(self._normalize_sum_where(where))[self._col_name].argmax()
-        arr = np.asarray(self[:])
-        if arr.size == 0:
-            raise ValueError("argmax() called on an empty column.")
-        mask = self._reduction_null_mask(arr)
-        if mask is None:
-            mask = np.zeros(len(arr), dtype=np.bool_)
-        if mask.all():
-            raise ValueError("argmax() called on a column where all values are null.")
-        positions = np.where(~mask)[0]
-        return int(positions[np.argmax(arr[positions])])
+        return self._group_extremum("argmax", where)
 
     def mean(self, axis=None, *, where=None):
         """Arithmetic mean of all live, non-null values.
@@ -4025,26 +3924,14 @@ class Column:
             self._require_kind("biuf", "mean")
             return self._ndarray_reduce("mean", axis=axis, where=where)
         if axis not in (None, 0):
-            return np.mean(self[:], axis=axis)
+            return self._reduce_view("mean", axis=axis)
         self._require_kind("biuf", "mean")
         where = self._normalize_sum_where(where)
         if where is None and len(self) == 0:
             if self._table.base is not None:
                 return float("nan")
             self._require_nonempty("mean")
-        fast = self._lazy_aggregate_fastpath("mean", where=where)
-        if fast is not NotImplemented:
-            return fast
-        if where is not None:
-            return self._table.where(where)[self._col_name].mean()
-        total = np.float64(0)
-        count = 0
-        for chunk in self._nonnull_chunks():
-            total += chunk.sum(dtype=np.float64)
-            count += len(chunk)
-        if count == 0:
-            return float("nan")
-        return float(total / count)
+        return _column_statistic(_column_operand(self._raw_col), "mean", self._lazy_nonnull_mask(where))
 
     def std(self, ddof: int = 0, axis=None, *, where=None):
         """Standard deviation of all live, non-null values (single-pass, Welford's algorithm).
@@ -4066,44 +3953,18 @@ class Column:
             self._require_kind("biuf", "std")
             return self._ndarray_reduce("std", axis=axis, where=where, ddof=ddof)
         if axis not in (None, 0):
-            return np.std(self[:], axis=axis, ddof=ddof)
+            return self._reduce_view("std", axis=axis, ddof=ddof)
         self._require_kind("biuf", "std")
         where = self._normalize_sum_where(where)
         if where is None and len(self) == 0:
             if self._table.base is not None:
                 return float("nan")
             self._require_nonempty("std")
-        fast = self._lazy_aggregate_fastpath("std", where=where, ddof=ddof)
-        if fast is not NotImplemented:
-            return fast
-        if where is not None:
-            return self._table.where(where)[self._col_name].std(ddof=ddof)
-
-        # Chan's parallel update — combines per-chunk (n, mean, M2) tuples.
-        # This is numerically stable and requires only a single pass.
-        n_total = np.int64(0)
-        mean_total = np.float64(0)
-        M2_total = np.float64(0)
-
-        for chunk in self._nonnull_chunks():
-            chunk = chunk.astype(np.float64)
-            n_b = np.int64(len(chunk))
-            mean_b = chunk.mean()
-            M2_b = np.float64(((chunk - mean_b) ** 2).sum())
-
-            if n_total == 0:
-                n_total, mean_total, M2_total = n_b, mean_b, M2_b
-            else:
-                delta = mean_b - mean_total
-                n_new = n_total + n_b
-                mean_total = (n_total * mean_total + n_b * mean_b) / n_new
-                M2_total += M2_b + delta**2 * n_total * n_b / n_new
-                n_total = n_new
-
-        divisor = n_total - ddof
-        if divisor <= 0:
+        if ddof > 0 and ddof >= len(self):
             return float("nan")
-        return float(np.sqrt(M2_total / divisor))
+        return _column_statistic(
+            _column_operand(self._raw_col), "std", self._lazy_nonnull_mask(where), ddof=ddof
+        )
 
     def norm(self, ord=None, axis=None, *, where=None):
         """Vector/matrix norm of a fixed-shape ndarray column.
@@ -4114,8 +3975,9 @@ class Column:
         if not self.is_ndarray:
             raise TypeError(f"Column.norm() is only supported for ndarray columns, got {self._col_name!r}.")
         self._require_kind("biuf", "norm")
-        arr = self._ndarray_values_for_reduction(where=where)
-        return np.linalg.norm(arr, ord=ord, axis=axis)
+        from .native_graph import compute_column_norm
+
+        return compute_column_norm(self._raw_col, ord, axis, self._ndarray_rows(where))
 
     def any(self) -> bool:
         """Return True if at least one live, non-null value is True.
@@ -4125,7 +3987,9 @@ class Column:
         Short-circuits on the first True found.
         """
         self._require_kind("b", "any")
-        return any(chunk.any() for chunk in self._nonnull_chunks())
+        if self.is_ndarray:
+            return bool(self._ndarray_reduce("any"))
+        return self._group_extremum("any")
 
     def all(self) -> bool:
         """Return True if every live, non-null value is True.
@@ -4135,7 +3999,9 @@ class Column:
         Short-circuits on the first False found.
         """
         self._require_kind("b", "all")
-        return all(chunk.all() for chunk in self._nonnull_chunks())
+        if self.is_ndarray:
+            return bool(self._ndarray_reduce("all"))
+        return self._group_extremum("all")
 
 
 # ---------------------------------------------------------------------------
@@ -4656,7 +4522,7 @@ class _ColumnSummaryAccumulator:
         if start_pos != self._total:
             self.invalidate()
             return
-        from blosc2.indexing import _fill_summaries_from_2d
+        from blosc2.indexing import _compute_segment_summaries
 
         if values.ndim != 1:
             # Not a plain scalar column write (e.g. an ndarray column); summaries
@@ -4671,9 +4537,9 @@ class _ColumnSummaryAccumulator:
         n = buf.shape[0]
         n_complete = n // self.block_len
         if n_complete:
-            data_2d = buf[: n_complete * self.block_len].reshape(n_complete, self.block_len)
-            block_summ = np.empty(n_complete, dtype=self.summary_dtype)
-            _fill_summaries_from_2d(data_2d, block_summ, 0, self.dtype)
+            block_summ = _compute_segment_summaries(
+                buf[: n_complete * self.block_len], self.dtype, self.block_len
+            )
             self._parts.append(block_summ)
         rem = n - n_complete * self.block_len
         self._carry = buf[n_complete * self.block_len :].copy() if rem else None
@@ -4687,12 +4553,11 @@ class _ColumnSummaryAccumulator:
         """
         if not self.valid or self._total != expected_size:
             return None
-        from blosc2.indexing import _fill_summaries_from_2d
+        from blosc2.indexing import _compute_segment_summaries
 
         parts = list(self._parts)
         if self._carry is not None and self._carry.shape[0]:
-            tail = np.empty(1, dtype=self.summary_dtype)
-            _fill_summaries_from_2d(self._carry.reshape(1, -1), tail, 0, self.dtype)
+            tail = _compute_segment_summaries(self._carry, self.dtype, self.block_len)
             parts.append(tail)
         if not parts:
             return np.empty(0, dtype=self.summary_dtype)
@@ -4892,13 +4757,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         cached = getattr(self, "_cached_live_positions", None)
         if cached is not None:
             return cached
-        positions = list(self._iter_live_positions_chunks())
-        if not positions:
-            result = np.empty(0, dtype=np.intp)
-        elif len(positions) == 1:
-            result = positions[0]
-        else:
-            result = np.concatenate(positions).astype(np.intp, copy=False)
+        result = blosc2.blosc2_ext._mask_positions(self._valid_rows).astype(np.intp, copy=False)
         if self.base is not None:
             self._cached_live_positions = result
         return result
@@ -5104,9 +4963,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             self._last_pos = 0
 
             default_chunks, default_blocks = compute_chunks_blocks((expected_size,))
-            # Compute the table-wide shared grid once so both the _valid_rows
-            # mask and the fixed-size columns use it; this keeps where() on the
-            # fast_eval path (the boolean mask is combined with the condition).
+            # Align the mask with fixed-size columns for fused predicates.
             shared_chunks, shared_blocks, aligned_names = self._compute_aligned_grid(
                 self._schema.columns, expected_size
             )
@@ -5681,12 +5538,9 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
     def _compute_aligned_grid(cls, columns, capacity: int):
         """Compute a single chunk/block grid shared by fixed-size columns.
 
-        All 1-D fixed-size scalar columns (no user-pinned grid) are sized to one
-        common ``(chunks, blocks)`` so that lazy expressions over them take the
-        ``fast_eval`` path (which requires identical element-unit chunk/block
-        grids across operands).  The same grid is also applied to the
-        ``_valid_rows`` mask so that ``where()`` keeps the fast path when it
-        combines the condition with the mask.
+        Eligible scalar columns and the validity mask share chunk and block
+        boundaries so fused expressions can read corresponding blocks together.
+        The native executor also accepts independent grids.
 
         The grid is sized for the *median* itemsize of the eligible numeric
         columns (the operands that dominate fused arithmetic), snapped to the
@@ -5802,8 +5656,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             shape = self._column_physical_shape(col, expected_size)
             if col.config.chunks is None and col.config.blocks is None:
                 if col.name in aligned_names:
-                    # Use the table-wide shared grid so lazy expressions over
-                    # this column take the fast_eval path.
                     chunks, blocks = shared_chunks, shared_blocks
                 else:
                     chunks, blocks = self._column_chunks_blocks(col, shape)
@@ -5991,7 +5843,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         **Pinned to the value column's row grid**, not to whatever
         ``compute_chunks_blocks`` would pick for a one-byte bool dtype.  A
         sidecar on its own grid would make every paired read — the
-        chunk-aligned writers, ``_nonnull_chunks``, index-segment alignment —
+        chunk-aligned writers, validity reads, index-segment alignment —
         re-align mask against values on each pass.
 
         Falls back to the table-wide ``_valid_rows`` grid (which is the same
@@ -6189,12 +6041,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         display_rows = _CTABLE_PRINT_OPTIONS["display_rows"] if display_rows is None else display_rows
         if display_rows == 0:
             return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp), nrows
-        _slp = getattr(self, "_cached_live_positions", None)
-        if _slp is not None and self.base is not None:
-            all_pos = _slp
-        else:
-            valid_np = self._valid_rows[:]
-            all_pos = np.where(valid_np)[0]
+        all_pos = _live_positions(self)
         if display_rows < 0 or nrows <= display_rows:  # -1 (or any negative) shows all rows
             return all_pos, np.array([], dtype=all_pos.dtype), 0
 
@@ -6788,7 +6635,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
     def _physical_row_value(self, col_name: str, pos: int):
         cc = self._computed_cols.get(col_name)
         if cc is not None:
-            return self._normalize_scalar_value(np.asarray(self._build_computed_lazy(cc)[pos]).ravel()[0])
+            return self._normalize_scalar_value(self._computed_values(cc, slice(pos, pos + 1))[0])
         spec = self._schema.columns_by_name[col_name].spec
         if getattr(spec, "uses_mask", False):
             # Same reasoning as _row_values_with_nulls: the fill is not part of
@@ -6872,7 +6719,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         """Iterate rows in sorted order without materializing a full copy.
 
         Uses a FULL index when available (no sort needed); otherwise falls
-        back to ``np.lexsort`` on live physical positions.  Yields namedtuple-like
+        back to sorting keys at live physical positions.  Yields namedtuple-like
         row objects in the same way as ``__iter__``.
 
         The sorted positions array is stored as a compressed ``blosc2.NDArray``
@@ -6897,8 +6744,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         """
         cols, ascending = self._normalise_sort_keys(cols, ascending)
 
-        valid_np = self._valid_rows[:]
-        live_pos = np.where(valid_np)[0]
+        live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
         n = len(live_pos)
 
         if n == 0:
@@ -6911,7 +6757,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 sorted_pos = None
 
         if sorted_pos is None:
-            order = np.lexsort(self._build_lex_keys(cols, ascending, live_pos, n))
+            order = blosc2.blosc2_ext._native_order_keys(*self._build_lex_keys(cols, ascending, live_pos))
             sorted_pos = live_pos[order]
 
         if start is not None or stop is not None or step is not None:
@@ -6923,7 +6769,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         del sorted_pos
 
         # physical → logical index mapping
-        phys_to_logical = np.empty(valid_np.shape[0], dtype=np.intp)
+        phys_to_logical = np.empty(len(self._valid_rows), dtype=np.intp)
         phys_to_logical[live_pos] = np.arange(n, dtype=np.intp)
 
         total = len(sorted_pos_nd)
@@ -7222,17 +7068,13 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         self._flush_varlen_columns()
 
         # Collect live physical positions
-        valid_np = self._valid_rows[:]
-        live_pos = np.where(valid_np)[0]
+        live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
         n_live = len(live_pos)
         capacity = max(n_live, 1)
         # True when all live positions are [0, 1, ..., n_live-1] — no gaps or tombstones.
         no_deletions = n_live > 0 and int(live_pos[0]) == 0 and int(live_pos[-1]) == n_live - 1
 
         default_chunks, default_blocks = compute_chunks_blocks((capacity,))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over the saved table take the
-        # fast_eval path on reopen.
         shared_chunks, shared_blocks, aligned_names = self._compute_aligned_grid(
             self._schema.columns, capacity
         )
@@ -7594,8 +7436,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
 
         mem_storage = InMemoryTableStorage()
         bool_chunks, bool_blocks = compute_chunks_blocks((capacity,), dtype=np.dtype(np.bool_))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over them take the fast_eval path.
         shared_chunks, shared_blocks, aligned_names = cls._compute_aligned_grid(schema.columns, capacity)
 
         mem_valid = mem_storage.create_valid_rows(
@@ -7741,45 +7581,10 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         if len(positions) and self._known_n_rows() != total:
             keep = np.asarray(self._valid_rows[positions], dtype=bool)
             positions = positions[keep]
-        result = CTable._make_view(self, self._bool_mask_from_positions(positions, total))
+        result = CTable._make_view(self, blosc2.blosc2_ext._positions_mask(positions, total))
         result._cached_live_positions = positions
         result._n_rows = len(positions)
         return result
-
-    # Rows per chunk when building a positions view mask.  The mask is written
-    # one chunk at a time, so this trades peak memory against build time: each
-    # touched chunk costs ~one compress (time) and ~2x this many bytes (bool)
-    # held transiently (peak).  A full numpy mask is a single fast compress but
-    # materializes the whole ``total``-element array (~1 byte/row).  ~4M keeps
-    # peak to a few MB while staying few enough chunks that the per-chunk
-    # compress cost does not dominate; lower it for less memory at more chunks.
-    _MASK_BUILD_CHUNK_ROWS = 4_000_000
-
-    def _bool_mask_from_positions(self, positions: np.ndarray, total: int) -> blosc2.NDArray:
-        """Build the compressed boolean row mask for a positions view.
-
-        The mask is written chunk-by-chunk (only chunks that contain a position
-        are touched), so it never materializes the full ``total``-element
-        uncompressed array — a sparse selection out of millions of rows costs a
-        few chunk buffers instead of the whole mask.  The chunk size is capped
-        (not the column grid) so peak memory stays bounded without paying a
-        compress per column-chunk.
-        """
-        if total <= 0:
-            return blosc2.zeros(max(total, 0), dtype=np.bool_)
-        chunk_len = min(total, self._MASK_BUILD_CHUNK_ROWS)
-        mask = blosc2.zeros(total, dtype=np.bool_, chunks=(chunk_len,))
-        if len(positions) == 0:
-            return mask
-        chunk_len = int(mask.chunks[0])
-        chunk_of = positions // chunk_len
-        for c in np.unique(chunk_of):
-            lo = int(c) * chunk_len
-            hi = min(lo + chunk_len, total)
-            buf = np.zeros(hi - lo, dtype=np.bool_)
-            buf[positions[chunk_of == c] - lo] = True
-            mask[lo:hi] = buf
-        return mask
 
     def view(self, new_valid_rows):
         """Return a row-filter view backed by a boolean mask array without copying data."""
@@ -8004,13 +7809,9 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         if n >= self._n_rows:
             return self.view(self._valid_rows)
 
-        rng = np.random.default_rng(seed)
-        all_pos = self._live_positions_from_valid_rows_chunks()
-        chosen = rng.choice(all_pos, size=n, replace=False)
-
-        mask = np.zeros(len(self._valid_rows), dtype=np.bool_)
-        mask[chosen] = True
-        return self.view(blosc2.asarray(mask))
+        rng = blosc2.random.default_rng(seed)
+        mask = blosc2.blosc2_ext._sample_rows(rng._root, rng._words, self._valid_rows, self._n_rows, n)
+        return self.view(mask)
 
     def select(self, cols: list[str]) -> CTable:
         """Return a column-projection view exposing only *cols*.
@@ -8116,15 +7917,10 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             Controls the ordering of the output groups:
 
             * ``True`` -- always return groups sorted by key.
-            * ``False`` -- do not sort; groups come out in a deterministic but
-              unspecified order (integer/dense keys are still ascending, as that
-              order is free).
-            * ``None`` (default) -- *auto*: sort only when the path can do so
-              cheaply.  Integer and dictionary (string) keys are sorted (free or
-              vectorized); float and multi-key results, whose only ordering is a
-              Python sort over every distinct group, are left unsorted.  This
-              avoids paying an O(G log G) Python sort that can rival the grouping
-              cost itself on high-cardinality data.
+            * ``False`` -- deterministic implementation order. Integer keys
+              still come out ascending.
+            * ``None`` (default) -- *auto*. Sort single numeric, dictionary
+              and fixed-width string keys. Other keys keep discovery order.
 
             .. list-table::
                :header-rows: 1
@@ -8143,7 +7939,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                  - sorted by string
                * - float
                  - unspecified\\ :sup:`**`
-                 - unspecified\\ :sup:`**`
+                 - ascending
                  - sorted
                * - multi-key / generic
                  - unspecified\\ :sup:`**`
@@ -8169,10 +7965,8 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             Execution engine for built-in aggregations (``size``, ``count``,
             ``sum``, ``mean``, ``min``, ``max``, ``argmin``, ``argmax``):
 
-            * ``"auto"`` (default) -- currently always the NumPy/Cython
-              chunked implementation; may choose automatically in the future.
-            * ``"numpy"`` -- explicitly request the NumPy/Cython chunked
-              implementation.
+            * ``"auto"`` (default) -- use the C-Blosc2 grouped executor.
+            * ``"numpy"`` -- compatibility spelling of ``"auto"``.
             * ``"jit"`` -- reserved for a miniexpr-JIT execution path; not
               implemented yet (raises :class:`NotImplementedError`).
         chunk_size:
@@ -9167,8 +8961,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         # from the initially allocated logical shape.
         grid_capacity = capacity if grid_capacity is None else grid_capacity
         default_chunks, default_blocks = compute_chunks_blocks((grid_capacity,))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over them take the fast_eval path.
         shared_chunks, shared_blocks, aligned_names = cls._compute_aligned_grid(columns, grid_capacity)
         valid_chunks = shared_chunks if shared_chunks is not None else default_chunks
         valid_blocks = shared_blocks if shared_blocks is not None else default_blocks
@@ -9214,11 +9006,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 if chunks_override is not None:
                     chunks = chunks_override
                     if blocks_override is None:
-                        # Use the shared grid's blocks so all columns stay on the
-                        # same (chunks, blocks) pair — required for fast_eval.
-                        # Letting each dtype auto-pick its own blocks produces
-                        # different values (e.g. 37376 for float32 vs 32768 for
-                        # float64), which breaks alignment across columns.
+                        # Per-dtype defaults can break alignment across columns.
                         # Guard: shared_blocks must fit within chunks_override.
                         eff_blocks = shared_blocks if shared_blocks is not None else default_blocks
                         if eff_blocks is not None and all(
@@ -10550,8 +10338,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         n = len(col_data[0]) if ncols > 0 else 0
         capacity = max(n, 1)
         default_chunks, default_blocks = compute_chunks_blocks((capacity,))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over them take the fast_eval path.
         shared_chunks, shared_blocks, aligned_names = cls._compute_aligned_grid(schema.columns, capacity)
         mem_storage = InMemoryTableStorage()
 
@@ -10969,8 +10755,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         n = len(df)
         capacity = max(n, 1)
         default_chunks, default_blocks = compute_chunks_blocks((capacity,))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over them take the fast_eval path.
         shared_chunks, shared_blocks, aligned_names = cls._compute_aligned_grid(schema.columns, capacity)
         mem_storage = InMemoryTableStorage()
 
@@ -11232,7 +11016,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 new_col.extend(values)
             else:
                 padded = [filler] * n_phys
-                live_pos = np.flatnonzero(self._valid_rows[:n_phys])
+                live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
                 for pos, value in zip(live_pos, values, strict=True):
                     padded[int(pos)] = value
                 new_col.extend(padded)
@@ -11280,7 +11064,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                     if n_live == self._resolve_last_pos():
                         new_col[:n_live] = values
                     else:
-                        new_col[np.where(self._valid_rows[:])[0]] = values
+                        new_col[blosc2.blosc2_ext._mask_positions(self._valid_rows)] = values
                 elif self._is_ndarray_column(compiled_col):
                     new_col[self._valid_rows] = np.broadcast_to(default_val, (n_live, *spec.item_shape))
                 else:
@@ -11302,7 +11086,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         # that held no null leaves live_valid None and writes nothing, so a
         # null-free column stays sidecar-free (decision 9).
         if live_valid is not None:
-            self._ensure_null_mask(name)[np.flatnonzero(self._valid_rows[:])] = live_valid
+            self._ensure_null_mask(name)[blosc2.blosc2_ext._mask_positions(self._valid_rows)] = live_valid
         if isinstance(self._storage, FileTableStorage):
             self._storage.save_schema(self._schema_dict_with_computed())
 
@@ -12224,11 +12008,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         if cc is not None:
             if len(positions) == 0:
                 return np.array([], dtype=cc["dtype"])
-            lazy = self._build_computed_lazy(cc)
-            return np.array(
-                [np.asarray(lazy[int(p)]).ravel()[0] for p in positions],
-                dtype=cc["dtype"],
-            )
+            return np.asarray(self._computed_values(cc, positions), dtype=cc["dtype"])
         self._ensure_generated_column_not_stale(name)
         col = self._cols[name]
         spec = self._schema.columns_by_name[name].spec
@@ -12671,8 +12451,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 single = {dep: [row[dep]] for dep in meta["col_deps"]}
                 row[name] = self._evaluate_menudet_rows(meta, single, count=1)[0]
             elif meta.get("transformer_kind") == "dsl":
-                single = {dep: [row[dep]] for dep in meta["col_deps"]}
-                row[name] = self._evaluate_dsl_materialized_batch(meta, single)[0]
+                raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
             else:
                 operands = {f"o{i}": np.asarray([row[dep]]) for i, dep in enumerate(meta["col_deps"])}
                 values = blosc2.lazyexpr(
@@ -12720,12 +12499,12 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 transformer = RowTransformer.from_metadata(meta["transformer"])
                 values = transformer.evaluate_batch(raw_columns)
             elif meta.get("transformer_kind") == "menudet":
-                values = self._evaluate_menudet_rows(meta, raw_columns)
+                values = self._evaluate_menudet_rows(meta, raw_columns, count=row_count)
             elif meta.get("transformer_kind") == "dsl":
-                values = self._evaluate_dsl_materialized_batch(meta, raw_columns)
+                raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
             else:
                 operands = {
-                    f"o{i}": blosc2.asarray(raw_columns[dep], dtype=self._cols[dep].dtype)
+                    f"o{i}": np.asarray(raw_columns[dep], dtype=self._cols[dep].dtype)
                     for i, dep in enumerate(meta["col_deps"])
                 }
                 values = blosc2.lazyexpr(
@@ -12828,33 +12607,23 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         dtype: np.dtype,
     ) -> None:
         """Evaluate computed column *computed_name* into stored column *target_name*."""
-        cc = self._require_computed_column(computed_name)
-        # Expression entries yield a LazyExpr (streamed per slice); DSL entries
-        # yield a fully materialized NDArray (the miniexpr DSL path cannot do
-        # partial-slice getitem).  Both support the slicing used below.
-        lazy = self._build_computed_lazy(cc)
-        capacity = len(self._valid_rows)
-        step = int(self._valid_rows.chunks[0]) if self._valid_rows.chunks else 65536
+        from .ndarray import numeric_cast
 
-        for start in range(0, capacity, step):
-            stop = min(start + step, capacity)
-            values = lazy[start:stop]
-            if isinstance(values, blosc2.NDArray):
-                values = values[:]
-            try:
-                values = np.asarray(values, dtype=dtype)
-            except (TypeError, ValueError) as exc:
-                raise TypeError(f"Cannot coerce computed values to dtype {dtype!r}: {exc}") from exc
-            if values.ndim != 1:
-                raise TypeError(
-                    f"Computed column {computed_name!r} produced {values.ndim}-D values; expected 1-D slices."
-                )
-            if len(values) != stop - start:
-                raise ValueError(
-                    f"Computed column {computed_name!r} produced {len(values)} values for slice "
-                    f"[{start}:{stop}], expected {stop - start}."
-                )
-            self._cols[target_name][start:stop] = values
+        cc = self._require_computed_column(computed_name)
+        target = self._cols[target_name]
+        if cc.get("kind") == "menudet":
+            target[self._valid_rows] = self._evaluate_menudet_rows(cc, count=self.nrows)
+            return
+        lazy = self._build_computed_lazy(cc)
+        if lazy.shape != target.shape:
+            raise ValueError(f"Computed column {computed_name!r} must produce one value per physical row.")
+        if numeric_cast(lazy.dtype, dtype):
+            lazy.compute(out=target)
+            return
+        try:
+            target[:] = np.asarray(lazy[:], dtype=dtype)
+        except (TypeError, ValueError) as exc:
+            raise TypeError(f"Cannot coerce computed values to dtype {dtype!r}: {exc}") from exc
 
     def materialize_computed_column(
         self,
@@ -13128,9 +12897,8 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         independent rows into a concrete array. Historical source recipes reject.
         """
         if cc.get("kind") == "menudet":
-            positions = np.flatnonzero(self._valid_rows[:])
-            raw = {dep: self._cols[dep][positions] for dep in cc["col_deps"]}
-            values = self._evaluate_menudet_rows(cc, raw, count=len(positions))
+            positions = blosc2.blosc2_ext._mask_positions(self._valid_rows)
+            values = self._evaluate_menudet_rows(cc, rows=positions, count=len(positions))
             output = np.zeros(len(self._valid_rows), dtype=cc["dtype"])
             output[positions] = values
             return blosc2.asarray(output)
@@ -13138,18 +12906,27 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
         return cc["lazy"]
 
-    def _evaluate_expression_materialized_batch(
-        self, meta: dict, raw_columns: Mapping[str, Any]
-    ) -> np.ndarray:
-        operands = {
-            f"o{i}": blosc2.asarray(raw_columns[dep], dtype=self._cols[dep].dtype)
-            for i, dep in enumerate(meta["col_deps"])
-        }
-        values = blosc2.lazyexpr(meta["expression"], operands, evaluation=meta.get("_evaluation", "full"))[:]
-        return np.asarray(values, dtype=meta["dtype"])
+    def _computed_values(self, cc, rows):
+        """Read only the requested physical positions, in the caller's order."""
+        from .native_graph import compute_selected_source
 
-    def _evaluate_dsl_materialized_batch(self, meta: dict, raw_columns: Mapping[str, Any]) -> np.ndarray:
-        raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
+        if rows is None:
+            rows = slice(None)
+        if cc.get("kind") == "menudet":
+            count = (
+                len(range(*rows.indices(len(self._valid_rows)))) if isinstance(rows, slice) else len(rows)
+            )
+            return self._evaluate_menudet_rows(cc, count=count, rows=rows)
+        lazy = self._build_computed_lazy(cc)
+        if isinstance(rows, slice):
+            return np.asarray(lazy[rows])
+        if not len(rows):
+            return np.empty(0, dtype=lazy.dtype)
+        if lazy.ndim == 1 and rows.ndim == 1:
+            values = compute_selected_source(lazy, (), row_ids=rows)
+            if values is not None:
+                return values
+        return np.asarray(lazy[:])[rows]
 
     def _generated_dependency_closure(self, source: str) -> set[str]:
         """Return generated columns transitively depending on *source*."""
@@ -13254,35 +13031,35 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             desc.update(self._menudet_storage_fields(meta, False))
         return desc
 
-    def _evaluate_menudet_rows(self, meta, raw_columns, *, count=None):
-        kernel = meta.get("kernel")
-        if kernel is None:
-            kernel = self._kernel_from_menudet_metadata(meta)
-        arrays = {
-            name: np.asarray(raw_columns[dep], dtype=kernel.input_dtypes[name])
-            for name, dep in meta["bindings"].items()
-        }
-        if count is None:
-            count = len(next(iter(raw_columns.values())))
-        if any(len(array) != count for array in arrays.values()):
-            raise ValueError("Menudet row operands disagree on batch length")
-        result = np.empty(count, dtype=kernel.output_dtype)
-        row_shape = tuple(meta["row_shape"])
-        context = (
-            {"logical_shape": row_shape, "block_origin": (0,) * len(row_shape)}
-            if kernel.context_ndim
-            else {}
-        )
-        for row in range(count):
-            # Slice, rather than extract a scalar: NumPy scalar strings discard
-            # the declared slot width and would invalidate the native signature.
+    def _evaluate_menudet_rows(self, meta, raw_columns=None, *, count, rows=None):
+        from .native_graph import _select_owners, _selected_source_geometry
+
+        kernel = meta.get("kernel") or self._kernel_from_menudet_metadata(meta)
+        selections = {}
+        if raw_columns is None:
+            inputs = {name: self._cols[dep] for name, dep in meta["bindings"].items()}
+            if rows is None and inputs:
+                rows = self[meta["col_deps"][0]]._live_rows()
+            if isinstance(rows, slice) and rows == slice(None):
+                rows = None
+            if isinstance(rows, slice):
+                selections = {
+                    name: _selected_source_geometry(value.shape, rows) for name, value in inputs.items()
+                }
+                rows = None
+        else:
             inputs = {
-                name: np.broadcast_to(array[row : row + 1].reshape(array.shape[1:] or (1,)), row_shape)
-                for name, array in arrays.items()
+                name: np.asarray(raw_columns[dep], dtype=kernel.input_dtypes[name])
+                for name, dep in meta["bindings"].items()
             }
-            value = kernel.evaluate_block(inputs, block_shape=row_shape, **context)
-            result[row] = value[()] if value.shape == () else value[0]
-        return result
+        owners = _select_owners(inputs, selections, not selections)
+        handle = kernel._cblosc2_handle() or kernel._handle
+        result = blosc2.blosc2_ext._execute_selected_schedule(
+            None, owners, selections, row_ids=rows, menudet=(handle, count, tuple(meta["row_shape"]))
+        )
+        if result is None:
+            raise TypeError("Unsupported Menudet row source")
+        return result[0].reshape(count)
 
     def _mark_generated_columns_stale(self, source: str) -> None:
         affected = self._generated_dependency_closure(source)
@@ -13307,14 +13084,17 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             transformer = RowTransformer.from_metadata(meta["transformer"])
             values = np.asarray(transformer.evaluate_existing(self), dtype=meta["dtype"])
         elif meta.get("transformer_kind") == "menudet":
-            raw_columns = {dep: self[dep][:] for dep in meta["col_deps"]}
-            values = self._evaluate_menudet_rows(meta, raw_columns, count=len(self))
+            values = self._evaluate_menudet_rows(meta, count=n_live)
         elif meta.get("transformer_kind") == "dsl":
-            raw_columns = {dep: self[dep][:] for dep in meta["col_deps"]}
-            values = self._evaluate_dsl_materialized_batch(meta, raw_columns)
+            raise blosc2.UnsupportedLegacyRecipeError("legacy DSL table columns")
         else:
-            raw_columns = {dep: self[dep][:] for dep in meta["col_deps"]}
-            values = self._evaluate_expression_materialized_batch(meta, raw_columns)
+            for dep in meta["col_deps"]:
+                self._ensure_generated_column_not_stale(dep)
+            operands = {f"o{i}": self._cols[dep] for i, dep in enumerate(meta["col_deps"])}
+            lazy = blosc2.lazyexpr(meta["expression"], operands, evaluation=meta.get("_evaluation", "full"))
+            rows = self[meta["col_deps"][0]]._live_rows() if meta["col_deps"] else None
+            values = self._computed_values({"lazy": lazy}, rows)
+            values = np.asarray(values, dtype=meta["dtype"])
         if len(values) != n_live:
             raise ValueError(f"Generated column {name!r} produced {len(values)} values, expected {n_live}.")
         self._cols[name][self._valid_rows] = values
@@ -13607,8 +13387,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         elif (desc := self._normalize_transformer(values, inputs, dtype=dtype, cardinality=cardinality))[
             "kind"
         ] == "menudet":
-            raw = {dep: self[dep][:] for dep in desc["col_deps"]}
-            generated_values = self._evaluate_menudet_rows(desc, raw, count=n_live)
+            generated_values = self._evaluate_menudet_rows(desc, count=n_live)
             spec = self._coerce_generated_spec(dtype, generated_values)
             metadata = {
                 **desc,
@@ -13620,14 +13399,12 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             }
         else:
             lazy, col_deps = desc["lazy"], desc["col_deps"]
-            generated_values = np.asarray(lazy[:])
-            if generated_values.ndim != 1:
+            if lazy.ndim != 1:
                 raise TypeError("Expression generated columns must produce a 1-D scalar result.")
-            generated_values = (
-                generated_values[self._valid_rows[:]]
-                if len(generated_values) == len(self._valid_rows)
-                else generated_values
+            rows = (
+                self[col_deps[0]]._live_rows() if col_deps and lazy.shape == self._valid_rows.shape else None
             )
+            generated_values = self._computed_values(desc, rows)
             spec = self._coerce_generated_spec(dtype, generated_values)
             metadata = {
                 "computed_column": None,
@@ -14517,38 +14294,26 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         cols: list[str],
         ascending: list[bool],
         live_pos: np.ndarray,
-        n: int,
         gathered: dict[str, np.ndarray] | None = None,
-    ) -> list[np.ndarray]:
-        """Build the key list for np.lexsort (innermost = last = primary key).
-
-        For nullable columns a null-indicator key (0=non-null, 1=null) is
-        inserted immediately after the value key, making it more significant.
-        This ensures nulls sort last regardless of ascending/descending order.
-
-        *gathered* lets a caller that has already read the columns at
-        *live_pos* hand them over instead of paying for a second gather; a
-        dictionary column is expected there as its **codes**, which is what it
-        is cheap to gather.
-        """
+    ) -> tuple[list[np.ndarray], list[bool]]:
+        """Bind columns in priority order with null flags ahead of their values."""
         from blosc2.ctable_indexing import _dict_code_to_rank
 
         gathered = gathered or {}
-        lex_keys = []
-        for name, asc in zip(reversed(cols), reversed(ascending), strict=True):
+        keys, descending = [], []
+        for name, asc in zip(cols, ascending, strict=True):
             cc = self._computed_cols.get(name)
             col_info = self._schema.columns_by_name.get(name)
             is_dict_col = False
             if cc is not None:
-                # Materialise computed column values at live positions
-                raw = np.asarray(self._build_computed_lazy(cc)[:])[live_pos]
+                raw = self._computed_values(cc, live_pos)
             else:
                 is_dict_col = col_info is not None and self._is_dictionary_column(col_info)
                 if is_dict_col:
                     # Sort a dictionary column by the alphabetical rank of each
                     # row's code -- the same trick the FULL index plays.  Ranks
                     # order exactly as the decoded values do, and sorting int32
-                    # skips both the decode and lexsort's string comparisons.
+                    # skips both the decode and string comparisons.
                     dict_col = self._cols[name]
                     dictionary = list(dict_col.dictionary)
                     code_to_rank = _dict_code_to_rank(dictionary)
@@ -14570,45 +14335,24 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 else None
             )
 
-            # Value key
-            if not asc:
-                if raw.dtype.kind in "USOT":
-                    # strings can't be negated — invert via rank
-                    rank = np.argsort(np.argsort(raw, kind="stable"), kind="stable")
-                    lex_keys.append((n - 1 - rank).astype(np.intp))
-                elif raw.dtype.kind in "bui":
-                    # Reverse the order by complement, not by negation.  ``~x``
-                    # is ``-x - 1`` in two's complement, so it reverses the total
-                    # order of *every* integer width exactly, with no value that
-                    # can overflow: int8's -128 maps to 127, int64's minimum to
-                    # its maximum, and a uint64 above 2**63 stays put instead of
-                    # wrapping negative.  Negation has no such fixed point --
-                    # ``-x`` maps a dtype's minimum to itself, leaving that row
-                    # sorted as if it were the largest -- and bool has no unary
-                    # minus at all.  Mask storage is what made these reachable in
-                    # a *nullable* column: a sentinel had to reserve int8's -128
-                    # and int64's minimum, and a nullable bool was uint8.
-                    lex_keys.append(np.bitwise_not(raw))
-                else:
-                    lex_keys.append(-raw)
-            else:
-                lex_keys.append(raw)
-
-            # Null indicator key — more significant than the value key above,
-            # so nulls always sort last (0 before 1 → non-null before null).
+            # Nulls sort last in both directions. An invalid slot can carry an
+            # ordinary value, so its physical fill must not break secondary ties.
+            nulls = None
             if is_dict_col and col_info.spec.nullable:
-                lex_keys.append(is_null.astype(np.intp))
+                nulls = is_null
             elif valid is not None:
-                # Mask storage: the fill occupying a null slot is an ordinary
-                # value as far as lexsort is concerned (0 and "" both sort
-                # first), so this key is the whole of nulls-last here -- not
-                # just a refinement of the value key as it is for a sentinel.
-                # One byte per row, and no string comparison for U/S.
-                lex_keys.append((~np.asarray(valid[live_pos])).astype(np.intp))
+                nulls = ~np.asarray(valid[live_pos])
+                if nulls.any():
+                    raw = np.array(raw, copy=True)
+                    raw[nulls] = "" if raw.dtype.kind in "USOT" else 0
             elif nv is not None:
-                lex_keys.append(sentinel_mask(raw, nv).astype(np.intp))
-
-        return lex_keys
+                nulls = sentinel_mask(raw, nv)
+            if nulls is not None:
+                keys.append(nulls)
+                descending.append(False)
+            keys.append(raw)
+            descending.append(not asc)
+        return keys, descending
 
     def sort_by(
         self,
@@ -14728,7 +14472,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 sorted_pos = None
 
         if sorted_pos is None:
-            order = np.lexsort(self._build_lex_keys(cols, ascending, live_pos, n))
+            order = blosc2.blosc2_ext._native_order_keys(*self._build_lex_keys(cols, ascending, live_pos))
             sorted_pos = live_pos[order]
 
         if inplace:
@@ -14922,7 +14666,9 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
 
         # The gather above already read every column at live_pos, dictionary
         # columns as codes -- exactly what the key builder wants.
-        order = np.lexsort(self._build_lex_keys(cols, ascending, live_pos, n, gathered))
+        order = blosc2.blosc2_ext._native_order_keys(
+            *self._build_lex_keys(cols, ascending, live_pos, gathered)
+        )
         result = self._empty_copy(capacity=n)
         for col in self._schema.columns:
             col_name = col.name
@@ -15099,8 +14845,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
                 self.to_b2d(urlpath, overwrite=overwrite, compact=compact)
             return CTable.open(urlpath, mode="r")
 
-        valid_np = self._valid_rows[:]
-        live_pos = np.where(valid_np)[0]
+        live_pos = blosc2.blosc2_ext._mask_positions(self._valid_rows)
         n_live = len(live_pos)
 
         if compact:
@@ -15191,7 +14936,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             # copied table backfill one row short (and raise, for a varlen one).
             result._last_pos = n if n > 0 else None
         else:
-            result._valid_rows[:n] = valid_np[:n]
+            result._valid_rows[:n] = self._valid_rows[:n]
             result._n_rows = n_live
             result._last_pos = None  # recomputed lazily on next append
 
@@ -15213,8 +14958,6 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
 
         capacity = max(capacity if capacity is not None else self._n_rows, 1)
         default_chunks, default_blocks = compute_chunks_blocks((capacity,))
-        # Align fixed-size scalar columns (and the _valid_rows mask) on one
-        # shared grid so lazy expressions over them take the fast_eval path.
         shared_chunks, shared_blocks, aligned_names = self._compute_aligned_grid(
             self._schema.columns, capacity
         )
@@ -16287,23 +16030,12 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         self._guard_scalar_expression(expr, allow_utf8=allow_utf8)
 
     # ------------------------------------------------------------------
-    # utf8 string expressions: span-loop driver
+    # UTF-8 expression bindings
     # ------------------------------------------------------------------
 
-    #: Rows materialized per span by the utf8 expression driver.  Matches the
-    #: chunk size of :meth:`Column._utf8_chunked_bool`.
-    _UTF8_EXPR_SPAN = 65536
-
-    #: Byte ceiling for one span's fixed-width ``<Un`` materialization.  A span
-    #: is sized to the *longest* value in it, so a single 4 KB row among short
-    #: ones would otherwise cost 65536 x 4096 x 4 = 1 GiB.
-    _UTF8_EXPR_BUDGET = 64 << 20
-
-    def _utf8_spans(self, arrays: dict, n_logical: int):
-        """Row spans to materialize; see :func:`~blosc2._utf8_array.utf8_spans`."""
-        from blosc2._utf8_array import utf8_spans
-
-        return utf8_spans(arrays, n_logical, self._UTF8_EXPR_SPAN, self._UTF8_EXPR_BUDGET)
+    # Zero selects the native limits.
+    _UTF8_EXPR_SPAN = 0
+    _UTF8_EXPR_BUDGET = 0
 
     def _utf8_names_in(self, expr: str) -> list[str]:
         """utf8 column names referenced by *expr*, in schema order.
@@ -16383,15 +16115,10 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         return rewritten, new_operands, remaining
 
     def _lazyexpr_over_cols(self, expr: str, operands: dict, utf8_names: list[str]):
-        """``blosc2.lazyexpr(expr, operands)``, or the utf8 span driver.
+        """Bind table columns, reusing available indexes for scalar predicates.
 
-        A variable-length utf8 column cannot be an expression operand: its
-        offsets and data live in separate NDArrays with independent chunk
-        grids, so the prefilter contract does not apply.  Scalar comparisons
-        are answered by a raw-byte scan and substituted as boolean operands
-        first; whatever still references a utf8 column is evaluated span by
-        span, materializing each span to a fixed-width ``<Un`` array that the
-        (Phase 1) string kernels accept.
+        The C executor reads the UTF-8 offsets and byte arrays independently
+        and prepares a typed MiniExpr formula for each required string width.
         """
         if not utf8_names:
             return blosc2.lazyexpr(expr, operands)

@@ -581,11 +581,25 @@ def test_remote_full_index_selective_lookup(tmp_path, expression, expected):
 
 
 @pytest.mark.parametrize("kind", ["partial", "opsi", "bucket"])
-def test_remote_positional_index_lookup(tmp_path, kind):
+def test_remote_positional_index_lookup(tmp_path, kind, monkeypatch):
+    from blosc2.storage_readers import StorageReader
+
+    reads = []
+    original = StorageReader.read
+
+    def spy(self, indices):
+        reads.append(len(indices))
+        return original(self, indices)
+
+    monkeypatch.setattr(StorageReader, "read", spy)
     rows = 1025  # Five 256-row chunks, with a partial final chunk.
     url, _ = indexed_remote_table_url(tmp_path, kind, rows=rows)
     with blosc2.RemoteCTable(url, cache_policy=blosc2.CachePolicy.MEMORY) as remote:
         np.testing.assert_array_equal(remote.where("x == 7").y[:], [rows - 7])
+        if kind == "bucket":
+            assert reads
+            assert max(reads) <= 256
+        np.testing.assert_array_equal(remote.where("x == 0").y[:], [rows])
         # Cross a chunk boundary, and check the partial tail and an empty result.
         np.testing.assert_array_equal(remote.where("(x >= 255) & (x < 258)").y[:], [770, 769, 768])
         np.testing.assert_array_equal(remote.where("x == 1024").y[:], [1])
@@ -599,6 +613,7 @@ def test_remote_full_index_merges_incremental_runs(tmp_path):
         _DATA_CACHE,
         _DESCRIPTOR_OWNERS,
         _IN_MEMORY_INDEXES,
+        _SIDECAR_HANDLE_CACHE,
         _store_full_run_descriptor,
     )
 
@@ -630,9 +645,10 @@ def test_remote_full_index_merges_incremental_runs(tmp_path):
         assert len(remote._get_index_catalog()["x"]["full"]["runs"]) == 1
         key = id(remote._cols["x"])
         scope = ("memory", key)
-        assert any(cache_key[0] == scope for cache_key in _DATA_CACHE)
+        assert any(cache_key[0] == scope for cache_key in _SIDECAR_HANDLE_CACHE)
 
     assert key not in _IN_MEMORY_INDEXES
+    assert not any(cache_key[0] == scope for cache_key in _SIDECAR_HANDLE_CACHE)
     assert not any(cache_key[0] == scope for cache_key in _DATA_CACHE)
     assert not any(owner_key[0] == scope for owner_key in _DESCRIPTOR_OWNERS)
 

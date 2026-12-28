@@ -102,22 +102,16 @@ clang-cl is required.  Make sure LLVM is on `PATH` and build with Ninja:
 CMAKE_GENERATOR=Ninja CC=clang-cl CXX=clang-cl pip install -e .
 ```
 
-### Using a separately-built C-Blosc2
+### Using a local checkout of C-Blosc2
 
-When debugging issues in the C library it can be useful to build C-Blosc2
-separately.  Assuming it is installed in `/usr/local`:
-
-```bash
-CMAKE_PREFIX_PATH=/usr/local USE_SYSTEM_BLOSC2=1 pip install -e .
-```
-
-Run the tests pointing at that library:
+Python-Blosc2 builds C-Blosc2 with compute enabled and shares one MiniExpr
+core with it. The current compute bindings require execution API version 2.
+For development with the matching C checkout, point CMake at its source directory.
+The command below assumes the checkouts are siblings.
 
 ```bash
-LD_LIBRARY_PATH=/usr/local/lib pytest
+CMAKE_ARGS="-DFETCHCONTENT_SOURCE_DIR_BLOSC2=$(pwd)/../c-blosc2.codeberg" python -m pip install -e . --no-build-isolation
 ```
-
-(Replace `LD_LIBRARY_PATH` with `DYLD_LIBRARY_PATH` on macOS or `PATH` on Windows.)
 
 ### Using a local checkout of miniexpr
 

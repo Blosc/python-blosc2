@@ -36,7 +36,6 @@ dependencies = [
     "numpy>=1.26",
     "ndindex",
     "msgpack",
-    "threadpoolctl; platform_machine != 'wasm32'",
 ]
 version = "5.0.0.alpha1"
 [project.entry-points."array_api"]
@@ -169,9 +168,6 @@ wheel.exclude = [
     "blosc2/b2nd_exec.pxi",
     "blosc2/b2nd_exec_bridge.h",
     "blosc2/b2nd_exec_stages_bridge.h",
-    "blosc2/matmul_kernels.c",
-    "blosc2/block_reductions.h",
-    "blosc2/pairwise_sum_bridge.h",
     "blosc2/dsl_*_bridge.h",
 ]
 

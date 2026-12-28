@@ -14,7 +14,8 @@ output allocation are timed, and no result buffer is reused. The evaluate column
 always returns NumPy output for elementwise expressions, as do NumPy, numexpr
 and LazyExpr-NumPy. LazyExpr always returns Blosc2 output. Menudet returns Blosc2
 output for Blosc2 inputs and NumPy output for NumPy inputs. ``--codec`` and
-``--clevel`` configure compressed inputs and outputs (defaults: blosclz, 5; filters: SHUFFLE then BYTEDELTA).
+``--clevel`` configure compressed inputs and outputs (defaults: blosclz, 5).
+Blizz selects its own filters. Other codecs use SHUFFLE then BYTEDELTA.
 Blosc2 outputs use the input chunk/block layout for Blosc2 inputs.
 Engines with unsupported dtypes or different numerical results are reported as N/A.
 Floating-point arrays use rtol=atol=4*eps of the reference's real dtype;
@@ -24,9 +25,10 @@ maximum absolute error and up to three mismatching indices and values.
 are isolated before every sample, and engine construction/compilation is timed.
 Operand construction, imports and cache isolation are not timed; CPU/OS caches
 are not flushed. Positive warmup counts retain prepared-engine warm measurements.
-``--allocation-control`` adds a separate resident-input comparison of numexpr
-and evaluate with fresh versus reused NumPy destinations. It does not change
-the fresh-output policy of the main table.
+``--allocation-control`` compares fresh and reused destinations after warmup.
+NumPy operands use numexpr and evaluate with NumPy outputs. Blosc2 operands
+use LazyExpr and Menudet with the requested codec, level and input layout.
+The main table always measures fresh outputs.
 
 With ``--reduc``, each engine returns a scalar. Menudet uses a native block
 reduction, which requires resident operands (decompression is timed for Blosc2).
@@ -43,7 +45,9 @@ Usage::
     python bench/menudet-engines.py --jit cc
     python bench/menudet-engines.py --math-backend accelerate
     python bench/menudet-engines.py --dtype int16 --codec lz4 --clevel 3
+    python bench/menudet-engines.py --operands blosc2 --codec blizz
     python bench/menudet-engines.py --dtype int64 --jit cc --allocation-control
+    python bench/menudet-engines.py --operands blosc2 --codec blizz --allocation-control
     python bench/menudet-engines.py --expr "x * y + z"
 
 ``--expr`` defaults to ``x + (y - 1)`` and can use operands x, y and z,
@@ -146,7 +150,8 @@ def menudet_author(expression, reduc=None):
 
 
 def benchmark_cparams(codec=blosc2.Codec.BLOSCLZ, clevel=5):
-    return blosc2.CParams(codec=codec, clevel=clevel, filters=[blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA])
+    filters = [] if codec == blosc2.Codec.BLIZZ else [blosc2.Filter.SHUFFLE, blosc2.Filter.BYTEDELTA]
+    return blosc2.CParams(codec=codec, clevel=clevel, filters=filters)
 
 
 def build_operands(size, kind, dtype="float64", cparams=None, expression=EXPRESSION):
@@ -174,6 +179,7 @@ def make_engines(  # noqa: C901 -- explicit engine routes
     selected=None,
     expression=EXPRESSION,
     math_backend=None,
+    out=None,
 ):
     """Return an ordered mapping of engine name to a callable producing a result.
 
@@ -234,11 +240,13 @@ def make_engines(  # noqa: C901 -- explicit engine routes
         with blosc2.jit_options(**execution):
             kernel = (
                 menudet_author(expression, reduc).specialize(**inputs)
-                if selected in (None, "Menudet")
+                if selected in (None, "Menudet") and reduc not in ("var", "std")
                 else None
             )
 
         def menudet_reduce():
+            if reduc in ("var", "std"):
+                raise NotImplementedError("Menudet DSL has no block variance/std intrinsic")
             resident = inputs if kind == "numpy" else {name: value[:] for name, value in inputs.items()}
             return kernel.evaluate_block(resident).item()
 
@@ -256,6 +264,8 @@ def make_engines(  # noqa: C901 -- explicit engine routes
     if kind == "blosc2":
         first = next(iter(inputs.values()))
         output_options.update(chunks=first.chunks, blocks=first.blocks)
+        if out is not None:
+            output_options = {"out": out}
     return {
         "NumPy": numpy_run,
         "numexpr": numexpr_run,
@@ -266,13 +276,29 @@ def make_engines(  # noqa: C901 -- explicit engine routes
     }
 
 
-def make_allocation_engines(inputs, expression=EXPRESSION, math_backend=None):
-    """Compare fresh/reused NumPy destinations without changing the main table.
-
-    Reused cases share one buffer: benchmark calls are sequential and qualify
-    each result immediately. No operands are decompressed in this control.
-    """
-    output = np.empty_like(numpy_expression(expression, inputs))
+def make_allocation_engines(
+    inputs, expression=EXPRESSION, math_backend=None, *, expected=None, cparams=None
+):
+    """Share one destination between sequential calls and qualify each result before timing."""
+    first = next(iter(inputs.values()))
+    if isinstance(first, blosc2.NDArray):
+        if expected is None:
+            expected = blosc2.lazyexpr(expression, inputs)
+        if cparams is None:
+            cparams = first.schunk.cparams
+        output = blosc2.uninit(
+            expected.shape, dtype=expected.dtype, chunks=first.chunks, blocks=first.blocks, cparams=cparams
+        )
+        options = {"expression": expression, "math_backend": math_backend, "cparams": cparams}
+        fresh = make_engines(inputs, "blosc2", **options)
+        reused = make_engines(inputs, "blosc2", out=output, **options)
+        return {
+            "LazyExpr fresh": fresh["LazyExpr"],
+            "LazyExpr reused": reused["LazyExpr"],
+            "Menudet fresh": fresh["Menudet"],
+            "Menudet reused": reused["Menudet"],
+        }
+    output = np.empty_like(expected if expected is not None else numpy_expression(expression, inputs))
     execution = {"math_backend": math_backend} if math_backend is not None else {}
     return {
         "numexpr fresh": lambda: ne.evaluate(expression, local_dict=inputs),
@@ -289,8 +315,6 @@ def cold_preparation():
     lazy = importlib.import_module("blosc2.lazyexpr")
     graph = importlib.import_module("blosc2.expression_graph")
     native._native_plan_cache.clear()
-    if hasattr(native, "clear_resident_prefilter_cache"):
-        native.clear_resident_prefilter_cache()
     for function in (
         native._native_first_syntax,
         native._native_text_expression,
@@ -516,12 +540,12 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
     parser.add_argument(
         "--allocation-control",
         action="store_true",
-        help="also compare fresh/reused NumPy outputs for numexpr and evaluate (resident maps only)",
+        help="compare fresh and reused destinations of the same kind as the inputs (warm maps only)",
     )
     parser.add_argument("--color", choices=("auto", "always", "never"), default="auto")
     parser.add_argument(
         "--reduc",
-        choices=("sum", "mean", "min", "max", "any", "all"),
+        choices=("sum", "mean", "var", "std", "min", "max", "any", "all"),
         help="reduce the expression to a scalar",
     )
     args = parser.parse_args()
@@ -533,8 +557,8 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
         parser.error("items and samples must be positive; warmups must be non-negative")
     if args.threads <= 0:
         parser.error("threads must be positive")
-    if args.allocation_control and (args.reduc or args.operands == "blosc2"):
-        parser.error("--allocation-control requires elementwise NumPy operand rows")
+    if args.allocation_control and args.reduc:
+        parser.error("--allocation-control requires elementwise expressions")
     if args.allocation_control and args.warmups == 0:
         parser.error("--allocation-control requires warm measurements (--warmups > 0)")
     if args.maxitems is not None:
@@ -572,7 +596,8 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
         f"blosc2 {blosc2.__version__} | numpy {np.__version__} | numexpr {ne.__version__}"
         f" | dtype {args.dtype} | threads {args.threads} | samples {args.samples}"
     )
-    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel} | SHUFFLE then BYTEDELTA")
+    filters = " then ".join(f.name for f in cparams.filters) or "internal filters"
+    print(f"Blosc2 compression: codec {args.codec} | clevel {args.clevel} | {filters}")
     print(f"Miniexpr JIT backend request: {os.environ.get('ME_DSL_JIT_COMPILER', 'runtime default')}")
     print(f"Miniexpr math backend request: {args.math_backend or 'runtime default'}")
     print()
@@ -620,12 +645,16 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
                 cold_factory=cold_factory if args.warmups == 0 else None,
             )
             failure_rows.extend((size, kind, name, reason) for name, reason in failures.items())
-            if args.allocation_control and kind == "numpy":
+            if args.allocation_control:
                 controls = make_allocation_engines(
-                    inputs, expression=args.expr, math_backend=args.math_backend
+                    inputs, args.expr, args.math_backend, expected=expected, cparams=cparams
                 )
-                control_times = benchmark(controls, expected, args.samples, args.warmups, rng, failures={})
-                allocation_rows.append((size, tuple(controls), control_times))
+                failures = {}
+                control_times = benchmark(
+                    controls, expected, args.samples, args.warmups, random.Random(42), failures=failures
+                )
+                failure_rows.extend((size, kind, name, reason) for name, reason in failures.items())
+                allocation_rows.append((size, kind, tuple(controls), control_times))
                 del controls
             del inputs, engines, expected
             if previous is not None and size != previous:
@@ -667,13 +696,13 @@ def main():  # noqa: C901 -- CLI validation and warm/cold table orchestration
             "Each cold sample rebuilds its engine with empty preparation/compiler caches and fresh output."
         )
     if allocation_rows:
-        print("\nAllocation control: resident inputs, NumPy outputs; warm medians in ms.")
-        print("Reused destinations are populated before timing; the main table above remains fresh-output.")
-        for size, names, times in allocation_rows:
-            figures = "; ".join(
+        print("\nAllocation control (warm medians in ms). Inputs and outputs use the same storage.")
+        print("Reused destinations are populated before timing. The main table above remains fresh-output.")
+        for size, kind, names, times in allocation_rows:
+            figures = " | ".join(
                 f"{name} {times[name]:.3f}" if name in times else f"{name} N/A" for name in names
             )
-            print(f"{human_items(size)}: {figures}")
+            print(f"{human_items(size)} {kind}  {figures}")
 
 
 if __name__ == "__main__":

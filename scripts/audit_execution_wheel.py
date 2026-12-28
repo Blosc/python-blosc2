@@ -14,7 +14,6 @@ def main():
     parser.add_argument("--package", type=Path, required=True)
     parser.add_argument("--build", type=Path, required=True)
     parser.add_argument("--results", type=Path, required=True)
-    parser.add_argument("--artifact", choices=("on", "off"), required=True)
     args = parser.parse_args()
     args.results.mkdir(parents=True, exist_ok=True)
     extension = next(
@@ -59,15 +58,13 @@ def main():
         # Stripped binaries keep the link-input proof instead.
         assert re.search(r"libminiexpr\.a", link), "Core preparation provider has no evidence"
         provider_evidence = "link-inputs"
-    if args.artifact == "off" and symbols:
+    if symbols:
         assert not forbidden.search(symbols), "Unexpected native artifact/JSON symbols"
-    if args.artifact == "off":
-        assert "miniexpr_artifact" not in link
-        assert "yyjson" not in link
-        assert not any("yyjson" in path.name.lower() for path in (args.build / "_deps").glob("*"))
+    assert "miniexpr_artifact" not in link
+    assert "yyjson" not in link
+    assert not any("yyjson" in path.name.lower() for path in (args.build / "_deps").glob("*"))
     report = {
         "extension": str(extension),
-        "artifact": args.artifact,
         "core_inputs": core_inputs,
         "provider_evidence": provider_evidence,
         "symbol_evidence_bytes": len(symbols),

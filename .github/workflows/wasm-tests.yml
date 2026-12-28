@@ -26,6 +26,9 @@ jobs:
         python {project}/scripts/verify_safe_lazyexpr.py
     steps:
       - uses: actions/checkout@v7
+      - name: Fetch pinned compute dependencies from their GitHub mirrors
+        if: github.ref == 'refs/heads/compute-migration'
+        run: bash .github/scripts/use-compute-mirrors.sh
       # Qualify the experimental pair without changing the shipping native pin.
       - name: Select experimental native revision
         if: github.ref == 'refs/heads/numpy-compat' || github.ref == 'refs/heads/portable-jit-improvements'

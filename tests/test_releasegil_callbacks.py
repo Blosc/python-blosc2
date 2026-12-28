@@ -122,6 +122,43 @@ def read(schunk):
     return out
 
 
+def test_native_ramp_with_python_codec_or_filter(python_cparams):
+    cparams, encode, decode = python_cparams
+    lazy = blosc2.arange(4096, dtype=np.int64, lazy=True, jit=False)
+    options = {
+        "cparams": {**cparams, "typesize": 8},
+        "dparams": DPARAMS,
+        "chunks": (1024,),
+        "blocks": (256,),
+    }
+    encoded, decoded = calls[encode], calls[decode]
+    result = lazy.compute(**options)
+    assert lazy._source_execution_report["route"] == "c-blosc2-generator"
+    np.testing.assert_array_equal(result[:], np.arange(4096))
+    assert calls[encode] > encoded
+    assert calls[decode] > decoded
+    with fail(encode):
+        lazy.compute(**options)
+
+
+def test_ordered_rows_with_python_codec_or_filter(python_cparams):
+    if not getattr(blosc2.blosc2_ext, "_extended_order_available", lambda: False)():
+        pytest.skip("Requires the native ordering API")
+    cparams, encode, decode = python_cparams
+    options = {"cparams": cparams, "dparams": DPARAMS, "chunks": (128,), "blocks": (64,)}
+    values = data(512)
+    source = blosc2.asarray(values, **options)
+    positions = np.argsort(values, kind="stable").astype(np.int64)
+    dest = blosc2.empty(values.shape, dtype=values.dtype, **options)
+    encoded, decoded = calls[encode], calls[decode]
+    assert blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+    assert calls[encode] > encoded
+    assert calls[decode] > decoded
+    np.testing.assert_array_equal(dest[:], values[positions])
+    with fail(decode):
+        blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+
+
 WRITE_PATHS = ["append", "insert", "update", "setitem"]
 
 

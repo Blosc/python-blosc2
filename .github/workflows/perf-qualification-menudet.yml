@@ -10,7 +10,7 @@ on:
       mode:
         description: Bounded observation or calibration
         type: choice
-        options: [observation, smoke, calibration, larger]
+        options: [observation, smoke, calibration, larger, reductions, migration]
         default: observation
   schedule:
     - cron: '23 4 * * *'
@@ -55,6 +55,9 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Fetch pinned compute dependencies from their GitHub mirrors
+        if: github.ref == 'refs/heads/compute-migration'
+        run: bash .github/scripts/use-compute-mirrors.sh
       - uses: conda-incubator/setup-miniconda@v4
         with:
           activate-environment: blosc2

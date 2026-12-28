@@ -82,12 +82,10 @@ by prepared evaluators. Division follows NumPy semantics (use ``//`` for floor
 division), validation follows the safe/full expression policy, and preparation
 caches are managed automatically.
 
-Eligible ``evaluate()`` expressions default to native interpretation, as do
-``prepare_evaluate()`` and ``re_evaluate()``. This follows the shared native
-automatic policy, not an evaluator-specific override: single-return expressions
-are interpreted and multi-statement Menudet programs prefer JIT. Explicit
-global/context JIT settings and the ``ME_DSL_JIT`` environment
-override retain their existing precedence. To opt in for one call::
+``evaluate()``, ``prepare_evaluate()`` and ``re_evaluate()`` share the Menudet
+automatic policy. Eligible single-return expressions use direct SIMD when
+available and otherwise run through the native interpreter. To also try a
+compiler for one call::
 
     result = blosc2.evaluate("x + y * 2", local_dict={"x": x, "y": y}, jit=True)
 
@@ -98,8 +96,9 @@ Overlapping NumPy inputs are snapshotted before writing an explicit output;
 this may require temporary memory proportional to the overlapping operands.
 Empty sums/products use NumPy identities, and empty extrema raise without an
 explicit identity. Native output descriptors support validated Fortran, transposed,
-stepped and reversed destinations with bounded scratch. Unsupported operations
-retain explicit NumPy fallbacks. NumExpr is not a runtime dependency, and the
+stepped and reversed destinations with bounded scratch. C-Blosc2 schedules
+built-in expressions across resident and compressed inputs. NumExpr is
+not a runtime dependency, and the
 ``blosc2.numexpr`` compatibility placeholder has been removed.
 
 NumExpr migration
@@ -115,15 +114,12 @@ The backend-neutral ``evaluate_chunk`` evaluator neither imports nor invokes
 NumExpr; ``ne_evaluate`` remains a temporary internal compatibility alias.
 ``lazyexpr(..., eval_kwargs=...)`` supplies expression evaluation options;
 the legacy ``ne_args=`` keyword remains a compatibility alias. Do not pass both
-names. Native preparation can decline an unsupported signature to explicit NumPy
-semantics. An error after
-native execution starts propagates instead of replaying the operation through
-another backend, including for compression prefilters and scalar reductions.
+names. Unsupported signatures raise during preparation. Errors during
+execution propagate without replay, including for compression prefilters
+and scalar reductions.
 
-NumPy fallbacks may create expression intermediates. Compressed/mixed inputs
-remain tile-local where the operation permits it; inherently global operations
-retain their documented materialization requirements. Interpreter performance
-is workload-dependent and is not claimed to match NumExpr universally.
+C-Blosc2 reads compressed inputs in bounded tiles. Aliasing, checked casts
+and operations that need a global result may require staging space.
 
 Decorators
 ----------

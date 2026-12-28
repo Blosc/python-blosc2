@@ -7,6 +7,7 @@
 
 import itertools
 import math
+from importlib import import_module
 
 import numpy as np
 import pytest
@@ -512,6 +513,8 @@ def test_complex_menudet_ramps(dtype, constructor, monkeypatch):
     np.testing.assert_allclose(lazy[1::2, 2::3], expected[1::2, 2::3], rtol=tolerance, atol=tolerance)
     result = lazy.compute(chunks=(2, 5), blocks=(1, 3))
     np.testing.assert_allclose(result[:], expected, rtol=tolerance, atol=tolerance)
+    if not blosc2.IS_WASM:
+        assert lazy._source_execution_report["route"] == "c-blosc2-generator"
     if constructor == "linspace":
         assert eager[-1, -1] == result[-1, -1] == expected[-1, -1]
 
@@ -703,6 +706,38 @@ def test_eye_dtype_and_empty(dtype):
         np.testing.assert_array_equal(result[:], np.eye(*shape, dtype=dtype))
 
 
+@pytest.mark.parametrize("dtype", ["float16", ">f2", ">i4", "complex64", ">c16"])
+def test_extended_native_eye(dtype, tmp_path, monkeypatch):
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Diagonal used a Python callback or prepared generator")
+
+    monkeypatch.setattr(blosc2, "lazyudf", forbidden)
+    monkeypatch.setattr(import_module("blosc2.ndarray"), "_prepare_eye", forbidden)
+    path = tmp_path / "eye.b2nd"
+    result = blosc2.eye(17, 23, -3, dtype, chunks=(7, 9), blocks=(4, 5), urlpath=path, jit=False)
+    assert result.dtype == np.dtype(dtype)
+    np.testing.assert_array_equal(blosc2.open(path)[:], np.eye(17, 23, -3, dtype))
+
+
+def test_native_last_axis_argsort(tmp_path, monkeypatch):
+    import importlib
+
+    monkeypatch.setattr(importlib.import_module("blosc2.ndarray"), "_CHUNKWISE_MAX_NBYTES", 0)
+    values = np.resize([5.0, np.nan, -0.0, 0.0, 5.0, 1.0, -3.0], (4, 9, 17))
+    expected = np.argsort(values, kind="stable")
+    source = blosc2.asarray(values, chunks=(2, 7, 9), blocks=(1, 3, 5))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Last-axis argsort used NumPy")
+
+    monkeypatch.setattr(np, "argsort", forbidden)
+    path = tmp_path / "indices.b2nd"
+    result = source.argsort(chunks=(1, 5, 6), blocks=(1, 2, 3), urlpath=path)
+    assert result.dtype == np.dtype("int64")
+    np.testing.assert_array_equal(blosc2.open(path)[:], expected)
+
+
 @pytest.mark.parametrize(
     ("it", "shape", "dtype", "chunks", "blocks"),
     [
@@ -767,6 +802,7 @@ def test_fromiter_single_pass_corder_false():
     a = blosc2.fromiter(
         it, dtype=np.int32, shape=(3, 4, 5), chunks=(2, 2, 3), blocks=(1, 1, 2), c_order=False
     )
+    assert a.shape == (3, 4, 5)
     assert it.call_count == total, f"Expected {total} __next__ calls, got {it.call_count}"
 
 
@@ -1262,3 +1298,15 @@ def test_nbytes_is_logical(shape, chunks):
     assert a.nbytes == np.empty(shape, dtype="f8").nbytes
     # the padded figure is still reachable, and is what cratio measures
     assert a.schunk.nbytes >= a.nbytes
+
+
+def test_native_stable_order_respects_half_nans_and_secondary_keys():
+    if not getattr(blosc2.blosc2_ext, "_extended_order_available", lambda: False)():
+        pytest.skip("Requires the extended native ordering API")
+    values = np.array([(1, 2), (np.nan, 3), (0, 0), (1, 1), (np.nan, 1)], dtype=[("k", "f2"), ("v", "i2")])
+    source = blosc2.asarray(values, chunks=(2,), blocks=(1,))
+    positions = blosc2.blosc2_ext._native_order_indices(source, "k", True)
+    np.testing.assert_array_equal(positions, np.argsort(values, order="k", kind="stable"))
+    dest = blosc2.empty(values.shape, dtype=values.dtype, chunks=(3,), blocks=(2,))
+    assert blosc2.blosc2_ext._take_ordered_rows(source, positions, dest)
+    np.testing.assert_array_equal(dest[:].tobytes(), values[positions].tobytes())

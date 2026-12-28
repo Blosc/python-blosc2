@@ -1,5 +1,40 @@
 # Release notes
 
+## Compute migration in 5.0
+
+- C-Blosc2 now executes built-in expressions, selections, reductions,
+  scans, ordering, constructors, grouping, random draws and contractions.
+  The Python extension requires execution API version 2. It shares a
+  single MiniExpr core with C-Blosc2. User callbacks still run in Python.
+- Slices and fields can combine compressed arrays with strided NumPy
+  inputs. Multi-stage expressions can stream the same input again after
+  reducing it. Masks, reversed slices and compatible NumPy destinations
+  use logical array order. Checked reductions report errors before
+  publishing staged results.
+- Real values entering an integer mean truncate toward zero and saturate.
+  NaN contributes zero. The sum wraps at the requested width before
+  division in float64. An int8 mean of `[300.0, NaN]` returns `63.5` and
+  signals invalid conversion once under NumPy's error policy.
+- Complex variance now uses squared magnitudes. For `[1+1j, 3+3j]` the
+  default result changes from `2j` to `2.0`. Half-precision statistics
+  use wider intermediates. Grouped sums and means follow logical row order.
+  Both changes can affect rounding. A stateful postfilter used in variance
+  can see fewer reads because C accumulates moments in one pass.
+- Ordered scans and means can map complex exponential expressions.
+  Component-wise scaling preserves finite components near overflow.
+  The executor distinguishes mapping, accumulation and division errors.
+- Matrix products, vector dot products and tensor contractions accept mixed
+  storage and strided operands. The Python wrapper no longer needs
+  `threadpoolctl` at runtime.
+- Native PCG64 samplers use one child stream per chunk. Padding consumes
+  no draws. Repeatability assumes the same build, seed, call order,
+  shape and chunk grid. Changing worker count preserves the sequence.
+  Correlated multivariate normal draws can differ from NumPy because the
+  covariance factorizations may choose different singular vectors.
+  Normal draws use NumPy's ziggurat tables, distributed with their license.
+  `Generator.random` still defaults to compression level zero unless the
+  user supplies storage settings or changes the global level.
+
 ## Changes from 4.17.0 to 4.17.1
 
 XXX version-specific blurb XXX

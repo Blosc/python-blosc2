@@ -337,8 +337,6 @@ def test_any_skips_null():
         flag: bool = blosc2.field(blosc2.bool())
         active: bool = blosc2.field(blosc2.bool())
 
-    # bool doesn't support null_value directly in this test — just verify _nonnull_chunks
-    # behaves like iter_chunks when no null_value is set (already covered by existing tests).
     t = CTable(BoolNull, new_data=[(True, False), (False, True)])
     assert t["flag"].any() is True
     assert t["active"].any() is True

@@ -86,5 +86,5 @@ def test_benchmark_cli_qualifies_explicit_outputs(benchmark, monkeypatch, tmp_pa
     assert all(result["numexpr"] is None or result["numexpr"] > 0 for result in results)
     if absent:
         assert all(result["numexpr"] is None for result in results)
-    assert results[-1]["route"] == "numpy/eager"
+    assert results[-1]["route"] in {"native-interpreter", "native-jit"}
     assert "shared warmed NumPy out" in capsys.readouterr().out

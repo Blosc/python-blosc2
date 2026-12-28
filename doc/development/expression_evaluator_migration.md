@@ -68,3 +68,23 @@ they are not interchangeable with typed-route storage-contract tests.
 The implementation inventory, retirement stages, and acceptance criteria are in
 `plans/migrate-typed-expression-evaluator.md` in the repository. Historical
 implementation evidence remains in `plans/retire-uniform-expression-evaluator.md`.
+
+Eligible real cumulative sums and products now submit one native C-Blosc2 request,
+including compressed inputs, explicit axes, initial identities and strided NumPy
+outputs. NumPy `cumsum`/`cumprod` aliases preserve flattening when axis is omitted.
+Expression construction uses metadata without running the scan. Native execution
+preserves ordered prefix arithmetic; independent axis groups may use multiple
+workers. Large one-dimensional compressed destinations stream through bounded
+native chunk buffers. They use a private serial compressor and can retain
+completed chunks after a later failure; execution is never replayed. Complex
+inputs, configured policies, destination postfilters and larger higher-dimensional
+outputs retain observable compatibility paths while qualification continues.
+Explicit scan dtype is now honored by compatibility paths as well.
+
+Real `mean`, `var`, and `std` also accept eligible Boolean expression masks in
+one native request. C evaluates the mask and value map over bounded tiles,
+reuses each tile's gathered inputs, and carries selected counts through
+finalization. Mask-only operands can broadcast into the value domain but cannot
+expand it. Input bindings remain live for repeated evaluations; the wrapper does
+not materialize the full mask. Configured policies and unsupported mask syntax
+retain compatibility dispatch before execution.

@@ -325,7 +325,7 @@ def test_ndarray_value_squeezed_and_kinds():
     np.testing.assert_array_equal(f[...], xc.real)
 
 
-# asarray() casts arrays from 16 MB on chunk by chunk
+# Keep a case above the historical 16 MiB conversion threshold.
 BIG = (65, 256, 256)
 
 
@@ -343,12 +343,24 @@ def test_astype_chunkwise(chunks, blocks, dtype):
         x = np.clip(x, info.min, info.max)
     a = blosc2.asarray(x, chunks=chunks, blocks=blocks)
     b = blosc2.astype(a, dtype)
+    if b.dtype != a.dtype:
+        assert b._native_execution_report["route"] == "native-cast"
     assert b.dtype == np.dtype(dtype)
     assert b.chunks == a.chunks
     assert b.blocks == a.blocks
     np.testing.assert_array_equal(b[...], x.astype(dtype))
     sub = (slice(3, 50), slice(10, 200), slice(7, 250))
     np.testing.assert_array_equal(b[sub], x[sub].astype(dtype))
+
+
+def test_astype_signed_strides_and_aliases(tmp_path):
+    source = np.arange(60, dtype=">i4").reshape((6, 10))[::-2, 1::2]
+    a = blosc2.asarray(source, dtype=">f2", chunks=(2, 4), blocks=(1, 3), urlpath=tmp_path / "cast.b2nd")
+    assert a._native_execution_report["route"] == "native-cast"
+    np.testing.assert_array_equal(a[:], source)
+    with pytest.raises(ValueError, match="same persisted array"):
+        blosc2.astype(a, "i8", urlpath=a.urlpath, mode="w")
+    np.testing.assert_array_equal(blosc2.open(a.urlpath)[:], source)
 
 
 def test_astype_chunkwise_kinds(tmp_path):

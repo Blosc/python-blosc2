@@ -6,7 +6,7 @@ import pytest
 import blosc2
 
 pytestmark = pytest.mark.skipif(
-    blosc2.IS_WASM or not getattr(blosc2.blosc2_ext, "menudet_prefilter_available", lambda: False)(),
+    (blosc2.IS_WASM),
     reason="Native generator prefilter is not available",
 )
 
@@ -37,10 +37,10 @@ def test_generator_prefilter_preserves_context_and_whole_groups(tmp_path, clevel
     np.testing.assert_array_equal(output[:], expected)
     np.testing.assert_array_equal(blosc2.open(tmp_path / "generated.b2nd")[:], expected)
     report = lazy._source_execution_report
-    assert report["route"] == "menudet-prefilter"
-    assert report["evaluated_blocks"] == 5
-    assert report["threads"] == threads
-    assert report["input_buffer_bytes"] == 0
+    assert report["route"] == "c-blosc2-logical-partitions"
+    assert report["evaluated_groups"] == 5
+    assert 1 <= report["tasks"] <= threads
+    assert report["decode_bytes"] == 0
     assert report["output_copy_bytes"] == 0
     assert report["logical_partitions"] == (8,)
 
@@ -50,14 +50,14 @@ def test_generator_prefilter_rejects_repartitioning(chunks, blocks):
     lazy = grouped_index.specialize().lazy({}, shape=(37,), partitions=(8,))
     output = lazy.compute(chunks=(chunks,), blocks=(blocks,), cparams={"clevel": 0})
     np.testing.assert_array_equal(output[:], expected_groups(37, 8))
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
 
 
 def test_generator_partial_selection_keeps_original_groups():
     lazy = grouped_index.specialize().lazy({}, shape=(37,), partitions=(8,))
     result = lazy.compute(item=slice(3, 21), chunks=(16,), blocks=(8,), cparams={"clevel": 0})
     np.testing.assert_array_equal(result[:], expected_groups(37, 8)[3:21])
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
 
 
 def test_generator_prefilter_raises_native_error_and_cleans_output_context():

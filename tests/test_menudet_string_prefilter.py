@@ -7,12 +7,7 @@ import pytest
 
 import blosc2
 
-
-@pytest.fixture(autouse=True)
-def string_prefilter_runtime(native_graph_runtime):
-    probe = blosc2.asarray(np.array(["a"], dtype="U1"), chunks=(8,), blocks=(4,))
-    if not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({"text": probe}, output_dtype="U16"):
-        pytest.skip("Installed extension lacks fixed-width string prefilter bindings")
+pytestmark = pytest.mark.usefixtures("native_graph_runtime")
 
 
 @blosc2.menudet(jit=False)
@@ -53,9 +48,9 @@ def test_exact_original_groups_and_tail(clevel):
     result = lazy.compute(cparams=blosc2.CParams(clevel=clevel, nthreads=2))
     np.testing.assert_array_equal(result[:], grouped_reference(values, 4))
     report = lazy._source_execution_report
-    assert report["route"] == "menudet-prefilter"
-    assert report["threads"] == 2
-    assert report["evaluated_blocks"] == 3
+    assert report["route"] == "c-blosc2-logical-partitions"
+    assert 1 <= report["tasks"] <= 2
+    assert report["evaluated_groups"] == 3
     assert result.chunks == source.chunks
     assert result.blocks == source.blocks
     destination = blosc2.empty(source.shape, dtype="U9", chunks=source.chunks, blocks=source.blocks)
@@ -69,11 +64,11 @@ def test_mismatched_partitions_and_output_grid_retain_original_groups():
     lazy = kernel.lazy({"text": source}, partitions=(8,))
     result = lazy.compute(chunks=source.chunks, blocks=source.blocks)
     np.testing.assert_array_equal(result[:], grouped_reference(values, 8))
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
     lazy = kernel.lazy({"text": source}, partitions=source.blocks)
     result = lazy.compute(chunks=(8,), blocks=(2,))
     np.testing.assert_array_equal(result[:], grouped_reference(values, 4))
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
 
 
 def test_contextual_indices_and_rejection_are_authoritative(monkeypatch):
@@ -86,36 +81,37 @@ def test_contextual_indices_and_rejection_are_authoritative(monkeypatch):
         dtype=values.dtype,
     )
     np.testing.assert_array_equal(result[:], expected)
-    assert lazy._source_execution_report["route"] == "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
     _, source = grouped_input()
     kernel = grouped_label.specialize(source)
     monkeypatch.setattr(kernel, "graph_partitionable", False, raising=False)
     lazy = kernel.lazy({"text": source}, partitions=source.blocks)
     result = lazy.compute()
     np.testing.assert_array_equal(result[:], grouped_reference(source[:], 4))
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
+    assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
 
 
 def test_native_failure_is_not_replayed(monkeypatch):
     _, source = grouped_input()
     kernel = grouped_label.specialize(source)
-    handle = kernel._handle
+    handle = kernel._cblosc2_handle()
     calls = []
 
     class FailingHandle:
-        def evaluate_prefilter(self, *args, **kwargs):
+        def evaluate_partitions(self, *args, **kwargs):
             calls.append(True)
-            handle.evaluate_prefilter(*args, **kwargs)
+            handle.evaluate_partitions(*args, **kwargs)
             raise RuntimeError("failure after native execution")
 
     lazy = kernel.lazy({"text": source}, partitions=source.blocks)
-    monkeypatch.setattr(kernel, "_handle", FailingHandle())
+    monkeypatch.setattr(kernel, "_cblosc2_handle", lambda: FailingHandle())
     with pytest.raises(RuntimeError, match="after native execution"):
         lazy.compute()
     assert len(calls) == 1
 
 
-def test_older_extension_gate_and_concurrent_calls(monkeypatch):
+@pytest.mark.skipif(blosc2.IS_WASM, reason="Pyodide has no Python worker threads")
+def test_concurrent_calls():
     values, source = grouped_input()
     kernel = grouped_label.specialize(source)
 
@@ -127,10 +123,6 @@ def test_older_extension_gate_and_concurrent_calls(monkeypatch):
         results = list(pool.map(compute, range(3)))
     for result in results:
         np.testing.assert_array_equal(result, grouped_reference(values, 4))
-    monkeypatch.setattr(blosc2.blosc2_ext, "menudet_prefilter_inputs_eligible", lambda *a, **k: False)
-    lazy = kernel.lazy({"text": source}, partitions=source.blocks)
-    np.testing.assert_array_equal(lazy.compute()[:], grouped_reference(values, 4))
-    assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
 
 
 def test_wide_unicode_and_byte_string_buffers():
@@ -163,14 +155,7 @@ def test_wide_unicode_and_byte_string_buffers():
             else np.array([value.lower() for value in values.tolist()], dtype=values.dtype)
         )
         np.testing.assert_array_equal(result[:], expected)
-        if author is wide:
-            # C-Blosc2 represents records wider than 255 bytes with typesize=1;
-            # its prefilter callback output stride cannot represent these string slots.
-            assert getattr(lazy, "_source_execution_report", {}).get("route") != "menudet-prefilter"
-        else:
-            # Wide *inputs* are byte-addressed safely; only result items need a
-            # complete callback stride no larger than the C-Blosc2 typesize cap.
-            assert lazy._source_execution_report["route"] == "menudet-prefilter"
+        assert lazy._source_execution_report["route"] == "c-blosc2-logical-partitions"
 
 
 def test_input_free_string_generator_retains_general_path():
@@ -189,8 +174,8 @@ def test_native_string_output_cannot_alias_source():
 
     values, source = grouped_input()
     kernel = identity.specialize(source)
-    with pytest.raises(ValueError, match="alias"):
-        kernel._handle.evaluate_prefilter({"text": source}, out=source)
+    with pytest.raises(ValueError, match=r"overwrite|alias"):
+        kernel.lazy({"text": source}).compute(out=source)
     np.testing.assert_array_equal(source[:], values)
 
 

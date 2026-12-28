@@ -5,7 +5,7 @@ import pytest
 
 import blosc2
 from blosc2.native_graph import prepare_native_first
-from conftest import admitted_tasks, typed_graph_route
+from conftest import admitted_tasks
 
 
 @pytest.fixture(autouse=True)
@@ -63,11 +63,11 @@ def test_parallel_resident_extrema(op, dtype, backend, keepdims, monkeypatch):
         np.testing.assert_array_equal(result, expected)
         assert result.shape == expected.shape
         assert result.dtype == expected.dtype
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert expr._native_execution_report["threads"] == admitted_tasks(2)
         serial = getattr(expr, op)(axis=(0, 1), keepdims=keepdims, _require_native=True, jit=True)
         assert result.tobytes() == serial.tobytes()
-        assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
     finally:
         blosc2.set_nthreads(previous)
 
@@ -88,7 +88,7 @@ def test_parallel_extrema_special_values_match_serial(op, dtype, backend, case, 
         serial = getattr(expr, op)(_require_native=True, jit=True)
         serial_flags = expr._native_execution_report["fp_flags"]
         parallel = getattr(expr, op)()
-        assert expr._native_execution_report["route"] == typed_graph_route("parallel-resident-reduction")
+        assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
         assert parallel.tobytes() == serial.tobytes()
         assert expr._native_execution_report["fp_flags"] == serial_flags
         if case == "zeros":
@@ -99,7 +99,7 @@ def test_parallel_extrema_special_values_match_serial(op, dtype, backend, case, 
 
 @pytest.mark.parametrize("op", ["min", "max"])
 @pytest.mark.parametrize("kind", ["axis", "initial", "strided", "broadcast"])
-def test_parallel_extrema_unsupported_layout_stays_serial(op, kind):
+def test_native_extrema_layout_and_initial(op, kind):
     x = np.ones((4, 128 * 1024))
     if kind == "strided":
         x = x[:, ::-1]
@@ -109,7 +109,7 @@ def test_parallel_extrema_unsupported_layout_stays_serial(op, kind):
     result = getattr(expr, op)(**options)
     expected = getattr(np, op)(x + y, **options)
     np.testing.assert_array_equal(result, expected)
-    assert expr._native_execution_report.get("route") != "parallel-resident-reduction"
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-resident"
 
 
 @pytest.mark.parametrize("op", ["min", "max"])
@@ -119,12 +119,8 @@ def test_parallel_extrema_unsupported_layout_stays_serial(op, kind):
     [("float32", "cc", False), ("float64", "tcc", True)],
 )
 def test_parallel_compressed_extrema(op, dtype, backend, root_expression, case, monkeypatch):
-    import blosc2.native_graph as native
     from blosc2.storage_readers import StorageReader
 
-    if not getattr(blosc2.blosc2_ext, "native_graph_sources_available", lambda: False)():
-        pytest.skip("Installed extension does not implement graph storage readers")
-    monkeypatch.setattr(native, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 4 * 128 * 1024)
     monkeypatch.setenv("ME_DSL_JIT_COMPILER", backend)
     # Special values in separate chunk regions exercise ordered partial
     # combination through native readers, including a ragged final chunk.
@@ -150,16 +146,10 @@ def test_parallel_compressed_extrema(op, dtype, backend, root_expression, case, 
         result = expr.compute() if root_expression else getattr(expr, op)()
         assert result.tobytes() == serial.tobytes()
         report = expr._native_execution_report
-        shared = blosc2.blosc2_ext.menudet_shared_reduction_rules_available()
-        assert report["route"] == typed_graph_route(
-            "parallel-prefilter-reduction" if shared else "parallel-graph-bounded-readers", storage=True
-        )
+        assert report["route"] == "c-blosc2-typed-storage"
         assert report["fp_flags"] == serial_flags
         assert report["threads"] == admitted_tasks(2)
         assert report["input_materialization_bytes"] == 0
-        if shared:
-            assert report["reduction_buffer_bytes"] <= 1024 * 1024
-        else:
-            assert report["maximum_reader_items"] <= report["tile_items"]
+        assert report["reduction_buffer_bytes"] <= 1024 * 1024
     finally:
         blosc2.set_nthreads(previous)

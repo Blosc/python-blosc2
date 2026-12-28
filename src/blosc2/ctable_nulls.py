@@ -742,23 +742,12 @@ class NullChannel:
         """True where this column's live values are null, one flag per live row."""
         col = self._col
         kind = self.kind
-        if kind == NULL_MASK:
-            valid = self.valid_array()
-            if valid is None:
-                return np.zeros(len(col), dtype=np.bool_)
-            # Gathering at the live positions is what makes this honour the
-            # column's view -- sorted order and row filters alike.
-            return ~np.asarray(valid[col._resolve_live_positions()])
-        if kind == NULL_CODE:
-            # _dictionary_eq answers over the *physical* extent, which every
-            # other branch here does not: this method's contract is one flag per
-            # live row.  Gathering brings it in line, and without it a consumer
-            # that zips the result against the values -- to_numpy(masked=True),
-            # dropna() -- gets a length mismatch rather than an answer.
-            return np.asarray(col._dictionary_eq(None))[col._resolve_live_positions()]
         if kind == NULL_NATIVE:
             return np.array([v is None for v in col], dtype=np.bool_)
-        return self.mask_for_values(col[:])
+        valid = self.valid_array() if kind == NULL_MASK else None
+        if kind == NULL_NONE or (kind == NULL_MASK and valid is None):
+            return np.zeros(len(col), dtype=np.bool_)
+        return col._null_rows(valid)
 
     def valid_slice(self, start: int, stop: int):
         """Physical validity for rows ``[start, stop)``, or ``None`` if all valid.
@@ -819,73 +808,12 @@ class NullChannel:
     def null_count(self) -> int:
         """Number of live rows that are null; ``0`` in O(1) when never null."""
         kind = self.kind
-        if kind == NULL_NONE:
-            return 0
-        if kind == NULL_MASK:
-            valid = self.valid_array()
-            if valid is None:
-                return 0
-            col = self._col
-            if col._has_identity_positions():
-                # Hole-free base table: count straight off the compressed
-                # sidecar.  Bool NDArrays compress to almost nothing, so this
-                # is effectively O(chunks) rather than O(rows).
-                n = len(col)
-                return n - int(blosc2.count_nonzero(valid if n == valid.shape[0] else valid[:n]))
-            return int(self.null_mask().sum())
         if kind == NULL_NATIVE:
             return sum(1 for v in self._col if v is None)
-        return int(self.null_mask().sum())
-
-    def nonnull_chunks(self):
-        """Yield chunks of live values with the null ones removed."""
-        col = self._col
-        if self.kind == NULL_MASK:
-            valid = self.valid_array()
-            if valid is None:
-                yield from col.iter_chunks()
-                return
-            # Zip values against validity chunk for chunk.  The sidecar shares
-            # the column's row grid (see CTable._null_mask_grid), so the two
-            # streams stay aligned without any re-chunking.
-            #
-            # The flags must be gathered in **physical** order, because that is
-            # the order the values arrive in: ``iter_chunks`` walks the validity
-            # array chunk by chunk and never consults a view's ordering.
-            # ``null_mask()`` answers in *view* order, so using it here paired
-            # each value with a different row's nullity on any sorted view --
-            # dropping live values and letting the fill through as data.  Both
-            # streams read the same ``_valid_rows``, which is what keeps a
-            # filtered view's rows in step too.
-            live = np.flatnonzero(np.asarray(col._valid_rows[:]))
-            if len(live) == 0:
-                null = np.zeros(0, dtype=np.bool_)
-            elif live[-1] == len(live) - 1:
-                # No holes: the live rows are a prefix, so read them as a slice.
-                # A fancy index into the compressed sidecar costs two orders of
-                # magnitude more (47 ms against 0.4 ms over 3M rows), and a
-                # table with no deletions is the common case by far.
-                null = ~np.asarray(valid[: len(live)])
-            else:
-                null = ~np.asarray(valid[live])
-            offset = 0
-            for chunk in col.iter_chunks():
-                keep = ~null[offset : offset + len(chunk)]
-                offset += len(chunk)
-                filtered = chunk[keep]
-                if len(filtered) > 0:
-                    yield filtered
-            return
-        sentinel = self.sentinel
-        if sentinel is None:
-            yield from col.iter_chunks()
-            return
-        is_nan_sentinel = _is_nan(sentinel)
-        for chunk in col.iter_chunks():
-            mask = ~np.isnan(chunk) if is_nan_sentinel else chunk != sentinel
-            filtered = chunk[mask]
-            if len(filtered) > 0:
-                yield filtered
+        valid = self.valid_array() if kind == NULL_MASK else None
+        if kind == NULL_NONE or (kind == NULL_MASK and valid is None):
+            return 0
+        return self._col._null_rows(valid, count=True)
 
     # ------------------------------------------------------------------
     # Writes

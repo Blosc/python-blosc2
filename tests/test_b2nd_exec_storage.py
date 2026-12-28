@@ -9,11 +9,6 @@ from blosc2.graph_plan import NativeGraph
 from blosc2.menudet_kernel import MenudetError
 from conftest import admitted_storage_tasks
 
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires opt-in C-Blosc2 typed executor",
-)
-
 
 def storage_inputs():
     x = np.arange(35, dtype=np.float64).reshape(5, 7) + 10
@@ -24,13 +19,26 @@ def storage_inputs():
     }
 
 
-@pytest.mark.usefixtures("legacy_graph_adapter")
+def test_storage_read_only_destination(tmp_path):
+    values = np.arange(12.0)
+    path = tmp_path / "destination.b2nd"
+    destination = blosc2.asarray(values, urlpath=path, mode="w")
+    del destination
+    destination = blosc2.open(path, mode="r")
+    graph = NativeGraph.from_expression("x + x", {"x": "float64"}, jit=False, _executor="c-blosc2")
+    schedule = graph.specialize({"x": ("float64", values.shape)}, 8)
+    inputs = {"x": blosc2.asarray(values)}
+    with pytest.raises(ValueError, match="reading mode"):
+        schedule.admit_array_output(inputs, destination)
+    with pytest.raises(ValueError, match="reading mode"):
+        schedule.execute_arrays(inputs, out=destination)
+    np.testing.assert_array_equal(destination[:], values)
+    np.testing.assert_array_equal(blosc2.open(path, mode="r")[:], values)
+
+
 def test_storage_same_plan_different_layouts_and_no_python_reads(monkeypatch):
     inputs = storage_inputs()
-    adapter = NativeGraph.from_expression(
-        "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="adapter"
-    )
-    expected = adapter.evaluate_sources(inputs, tile_items=8)
+    expected = np.min(inputs["x"][:] + inputs["y"][:])
     typed = NativeGraph.from_expression(
         "min(x + y)", {"x": "float64", "y": "float64"}, jit=False, _executor="c-blosc2"
     )
@@ -223,11 +231,13 @@ def test_storage_mixed_resident_and_parallel_execution(monkeypatch):
     x16 = blosc2.asarray(
         np.arange(-5, 30, dtype=np.int16).reshape(5, 7), chunks=(3, 4), blocks=(2, 3), contiguous=False
     )
-    with pytest.raises(NotImplementedError, match="Ordered"):
-        sum_graph.evaluate_sources({"x": x16}, tile_items=8, workers=2)
+    actual, report = sum_graph.evaluate_sources({"x": x16}, tile_items=8, workers=2, return_report=True)
+    assert actual == 420
+    assert report["tasks"] == admitted_storage_tasks(2)
     sum_sched = sum_graph.specialize({"x": ("int16", (5, 7))}, 8)
-    with pytest.raises(NotImplementedError, match="Ordered"):
-        sum_sched.execute_arrays({"x": x16}, workers=2, max_decode_bytes=24 * 2)
+    actual, report = sum_sched.execute_arrays({"x": x16}, workers=2, max_decode_bytes=24 * 2)
+    assert actual == 420
+    assert report["tasks"] == 1
 
 
 def test_storage_compressed_sink_matched_and_mismatched(monkeypatch):
@@ -316,8 +326,15 @@ def test_storage_compressed_sink_mixed_and_rejections(monkeypatch):
 
     min_graph = NativeGraph.from_expression("min(x)", {"x": "float32"}, jit=False, _executor="c-blosc2")
     min_out = blosc2.uninit((5, 7), dtype="float32", chunks=(3, 4), blocks=(2, 3), contiguous=False)
-    with pytest.raises(NotImplementedError, match="elementwise"):
+    with pytest.raises(NotImplementedError, match=r"elementwise|reduction destination"):
         min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out)
+
+    min_graph = NativeGraph.from_expression(
+        "min(x, keepdims=True)", {"x": "float32"}, jit=False, _executor="c-blosc2"
+    )
+    min_out = blosc2.uninit((1, 1), dtype="float32", chunks=(1, 1), blocks=(1, 1))
+    assert min_graph.evaluate_sources({"x": x_b2}, tile_items=8, out=min_out) is min_out
+    np.testing.assert_array_equal(min_out[:], np.min(x_np, keepdims=True))
 
     if not blosc2.IS_WASM:
         x_snan = np.arange(35, dtype=np.float64).reshape(5, 7) + 1

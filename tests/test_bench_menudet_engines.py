@@ -24,6 +24,18 @@ def test_cold_selected_engine_results(engine_benchmark, reduc):
         np.testing.assert_array_equal(result, expected)
 
 
+def test_blizz_inputs_and_results(engine_benchmark):
+    params = engine_benchmark["benchmark_cparams"](blosc2.Codec.BLIZZ)
+    inputs, expected = engine_benchmark["build_operands"](4097, "blosc2", cparams=params)
+    engines = engine_benchmark["make_engines"](inputs, "blosc2", cparams=params)
+    results = engines["LazyExpr"](), engines["Menudet"]()
+    for array in (*inputs.values(), *results):
+        assert array.schunk.cparams.codec == blosc2.Codec.BLIZZ
+        assert not any(f.value for f in array.schunk.cparams.filters)
+    for result in results:
+        np.testing.assert_array_equal(result[:], expected)
+
+
 def test_cold_samples_rebuild_after_qualification(engine_benchmark):
     created = []
     previous = os.environ.get("ME_DSL_JIT_CACHE_DIR")
@@ -46,6 +58,16 @@ def test_cold_samples_rebuild_after_qualification(engine_benchmark):
 def engine_benchmark():
     pytest.importorskip("numexpr")
     return runpy.run_path(str(Path(__file__).resolve().parents[1] / "bench" / "menudet-engines.py"))
+
+
+@pytest.mark.parametrize("reduc", ["var", "std"])
+def test_statistics_benchmark(engine_benchmark, reduc):
+    inputs, values = engine_benchmark["build_operands"](257, "numpy", "int32")
+    engines = engine_benchmark["make_engines"](inputs, "numpy", reduc)
+    for name in ("NumPy", "LazyExpr", "LazyExpr-NumPy", "evaluate"):
+        np.testing.assert_allclose(engines[name](), getattr(values, reduc)(), rtol=1e-12)
+    with pytest.raises(NotImplementedError, match="intrinsic"):
+        engines["Menudet"]()
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64", "complex64", "complex128"])
@@ -209,6 +231,30 @@ def test_allocation_control_outputs(engine_benchmark):
     np.testing.assert_array_equal(reused, expected)
 
 
+@pytest.mark.parametrize("codec", [blosc2.Codec.BLOSCLZ, blosc2.Codec.BLIZZ])
+@pytest.mark.parametrize("expression", ["x + (y - 1)", "y > x"])
+def test_compressed_allocation_control(engine_benchmark, codec, expression):
+    params = engine_benchmark["benchmark_cparams"](codec, 3)
+    inputs, expected = engine_benchmark["build_operands"](
+        257, "blosc2", cparams=params, expression=expression
+    )
+    controls = engine_benchmark["make_allocation_engines"](inputs, expression)
+    for engine in ("LazyExpr", "Menudet"):
+        for mode in ("fresh", "reused"):
+            run = controls[f"{engine} {mode}"]
+            result = run()
+            np.testing.assert_array_equal(result[:], expected)
+            result[:] = np.zeros_like(expected)
+            again = run()
+            assert (again is result) == (mode == "reused")
+            assert again.schunk.cparams.codec == codec
+            assert again.schunk.cparams.clevel == 3
+            assert again.chunks == inputs["x"].chunks
+            assert again.blocks == inputs["x"].blocks
+            assert again.dtype == expected.dtype
+            np.testing.assert_array_equal(again[:], expected)
+
+
 def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
     monkeypatch.setattr(
         sys,
@@ -222,7 +268,9 @@ def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
             "--warmups",
             "1",
             "--operands",
-            "numpy",
+            "both",
+            "--codec",
+            "blizz",
             "--allocation-control",
         ],
     )
@@ -231,6 +279,9 @@ def test_allocation_control_cli(engine_benchmark, monkeypatch, capsys):
     assert "main table above remains fresh-output" in text
     assert "numexpr reused" in text
     assert "evaluate reused" in text
+    assert "LazyExpr reused" in text
+    assert "Menudet reused" in text
+    assert "N/A" not in text
 
 
 @pytest.mark.parametrize("backend", [None, "tcc", "cc"])

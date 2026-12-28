@@ -117,6 +117,19 @@ def _test_unary_func_impl(np_func, blosc_func, dtype, shape, chunkshape):
     arr = a_blosc[()]
     success = False
     try:
+        if (
+            not blosc2.IS_WASM
+            and np_func.__name__ == "reciprocal"
+            and dtype == blosc2.complex128
+            and np.isnan(arr).any()
+        ):
+            # C reports invalid for complex division by NaN on both NumPy versions.
+            with np.errstate(invalid="ignore"):
+                expected = 1.0 / arr
+            expr = blosc_func(a_blosc)
+            with np.errstate(invalid="warn"), pytest.warns(RuntimeWarning, match="invalid value"):
+                np.testing.assert_allclose(expr[()], expected)
+            return
         expected = np_func(arr) if np_func.__name__ != "reciprocal" else 1.0 / arr
         success = True
     except TypeError:
@@ -334,6 +347,26 @@ def test_unary_funcs(np_func, blosc_func, dtype, shape, chunkshape):
     _test_unary_func_impl(np_func, blosc_func, dtype, shape, chunkshape)
 
 
+@pytest.mark.parametrize("dtype", [np.int8, np.int32])
+def test_rounding_preserves_numpy_version_dtype(dtype):
+    values = np.arange(6, dtype=dtype)
+    expr = blosc2.ceil(blosc2.asarray(values))
+    expected = np.ceil(values)
+    np.testing.assert_array_equal(expr[:], expected, strict=True)
+    np.testing.assert_array_equal(expr.compute()[:], expected, strict=True)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"), [("sqrt", False), ("arccosh", True), ("arcsinh", False), ("arctanh", False)]
+)
+def test_half_math_boundaries(name, value):
+    a = np.full((20, 30), value)
+    expr = getattr(blosc2, name)(blosc2.asarray(a, chunks=(8, 10), blocks=(4, 4)))
+    with np.errstate(divide="raise", invalid="raise"):
+        np.testing.assert_array_equal(expr[:], getattr(np, name)(a))
+    assert expr._native_execution_report
+
+
 @pytest.mark.heavy
 @pytest.mark.parametrize(("np_func", "blosc_func"), UNARY_FUNC_PAIRS)
 @pytest.mark.parametrize("dtype", STR_DTYPES)
@@ -386,3 +419,16 @@ def test_ufunc_dispatch(np_func, dtype):
     a = np.array([-2, 1, 3], dtype=dtype)
     b = blosc2.asarray(a)
     np.testing.assert_allclose(np_func(b)[()], np_func(a))
+
+
+def test_reciprocal_integer_ufunc_differs_from_true_division():
+    a = np.array([-3, -1, 1, 2], dtype=">i4")
+    x = blosc2.asarray(a, chunks=(3,), blocks=(2,))
+    expr = np.reciprocal(x)
+    result = expr[:]
+    np.testing.assert_array_equal(result, np.reciprocal(a))
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    via_string = blosc2.evaluate("reciprocal(x)", local_dict={"x": x})
+    assert via_string.dtype == result.dtype == np.dtype("i4")
+    np.testing.assert_array_equal(via_string, result)
+    np.testing.assert_array_equal(blosc2.reciprocal(x)[:], 1.0 / a)

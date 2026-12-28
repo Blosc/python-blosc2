@@ -1,7 +1,7 @@
 """Diagnostic probe for cold/warm resident execution; never a regression gate.
 
 Reuses menudet-engines.py's inputs, selected-engine factories and cold contract.
-Instrumented stage/worker traces are separate from uninstrumented observations.
+Instrumented stage traces are separate from uninstrumented observations.
 """
 
 import argparse
@@ -11,7 +11,6 @@ import functools
 import importlib
 import io
 import json
-import math
 import os
 import platform
 import pstats
@@ -19,7 +18,6 @@ import resource
 import runpy
 import statistics
 import tempfile
-import threading
 import time
 from pathlib import Path
 
@@ -33,45 +31,9 @@ HERE = Path(__file__).resolve().parent
 
 
 @contextlib.contextmanager
-def configured_scheduler(kind):
-    """Same-artifact old-scheduler control, never a production dispatch switch."""
-    native = importlib.import_module("blosc2.native_graph")
-    original = native._ConfiguredResidentSchedule.execute
-
-    def python_execute(schedule, inputs, *, out=None, workers=1):
-        resident = importlib.import_module("blosc2.resident_execution")
-        shape = schedule.info()["shape"]
-        if workers > 1:
-            if not schedule.partitionable:
-                raise ValueError("Graph rejected partitioned execution")
-            result, report = resident.evaluate_resident(schedule.kernel, inputs, shape, workers, out=out)
-        else:
-            result, status = schedule.kernel._handle.evaluate_block(
-                inputs, shape, return_status=True, _output=out
-            )
-            report = {"fp_flags": status["flags"], "fp_supported": status["supported"]}
-        return result, {
-            **report,
-            "tasks": workers,
-            "stages": 1,
-            "jit_stages": int(schedule.kernel.has_jit),
-            "interpreter_stages": int(not schedule.kernel.has_jit),
-            "normalization_bytes": 0,
-        }
-
-    if kind == "python":
-        native._ConfiguredResidentSchedule.execute = python_execute
-    try:
-        yield
-    finally:
-        native._ConfiguredResidentSchedule.execute = original
-
-
-@contextlib.contextmanager
 def stage_trace(events):
-    """Inclusive spans; worker time sums overlap and are not main-thread wall."""
+    """Record preparation and the C executor report on a separate call."""
     native = importlib.import_module("blosc2.native_graph")
-    resident = importlib.import_module("blosc2.resident_execution")
     patches = []
 
     def patch(owner, name, label):
@@ -105,32 +67,9 @@ def stage_trace(events):
     for name in ("prepare_resident", "compile_plan", "configured_map_kernel", "execute_resident"):
         patch(native, name, name)
     patch(np, "empty", "numpy.empty")
-    original_dynamic = resident.run_dynamic
-
-    def dynamic(jobs, workers, execute):
-        events.append({"stage": "schedule", "jobs": len(jobs), "workers": workers})
-
-        def tile(job):
-            started, cpu_started = time.perf_counter_ns(), time.thread_time_ns()
-            try:
-                return execute(job)
-            finally:
-                events.append(
-                    {
-                        "stage": "worker-tile",
-                        "thread": threading.get_ident(),
-                        "ns": time.perf_counter_ns() - started,
-                        "cpu_ns": time.thread_time_ns() - cpu_started,
-                    }
-                )
-
-        return original_dynamic(jobs, workers, tile)
-
-    resident.run_dynamic = dynamic
     try:
         yield
     finally:
-        resident.run_dynamic = original_dynamic
         for owner, name, original in reversed(patches):
             setattr(owner, name, original)
 
@@ -160,7 +99,7 @@ def summarize(samples):
     }
 
 
-def prepared_call(inputs, expected, threads, mode, expression):
+def prepared_call(inputs, expected, mode, expression):
     native = importlib.import_module("blosc2.native_graph")
     prepared = native.prepare_resident(expression, inputs, optimization="aggressive")
     if prepared is None:
@@ -168,30 +107,9 @@ def prepared_call(inputs, expected, threads, mode, expression):
     out = np.empty_like(expected) if mode.endswith("reused") else None
     if out is not None:
         out.fill(0)
-    if mode.startswith("prepared-coarse"):
-        kernel = prepared[2].kernel
-        size = expected.size
-        tile = math.ceil(size / threads)
-        resident = importlib.import_module("blosc2.resident_execution")
 
-        def call():
-            output = np.empty_like(expected) if out is None else out
-
-            def execute(start):
-                stop = min(start + tile, size)
-                kernel._handle.evaluate_block(
-                    {"x": inputs["x"][start:stop]},
-                    (stop - start,),
-                    _output=output[start:stop],
-                    return_status=True,
-                )
-
-            resident.run_dynamic(range(0, size, tile), threads, execute)
-            return output
-    else:
-
-        def call():
-            return native.execute_resident(prepared, inputs, out=out)[0]
+    def call():
+        return native.execute_resident(prepared, inputs, out=out)[0]
 
     return call
 
@@ -235,7 +153,7 @@ def run_case(benchmark, size, threads, mode, samples, expression=EXPRESSION):
             with blosc2.jit_options(cache_dir=directory if configured else None):
                 call = factory()
                 if mode.startswith("prepared"):
-                    call = prepared_call(inputs, expected, threads, mode, expression)
+                    call = prepared_call(inputs, expected, mode, expression)
 
                 for _ in range(3):
                     result = call()
@@ -259,7 +177,6 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--items", type=int, nargs="+", default=[1000000, 8000000])
     parser.add_argument("--expr", default=EXPRESSION)
-    parser.add_argument("--configured-scheduler", choices=["current", "python"], default="current")
     parser.add_argument("--threads", type=int, nargs="+", default=[12])
     parser.add_argument("--samples", type=int, default=15)
     parser.add_argument(
@@ -274,8 +191,6 @@ def main():
             "warm-auto",
             "prepared-fresh",
             "prepared-reused",
-            "prepared-coarse-fresh",
-            "prepared-coarse-reused",
         ],
         default=[
             "numexpr-cold",
@@ -286,8 +201,6 @@ def main():
             "warm-auto",
             "prepared-fresh",
             "prepared-reused",
-            "prepared-coarse-fresh",
-            "prepared-coarse-reused",
         ],
     )
     parser.add_argument("--output", type=Path, required=True)
@@ -301,30 +214,27 @@ def main():
         "package": blosc2.__file__,
         "extension": blosc2.blosc2_ext.__file__,
         "expression": args.expr,
-        "configured_scheduler": args.configured_scheduler,
         "requested_policy": {
             k: v.name if hasattr(v, "name") else v for k, v in blosc2.get_jit_options().items()
         },
         "rows": [],
         "limitations": [
             "Same-process observations, not independent statistical evidence.",
-            "Instrumented stage/worker spans are separate diagnostic invocations.",
-            "Coarse scheduling is a benchmark-only control, not a production change.",
+            "Instrumented stage spans are separate diagnostic invocations.",
         ],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    with configured_scheduler(args.configured_scheduler):
-        for size in args.items:
-            for threads in args.threads:
-                for mode in args.modes:
-                    row = run_case(benchmark, size, threads, mode, args.samples, args.expr)
-                    result["rows"].append(row)
-                    print(
-                        f"{size:>8} {threads:>2} {mode:>24}: {row['median_ms']:.3f} ms; "
-                        f"CPU {row['median_cpu_ms']:.3f} ms; faults {row['median_minor_faults']}",
-                        flush=True,
-                    )
-                    args.output.write_text(json.dumps(result, indent=2) + "\n")
+    for size in args.items:
+        for threads in args.threads:
+            for mode in args.modes:
+                row = run_case(benchmark, size, threads, mode, args.samples, args.expr)
+                result["rows"].append(row)
+                print(
+                    f"{size:>8} {threads:>2} {mode:>24}: {row['median_ms']:.3f} ms; "
+                    f"CPU {row['median_cpu_ms']:.3f} ms; faults {row['median_minor_faults']}",
+                    flush=True,
+                )
+                args.output.write_text(json.dumps(result, indent=2) + "\n")
 
 
 if __name__ == "__main__":

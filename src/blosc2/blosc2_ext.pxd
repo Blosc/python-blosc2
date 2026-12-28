@@ -12,41 +12,27 @@ cimport numpy as np
 from libc.stdint cimport (int8_t, int16_t, int32_t, int64_t,
                              uint8_t, uint16_t, uint32_t, uint64_t, uintptr_t)
 
-#cdef extern from "<stdint.h>":
-#    ctypedef   signed char  int8_t
-#    ctypedef   signed short int16_t
-#    ctypedef   signed int   int32_t
-#    ctypedef   signed long  int64_t
-#    ctypedef unsigned char  uint8_t
-#    ctypedef unsigned short uint16_t
-#    ctypedef unsigned int   uint32_t
-#    ctypedef unsigned long long uint64_t
-
 cdef extern from "<stdio.h>":
     int printf(const char *format, ...) nogil
 
-cdef extern from "matmul_kernels.h":
-    ctypedef enum b2_matmul_backend:
+cdef extern from "b2nd_matmul.h":
+    ctypedef enum b2nd_matmul_backend:
         B2_MATMUL_BACKEND_AUTO
         B2_MATMUL_BACKEND_NAIVE
         B2_MATMUL_BACKEND_ACCELERATE
         B2_MATMUL_BACKEND_CBLAS
 
-    int b2_has_accelerate() nogil
-    int b2_has_cblas() nogil
-    void b2_clear_cblas_candidates()
-    int b2_add_cblas_candidate(const char *path)
-    int b2_init_cblas()
-    void b2_set_matmul_backend(int backend) nogil
-    int b2_get_matmul_backend() nogil
-    int b2_get_selected_matmul_backend() nogil
-    const char *b2_get_matmul_backend_name() nogil
-    const char *b2_get_selected_matmul_backend_name() nogil
-    const char *b2_get_loaded_cblas_path() nogil
-    int b2_gemm_accelerate_f32(const float *a, const float *b, float *c, int m, int k, int n) nogil
-    int b2_gemm_accelerate_f64(const double *a, const double *b, double *c, int m, int k, int n) nogil
-    int b2_gemm_cblas_f32(const float *a, const float *b, float *c, int m, int k, int n) nogil
-    int b2_gemm_cblas_f64(const double *a, const double *b, double *c, int m, int k, int n) nogil
+    int b2nd_has_accelerate() nogil
+    int b2nd_has_cblas() nogil
+    void b2nd_clear_cblas_candidates()
+    int b2nd_add_cblas_candidate(const char *path)
+    int b2nd_init_cblas()
+    void b2nd_set_matmul_backend(int backend) nogil
+    int b2nd_get_matmul_backend() nogil
+    int b2nd_get_selected_matmul_backend() nogil
+    const char *b2nd_get_matmul_backend_name() nogil
+    const char *b2nd_get_selected_matmul_backend_name() nogil
+    const char *b2nd_get_loaded_cblas_path() nogil
 
 cdef extern from "blosc2.h":
 
@@ -94,7 +80,6 @@ cdef extern from "blosc2.h":
     ctypedef enum:
         BLOSC2_ERROR_SUCCESS
         BLOSC2_ERROR_FAILURE
-        BLOSC2_ERROR_NULL_POINTER
         BLOSC2_ERROR_STREAM
         BLOSC2_ERROR_DATA
         BLOSC2_ERROR_MEMORY_ALLOC
@@ -125,6 +110,7 @@ cdef extern from "blosc2.h":
         BLOSC2_ERROR_SCHUNK_SPECIAL
         BLOSC2_ERROR_PLUGIN_IO
         BLOSC2_ERROR_FILE_REMOVE
+        BLOSC2_ERROR_NULL_POINTER
 
     ctypedef enum:
         BLOSC2_DEFINED_CODECS_START
@@ -172,8 +158,6 @@ cdef extern from "blosc2.h":
     int blosc1_set_compressor(const char* compname)
 
     void blosc2_set_delta(int dodelta)
-
-    int blosc2_compcode_to_compname(int compcode, const char** compname)
 
     int blosc2_compname_to_compcode(const char* compname)
 
@@ -232,6 +216,14 @@ cdef extern from "blosc2.h":
 
     ctypedef int(*blosc2_postfilter_fn)(blosc2_postfilter_params *params)
 
+    ctypedef enum blosc2_second_codec:
+        BLOSC2_SECOND_CODEC_NONE
+        BLOSC2_SECOND_CODEC_BLOSCLZ
+        BLOSC2_SECOND_CODEC_LZ4
+        BLOSC2_SECOND_CODEC_LZ4HC
+        BLOSC2_SECOND_CODEC_ZLIB
+        BLOSC2_SECOND_CODEC_ZSTD
+
     ctypedef struct blosc2_cparams:
         uint8_t compcode
         uint8_t compcode_meta
@@ -251,6 +243,7 @@ cdef extern from "blosc2.h":
         c_bool instr_codec
         void* codec_params
         void* filter_params[BLOSC2_MAX_FILTERS]
+        blosc2_second_codec second_codec
 
     cdef const blosc2_cparams BLOSC2_CPARAMS_DEFAULTS
 
@@ -307,6 +300,8 @@ cdef extern from "blosc2.h":
                                  int32_t srcsize, int32_t start, int32_t nbytes,
                                  void* dest, int32_t destsize) nogil
 
+
+
     ctypedef struct blosc2_storage:
         c_bool contiguous
         char* urlpath
@@ -339,13 +334,12 @@ cdef extern from "blosc2.h":
         const char *name
         void* params
 
-    cdef const blosc2_io BLOSC2_IO_DEFAULTS
-
     ctypedef struct blosc2_stdio_mmap:
         const char* mode
         int64_t initial_mapping_size
         c_bool needs_free
 
+    cdef const blosc2_io BLOSC2_IO_DEFAULTS
     cdef const blosc2_stdio_mmap BLOSC2_STDIO_MMAP_DEFAULTS
 
     ctypedef struct blosc2_stdio_params:
@@ -579,6 +573,7 @@ cdef extern from "b2nd.h":
                           void *dst, const int64_t *dst_pad_shape,
                           const int64_t *dst_start)
 
+
 # miniexpr C API declarations
 cdef extern from "miniexpr.h":
     const char* ME_VERSION_STRING
@@ -610,22 +605,6 @@ cdef extern from "miniexpr.h":
         void *context
         size_t itemsize
 
-    ctypedef struct me_expr:
-        int type
-        double value
-        const double *bound
-        const void *function
-        void *output
-        int nitems
-        me_dtype dtype
-        me_dtype input_dtype
-        void *bytecode
-        int ncode
-        void *parameters[1]
-
-    int me_compile(const char *expression, const me_variable *variables,
-                   int var_count, me_dtype dtype, int *error, me_expr **out)
-
     ctypedef struct me_jit_options:
         const char *compiler
         const char *cflags
@@ -633,61 +612,6 @@ cdef extern from "miniexpr.h":
         int trace
         int compiler_output
         const char *math_backend
-
-    int me_compile_nd_jit_options(const char *expression, const me_variable *variables,
-        int var_count, me_dtype dtype, int ndims, const int64_t *shape,
-        const int32_t *chunkshape, const int32_t *blockshape, int jit_mode,
-        const me_jit_options *options, int *error, me_expr **out)
-
-    int me_compile_nd_jit(const char *expression, const me_variable *variables,
-                          int var_count, me_dtype dtype, int ndims,
-                          const int64_t *shape, const int32_t *chunkshape,
-                          const int32_t *blockshape, int jit_mode,
-                          int *error, me_expr **out)
-
-    ctypedef enum me_compile_status:
-        ME_COMPILE_SUCCESS
-        ME_COMPILE_ERR_OOM
-        ME_COMPILE_ERR_PARSE
-        ME_COMPILE_ERR_INVALID_ARG
-        ME_COMPILE_ERR_REDUCTION_INVALID
-        ME_COMPILE_ERR_VAR_MIXED
-        ME_COMPILE_ERR_VAR_UNSPECIFIED
-        ME_COMPILE_ERR_INVALID_ARG_TYPE
-        ME_COMPILE_ERR_MIXED_TYPE_NESTED
-
-    ctypedef enum me_simd_ulp_mode:
-        ME_SIMD_ULP_DEFAULT
-        ME_SIMD_ULP_1
-        ME_SIMD_ULP_3_5
-
-    ctypedef enum me_jit_mode:
-        ME_JIT_DEFAULT
-        ME_JIT_ON
-        ME_JIT_OFF
-
-    ctypedef struct me_eval_params:
-        c_bool disable_simd
-        me_simd_ulp_mode simd_ulp_mode
-        me_jit_mode jit_mode
-
-    int me_eval(const me_expr *expr, const void **vars_block,
-                int n_vars, void *output_block, int chunk_nitems,
-                const me_eval_params *params) nogil
-
-    int me_eval_nd(const me_expr *expr, const void **vars_block,
-                   int n_vars, void *output_block, int block_nitems,
-                   int64_t nchunk, int64_t nblock, const me_eval_params *params) nogil
-
-    int me_nd_valid_nitems(const me_expr *expr, int64_t nchunk, int64_t nblock, int64_t *valid_nitems) nogil
-
-    me_dtype me_get_dtype(const me_expr *expr) nogil
-    size_t me_get_itemsize(const me_expr *expr) nogil
-
-    void me_print(const me_expr *n) nogil
-    void me_free(me_expr *n) nogil
-
-    bint me_expr_has_jit_kernel(const me_expr *expr) nogil
 
     ctypedef int (*me_wasm_jit_instantiate_helper)(
         const unsigned char *wasm_bytes,
@@ -702,30 +626,19 @@ cdef extern from "miniexpr.h":
 cdef extern from "miniexpr_numpy.h":
     me_dtype me_dtype_from_numpy(int numpy_type_num)
 
-cdef extern from "pythread.h":
-    ctypedef void* PyThread_type_lock
-    PyThread_type_lock PyThread_allocate_lock() nogil
-    int PyThread_acquire_lock(PyThread_type_lock lock, int waitflag) nogil
-    void PyThread_release_lock(PyThread_type_lock lock) nogil
-    void PyThread_free_lock(PyThread_type_lock lock) nogil
+ctypedef struct user_filters_udata:
+    char* py_func
+    int input_cdtype
+    int output_cdtype
+    int32_t chunkshape
+    int32_t itemsize  # of both dtypes
 
-cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs)
-
-cdef create_dparams_from_kwargs(blosc2_dparams *dparams, kwargs, blosc2_cparams* cparams=*)
-
-ctypedef struct me_input_cache_s:
-    uint8_t* data
-    int64_t nchunk
-    int state
-    PyThread_type_lock state_lock
-    PyThread_type_lock ready_lock
-
-ctypedef struct me_worker_s:
-    void** input_buffers
-    void** owned_buffers
-    int32_t* owned_capacities
-    blosc2_context** decoders
-    const char* error  # first error of aux_miniexpr() in this worker, see _raise_miniexpr_error()
+ctypedef struct filler_udata:
+    char* py_func
+    uintptr_t inputs_id
+    int output_cdtype
+    int32_t chunkshape
+    int32_t itemsize  # of the output dtype
 
 ctypedef struct udf_udata:
     char* py_func
@@ -735,34 +648,9 @@ ctypedef struct udf_udata:
     int64_t chunks_in_array[B2ND_MAX_DIM]
     int64_t blocks_in_chunk[B2ND_MAX_DIM]
 
-ctypedef struct me_udata:
-    b2nd_array_t** inputs
-    uint8_t** np_data          # per-input raw base pointer; NULL entry = b2nd input
-    int32_t* np_typesizes      # per-input itemsize; valid where np_data[i] != NULL
-    me_input_cache_s* input_chunk_caches
-    int ninputs
-    me_eval_params* eval_params
-    b2nd_array_t* array
-    void* aux_reduc_ptr
-    int64_t chunks_in_array[B2ND_MAX_DIM]
-    int64_t blocks_in_chunk[B2ND_MAX_DIM]
-    me_expr* miniexpr_handle
-    void* formula_grid_handle
-    # Optional candidate-block bitmap (1-D arrays only).  When non-NULL, blocks
-    # whose byte is 0 are skipped: the prefilter writes a zero (false) output
-    # and returns without decompressing inputs or running miniexpr.  Indexed by
-    # the global block number ``nchunk * blocks_in_chunk[0] + nblock``.  NULL
-    # means "evaluate every block" (the default, fully inert).
-    const uint8_t* candidate_blocks
-    int64_t candidate_blocks_len
-    me_worker_s workers[256]
+cdef create_cparams_from_kwargs(blosc2_cparams *cparams, kwargs)
 
-ctypedef struct mm_udata:
-    b2nd_array_t** inputs
-    b2nd_array_t* array
-    int64_t chunks_strides[3][B2ND_MAX_DIM]
-    int64_t blocks_strides[3][B2ND_MAX_DIM]
-    int64_t el_strides[3][B2ND_MAX_DIM]
+cdef create_dparams_from_kwargs(blosc2_dparams *dparams, kwargs, blosc2_cparams* cparams=*)
 
 cdef class _ArrayOwner:
     cdef b2nd_array_t *array
@@ -799,5 +687,3 @@ cdef class NDArray:
                             int64_t *buffershape_, int64_t *buffersize)
     cdef _check_oindex_buffer(self, arr, key, str role)
     cdef udf_udata *_fill_udf_udata(self, func_id, inputs)
-    cdef me_udata *_fill_me_udata(self, inputs, fp_accuracy, aux_reduc, jit=*)
-    cdef mm_udata *_fill_mm_udata(self, inputs)

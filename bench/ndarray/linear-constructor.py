@@ -5,7 +5,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 #######################################################################
 
-"""Compare public linspace and authored Menudet using the same storage prefilter.
+"""Compare public linspace and authored Menudet using the same chunk and block grids.
 
 NumPy is a decoded-output reference, not a compression-throughput competitor.
 The authored route uses a benchmark-only adapter to the native materializer used
@@ -41,12 +41,10 @@ def make_ramp(start, stop, nitems):
 
 
 def materialize_ramp(kernel, shape, storage):
-    """Benchmark-only adapter matching the built-in constructor's materializer."""
-    output = blosc2.empty(shape, dtype=kernel.output_dtype, **storage)
-    if not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({}, output=output):
-        raise NotImplementedError("This benchmark requires native N-D generator prefilters")
-    result, report = kernel._handle.evaluate_prefilter({}, out=output)
-    return result, report
+    """Materialize original logical groups directly into compressed storage."""
+    lazy = kernel.lazy({}, shape=shape, partitions=storage["blocks"])
+    result = lazy.compute(**storage)
+    return result, lazy._source_execution_report
 
 
 def check_result(result, expected):
@@ -133,7 +131,7 @@ def main():
                 compute.report = report
                 return result
 
-            show(f"Menudet prefilter/{backend}", compute, preparation)
+            show(f"Menudet/{backend}", compute, preparation)
             print(f"  Native report: {compute.report}", flush=True)
 
 

@@ -224,7 +224,9 @@ def evidence_summary(training, validation):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=["observation", "macos-arm"], default="observation")
+    parser.add_argument(
+        "--profile", choices=["observation", "macos-arm", "compute-reductions"], default="observation"
+    )
     parser.add_argument("--baseline-python", default=sys.executable)
     parser.add_argument("--candidate-python", default=sys.executable)
     parser.add_argument("--baseline-manifest", type=Path)

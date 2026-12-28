@@ -40,6 +40,8 @@ class CParams:
     ----------
     codec: :class:`Codec` or int
         The compressor code. Default is :py:obj:`Codec.ZSTD <Codec>`.
+        Blizz selects filters internally and defaults to unsplit blocks.
+        At levels 1–5 it can pack BF16 weights losslessly for direct use in matrix products.
     codec_meta: int
         The metadata for the compressor code. Default is 0.
     clevel: int
@@ -70,6 +72,10 @@ class CParams:
         The metadata for filters. Default: `[0, 0, 0, 0, 0, 0]`.
     tuner: :class:`Tuner`
         The tuner to use. Default: :py:obj:`Tuner.STUNE <Tuner>`.
+    second_codec: :class:`Codec` or int, optional
+        Try BloscLZ, LZ4, LZ4HC, zlib or Zstd on the primary codec's output at the same
+        compression level. The writer keeps the result only when the whole chunk shrinks.
+        Defaults to None. Each chunk records how to decode it.
     """
 
     codec: blosc2.Codec | int = blosc2.Codec.ZSTD
@@ -83,6 +89,7 @@ class CParams:
     filters: list[blosc2.Filter | int] = field(default_factory=default_filters)
     filters_meta: list[int] = field(default_factory=default_filters_meta)
     tuner: blosc2.Tuner = blosc2.Tuner.STUNE
+    second_codec: blosc2.Codec | int | None = None
 
     def __post_init__(self):
         # C2Array sends metadata (like codec, filters, splitmode and tuner) as ints
@@ -90,12 +97,20 @@ class CParams:
             with contextlib.suppress(ValueError):
                 # User-defined codecs may have no entries in Codec
                 self.codec = blosc2.Codec(self.codec)
+        if self.second_codec is not None:
+            self.second_codec = blosc2.Codec(self.second_codec)
         if not isinstance(self.splitmode, blosc2.SplitMode):
             with contextlib.suppress(ValueError):
                 self.splitmode = blosc2.SplitMode(self.splitmode)
         if not isinstance(self.tuner, blosc2.Tuner):
             with contextlib.suppress(ValueError):
                 self.tuner = blosc2.Tuner(self.tuner)
+
+        if self.codec == blosc2.Codec.BLIZZ:
+            if self.filters == default_filters() and not any(self.filters_meta):
+                self.filters = [blosc2.Filter.NOFILTER] * 6
+            if self.splitmode in (blosc2.SplitMode.AUTO_SPLIT, blosc2.SplitMode.FORWARD_COMPAT_SPLIT):
+                self.splitmode = blosc2.SplitMode.NEVER_SPLIT
 
         if len(self.filters) > 6:
             raise ValueError("Number of filters exceeds 6")

@@ -69,7 +69,7 @@ def _dict_code_to_rank(dictionary) -> np.ndarray:
     the largest, so nulls sort last).
     """
     n_entries = len(dictionary)
-    order = np.argsort(dictionary, kind="stable")
+    order = blosc2.blosc2_ext._native_order_keys([np.asarray(dictionary, dtype="U")])
     code_to_rank = np.empty(n_entries, dtype=np.int32)
     code_to_rank[order] = np.arange(n_entries, dtype=np.int32)
     return code_to_rank
@@ -90,11 +90,6 @@ def _dict_rank_hash(dictionary) -> str:
     for i, value in enumerate(dictionary):
         h.update(repr((i, value)).encode("utf-8"))
     return h.hexdigest()
-
-
-#: Rows factorized per pass when building a utf8 rank index.  Bounds the
-#: transient code buffer without changing the result.
-_UTF8_RANK_SPAN = 1 << 20
 
 
 def _utf8_rank_arrays(col, n_phys: int, null_value: str | None, *, valid=None):
@@ -118,32 +113,14 @@ def _utf8_rank_arrays(col, n_phys: int, null_value: str | None, *, valid=None):
     ``null_rank`` after the rank gather, exactly where the sentinel path would
     have put them.
     """
-    fact = col.factorizer()
-    codes = np.empty(n_phys, dtype=np.int64)
-    for start in range(0, n_phys, _UTF8_RANK_SPAN):
-        stop = min(start + _UTF8_RANK_SPAN, n_phys)
-        codes[start:stop] = fact.codes_for_span(start, stop)
-    uniques = fact.uniques()
-    n_entries = len(uniques)
-
-    is_null = uniques == null_value if null_value is not None else np.zeros(n_entries, dtype=bool)
-    non_null = np.flatnonzero(~is_null)
-    order = non_null[np.argsort(uniques[non_null], kind="stable")]
-    code_to_rank = np.empty(max(n_entries, 1), dtype=np.int32)
-    code_to_rank[order] = np.arange(len(order), dtype=np.int32)
-    null_rank = np.int32(len(order))
-    if is_null.any():
-        code_to_rank[is_null] = null_rank
-
-    # Rank order == alphabetical order, so this doubles as the lookup table that
-    # turns a query literal into a rank (np.searchsorted) without touching data.
-    sorted_vocab = uniques[order]
-    ranks = code_to_rank[codes] if n_entries else np.zeros(n_phys, dtype=np.int32)
-    if valid is not None:
-        # Mask storage: after the gather, not before.  The fill in a null row is
-        # a legitimate vocabulary entry that other rows may share, so the
-        # rewrite has to be per row rather than per vocabulary entry.
-        ranks = np.where(np.asarray(valid[:n_phys], dtype=bool), ranks, null_rank)
+    ranks, strings = col._factorize(0, n_phys, valid=valid, sentinel=null_value)
+    n_entries = len(strings)
+    if strings and strings[-1] == null_value:
+        strings.pop()
+    sorted_vocab = np.asarray(strings, dtype=col.dtype)
+    null_rank = len(strings)
+    if null_rank > np.iinfo(np.int32).max:
+        raise OverflowError("UTF8 vocabulary too large for int32 ranks")
     # Staleness signals must be O(1) to check: re-deriving the vocabulary would
     # mean factorizing the column again on every query.  Any write already marks
     # every index stale, so these only have to catch a rebuilt-but-changed
@@ -718,22 +695,8 @@ class _CTableIndexingMixin:
             return matches[0]
         raise TypeError("must specify col_name, expression, or name")
 
-    def _index_validity_provider(self, col_name: str):
-        """``(provider, null_aware)`` for *col_name*'s summary build.
-
-        *provider* is a ``(values, start, stop) -> valid`` callable, or ``None``
-        when every row is valid.  It is what makes an index null-aware: the
-        segment-summary builder calls it per chunk and keeps null rows out of
-        the per-segment extrema.  Without it a nullable column's summaries
-        describe its fill (or its sentinel) as if it were data, which is why
-        the ``min()``/``max()`` shortcut had to decline them.
-
-        *null_aware* is the claim recorded in the descriptor, and it is true in
-        one case where *provider* is ``None``: a mask column that has never
-        held a null (no sidecar, per decision 9 of plans/mask-based-nulls.md).
-        Its summaries agree with a null-skipping scan for free, so it should
-        not pay the bail.
-        """
+    def _index_validity(self, col_name: str):
+        """Return the physical mask or sentinel plus the descriptor's null-aware flag."""
         col = self._schema.columns_by_name.get(col_name)
         spec = col.spec if col is not None else None
         if spec is None:
@@ -744,26 +707,9 @@ class _CTableIndexingMixin:
             if mask is None:
                 return None, True
 
-            def _valid_from_sidecar(values, start, stop, _mask=mask):
-                # One byte per row off the sidecar, and the values are not
-                # consulted at all.
-                valid = np.asarray(_mask[start:stop], dtype=bool)
-                if valid.shape[0] < stop - start:
-                    # Capacity the sidecar has not been grown over yet: those
-                    # rows hold no data, and _grow() writes True over new tail
-                    # rows, so "valid" is the consistent answer for them.
-                    pad = np.ones(stop - start - valid.shape[0], dtype=bool)
-                    valid = np.concatenate([valid, pad])
-                return valid
-
-            return _valid_from_sidecar, True
+            return (mask, None), True
         if kind == NULL_SENTINEL:
-            null_value = spec.null_value
-
-            def _valid_from_sentinel(values, start, stop, _nv=null_value):
-                return ~sentinel_mask(values, _nv)
-
-            return _valid_from_sentinel, True
+            return (None, spec.null_value), True
         return None, False
 
     def _build_index_persistent(
@@ -1214,7 +1160,7 @@ class _CTableIndexingMixin:
         # validity channel to add -- nor would it line up, the ranks array being
         # a different array from the column's payload.
         validity, null_aware = (
-            (None, False) if (is_utf8 or is_dictionary) else self._index_validity_provider(col_name)
+            (None, False) if (is_utf8 or is_dictionary) else self._index_validity(col_name)
         )
 
         is_persistent = self._storage.index_anchor_path(col_name) is not None
@@ -1435,9 +1381,8 @@ class _CTableIndexingMixin:
             _is_persistent_array,
             _load_store,
             _register_descriptor_owner,
-            evaluate_bucket_query,
-            evaluate_segment_query,
             plan_query,
+            segment_query_positions,
         )
 
         expression = expr_result.expression
@@ -1466,45 +1411,8 @@ class _CTableIndexingMixin:
                 continue
             if plan.exact_positions is not None:
                 return np.asarray(plan.exact_positions, dtype=np.int64)
-            if plan.bucket_masks is not None:
-                _, positions = evaluate_bucket_query(
-                    rewritten, merged_operands, {}, where_dict, plan, return_positions=True
-                )
-                return np.asarray(positions, dtype=np.int64)
-            if plan.candidate_units is not None and plan.segment_len is not None:
-                _, positions = evaluate_segment_query(
-                    rewritten, merged_operands, {}, where_dict, plan, return_positions=True
-                )
-                return np.asarray(positions, dtype=np.int64)
+            return segment_query_positions(rewritten, merged_operands, plan)
         return None
-
-    @staticmethod
-    def _evaluate_expression_at(expr_result, candidates, *, prefetched: dict | None = None):
-        """Evaluate *expr_result* on the operand rows at *candidates*.
-
-        Returns a boolean ``numpy.ndarray`` the same length as *candidates*,
-        or ``None`` if evaluation fails.
-
-        Parameters
-        ----------
-        prefetched:
-            Optional dict mapping operand variable names to already-gathered
-            NumPy arrays.  When provided, those operands are reused instead of
-            re-read from storage.
-        """
-        try:
-            operands = {}
-            for var_name, arr in expr_result.operands.items():
-                if prefetched is not None and var_name in prefetched:
-                    sliced = prefetched[var_name]
-                else:
-                    sliced = arr[candidates]
-                    if hasattr(sliced, "__array__"):
-                        sliced = np.asarray(sliced)
-                operands[var_name] = sliced
-            return blosc2.evaluate(expr_result.expression, operands)
-        except Exception:
-            return None
 
     @staticmethod
     def _find_indexed_columns(root_cols, catalog, operands):
@@ -1674,63 +1582,11 @@ class _CTableIndexingMixin:
             combined = bm if combined is None else (combined & bm)
         return combined
 
-    def _block_pruned_positions(self, expr_result, bitmap, primary_col_arr):
-        """Evaluate the predicate through miniexpr with *bitmap* and return the
-        matching physical positions.
-
-        Chunks with no candidate block are skipped inside fast_eval
-        (``_prune_chunks``), and positions are extracted by **streaming** the
-        candidate chunks one at a time (``decompress_chunk`` → ``flatnonzero`` →
-        offset).  This never materializes the full boolean mask as one big numpy
-        array — only one chunk (~chunk_len bytes) is uncompressed at a time —
-        and is faster than a bulk ``mask[:]`` + ``flatnonzero`` even when every
-        chunk is a candidate.  Returns the positions array, or ``None`` if the
-        bitmap path is unavailable.
-        """
-        chunks = getattr(primary_col_arr, "chunks", None)
-        blocks = getattr(primary_col_arr, "blocks", None)
-        shape = getattr(primary_col_arr, "shape", None)
-        chunk_mask = None
-        if chunks and blocks and shape and len(shape) == 1:
-            chunk_len = int(chunks[0])
-            block_len = int(blocks[0])
-            bpc = -(-chunk_len // block_len)
-            if block_len > 0 and len(bitmap) % bpc == 0:
-                chunk_mask = bitmap.reshape(len(bitmap) // bpc, bpc).any(axis=1)
-        try:
-            if chunk_mask is None:
-                # Geometry unknown (e.g. non-1-D): fall back to a bulk mask read.
-                mask = expr_result.compute(_candidate_blocks=bitmap)
-                mask_arr = mask[:] if isinstance(mask, blosc2.NDArray) else np.asarray(mask)
-                if mask_arr.dtype != np.bool_:
-                    return None
-                return np.flatnonzero(mask_arr).astype(np.int64)
-
-            nrows = int(shape[0])
-            mask = expr_result.compute(_candidate_blocks=bitmap, _prune_chunks=True)
-            if not isinstance(mask, blosc2.NDArray) or mask.dtype != np.bool_:
-                return None
-            if mask.schunk.nchunks != len(chunk_mask):
-                return None  # unexpected geometry; bail rather than read garbage
-            parts = []
-            for chunk_idx in np.flatnonzero(chunk_mask):
-                chunk_idx = int(chunk_idx)
-                lo = chunk_idx * chunk_len
-                vlen = min(chunk_len, nrows - lo)  # trim block-alignment padding
-                sub = np.frombuffer(mask.schunk.decompress_chunk(chunk_idx), dtype=np.bool_)[:vlen]
-                rel = np.flatnonzero(sub)
-                if len(rel):
-                    parts.append(rel.astype(np.int64) + lo)
-            return np.concatenate(parts) if parts else np.empty(0, dtype=np.int64)
-        except Exception:
-            return None
-
     def _try_index_where(self, expr_result: blosc2.LazyExpr) -> np.ndarray | None:  # noqa: C901
         """Attempt to resolve *expr_result* via a column index.
 
-        Returns a 1-D int64 array of physical row positions that satisfy the
-        predicate, or ``None`` if no usable index was found (caller falls back
-        to a full scan).
+        Return physical row positions or a compressed Boolean mask, or
+        ``None`` when a scan is cheaper or the plan cannot be bound.
         """
         from blosc2.indexing import (
             _IN_MEMORY_INDEXES,
@@ -1738,9 +1594,8 @@ class _CTableIndexingMixin:
             _array_key,
             _default_index_store,
             _is_persistent_array,
-            evaluate_bucket_query,
-            evaluate_segment_query,
             plan_query,
+            segment_query_positions,
         )
 
         root = self._root_table
@@ -1759,7 +1614,7 @@ class _CTableIndexingMixin:
         if not indexed_columns:
             return None
 
-        primary_col_name, primary_col_arr, _ = indexed_columns[0]
+        _, primary_col_arr, _ = indexed_columns[0]
         # Null exclusion still happens here, even though every predicate that
         # reaches this point is null-aware (CTable._rewrite_null_predicates for
         # the string form, Column._null_aware_compare for the operator one).
@@ -1898,53 +1753,15 @@ class _CTableIndexingMixin:
             if estimated_refine_ms > estimated_scan_ms:
                 return None
 
-            # Read the primary column once and reuse for both null filtering
-            # and refinement, avoiding a second sparse gather later.
-            primary_op_name = next(
-                (vn for vn, va in expr_result.operands.items() if va is primary_col_arr), None
-            )
-            prefetched = None
-            if nullable_indexed and primary_op_name is not None:
-                raw = primary_col_arr[candidates]
-                raw = np.asarray(raw) if hasattr(raw, "__array__") else raw
-                # One combined keep-mask over the full candidate set, so the
-                # prefetched primary values stay aligned with the positions
-                # however many columns contribute nulls.  Narrowing the
-                # positions column by column while trimming ``raw`` only for the
-                # primary would silently misalign the two.
-                keep = np.ones(len(candidates), dtype=bool)
-                for name, kind in null_kinds.items():
-                    if kind == NULL_MASK:
-                        keep &= np.asarray(root._null_mask(name)[candidates], dtype=bool)
-                        continue
-                    nv = root._schema.columns_by_name[name].spec.null_value
-                    values = raw if name == primary_col_name else root._cols[name][candidates]
-                    keep &= ~sentinel_mask(values, nv)
-                candidates = candidates[keep]
-                # Reuse the primary read for refinement, saving a second sparse
-                # gather -- but only when it survived as an aligned array.
-                prefetched = {primary_op_name: raw[keep]} if isinstance(raw, np.ndarray) else None
-            else:
-                candidates = _exclude_null_positions(candidates)
-
-            restricted = self._evaluate_expression_at(expr_result, candidates, prefetched=prefetched)
-            if restricted is not None and restricted.dtype == np.bool_:
-                refined = candidates[np.asarray(restricted, dtype=bool)]
-                return _exclude_null_positions(refined)
-            # Fall through to full scan if refinement fails
+            # Keep null candidates out of the expression and preserve row order.
+            plan.partial_exact_positions = _exclude_null_positions(candidates)
+            return segment_query_positions(expression, merged_operands, plan)
 
         if plan.bucket_masks is not None:
-            if skip_null_filter:
-                return None  # bucket masks are precomputed, not evaluated
-            # When bucket pruning covers all units (100 % of chunks are
-            # candidates), the per‑chunk evaluation overhead outweighs the
-            # benefit over a plain scan.  Fall back to the scan path.
-            if plan.total_units > 0 and plan.selected_units >= plan.total_units:
+            if skip_null_filter or (plan.total_units and plan.selected_units >= plan.total_units):
                 return None
-            _, positions = evaluate_bucket_query(
-                expression, merged_operands, {}, where_dict, plan, return_positions=True
-            )
-            return _exclude_null_positions(positions)
+            positions = segment_query_positions(expression, merged_operands, plan)
+            return None if positions is None else _exclude_null_positions(positions)
 
         if plan.candidate_units is not None and plan.segment_len is not None:
             # Cheap pre-gate on the primary column's pruning (the plan is already
@@ -1962,14 +1779,6 @@ class _CTableIndexingMixin:
             )
             if selected > 0 and index_ms >= scan_ms:
                 return None
-            # Preferred path: evaluate the predicate through miniexpr with a
-            # candidate-block bitmap, so non-surviving blocks are skipped inside
-            # the fast_eval/miniexpr engine (no per-segment Python loop).  For a
-            # conjunction, every column with a SUMMARY index contributes a block
-            # mask and they are ANDed, pruning more than the primary alone.  The
-            # masked result equals a full scan's (pruned blocks have no matches),
-            # so positions are exact.  Falls back to the per-segment query if the
-            # bitmap path is unavailable.
             bitmap = self._combined_summary_block_bitmap(expr_result, indexed_columns, primary_col_arr)
             if bitmap is None and self._flatten_conjunction(expr_result.expression) is not None:
                 # A single-column bitmap is sound only for a conjunction (or a
@@ -1979,27 +1788,30 @@ class _CTableIndexingMixin:
                 # below (with the plan's combined candidate units) is required.
                 bitmap = self._summary_candidate_block_bitmap(primary_col_arr, plan)
             if bitmap is not None:
-                # Mask-direct: SUMMARY evaluates the predicate through miniexpr
-                # with the candidate-block bitmap, so the result is already a
-                # compressed boolean mask identical to a full scan's.  Return it
-                # as-is (no positions round-trip) when no null post-filtering is
-                # needed; the caller views it directly and extracts positions
-                # lazily.  Only columns whose null sentinel can satisfy the
-                # predicate (non-NaN) require the positions fall-back; NaN
-                # sentinels are already excluded by the predicate itself.
+                # A mask can go straight into the table view if no nulls need post-filtering.
                 if skip_null_filter or not nullable_needs_exclude:
-                    try:
-                        mask = expr_result.compute(_candidate_blocks=bitmap)
-                    except Exception:
-                        mask = None
-                    if isinstance(mask, blosc2.NDArray) and mask.dtype == np.bool_:
+                    from .expression_evaluator import compute_typed_map
+
+                    mask = compute_typed_map(
+                        expression,
+                        operands,
+                        dtype=np.dtype(bool),
+                        getitem=False,
+                        out=None,
+                        jit=None,
+                        jit_backend=None,
+                        options={},
+                        candidate_blocks=bitmap,
+                    )
+                    if mask is not None:
                         return mask
-                positions = self._block_pruned_positions(expr_result, bitmap, primary_col_arr)
-                if positions is not None:
-                    return positions if skip_null_filter else _exclude_null_positions(positions)
-            _, positions = evaluate_segment_query(
-                expression, merged_operands, {}, where_dict, plan, return_positions=True
-            )
+                # A block bitmap is a bucket mask with one bucket per physical block.
+                plan.bucket_masks = bitmap
+                plan.chunk_len = primary_col_arr.chunks[0]
+                plan.bucket_len = primary_col_arr.blocks[0]
+            positions = segment_query_positions(expression, merged_operands, plan)
+            if positions is None:
+                return None
             return positions if skip_null_filter else _exclude_null_positions(positions)
 
         return None

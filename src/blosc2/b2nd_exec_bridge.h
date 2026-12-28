@@ -1,8 +1,8 @@
-/* Private optional typed-plan bridge. Standard builds retain the adapter;
- * this bridge never invokes it, including on preparation/execution failure. */
+/* Private bridge to the C-Blosc2 typed executor. */
 #ifndef B2_EXEC_BRIDGE_H
 #define B2_EXEC_BRIDGE_H
 #include "miniexpr_kernel.h"
+#include "b2nd.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -11,7 +11,6 @@
  * ignore compiler/math environment preferences and never evaluate any lanes. */
 static int b2_exec_expression_metadata(const char *source, const me_input_spec *inputs,
     size_t ninputs, me_dtype *dtype, int *partitionable, me_error *error) {
-#ifdef B2_HAVE_B2ND_EXEC
     me_signature signature = ME_SIGNATURE_INITIALIZER;
     signature.inputs = inputs;
     signature.ninputs = ninputs;
@@ -31,11 +30,6 @@ static int b2_exec_expression_metadata(const char *source, const me_input_spec *
     }
     me_kernel_free(kernel);
     return rc;
-#else
-    (void)source; (void)inputs; (void)ninputs;
-    (void)dtype; (void)partitionable; (void)error;
-    return ME_ERR_UNSUPPORTED;
-#endif
 }
 
 typedef struct {
@@ -49,6 +43,9 @@ typedef struct {
     double ddof;
     char function[32];
     int has_where, where;
+    int include_initial;
+    int binary16_scan;
+    int array_statistics;
 } b2_exec_node;
 
 typedef struct {
@@ -76,6 +73,10 @@ typedef struct {
     size_t tasks, worker_bytes, gather_bytes, gathered_bytes;
     size_t staging_bytes;
     size_t interpreter_calls, jit_calls;
+    unsigned cast_flags, scan_arithmetic_flags;
+    uint64_t complex_map_ops, complex_map_flags;
+    int mean_divide_flags;
+    int empty_statistic, invalid_dof;
 } b2_exec_report;
 
 typedef struct {
@@ -93,12 +94,16 @@ typedef struct {
     int has_selection;
     int64_t sel_start[16];
     int64_t sel_stop[16];
+    int64_t sel_step[16];
+    int64_t chunk_shape[16];
+    int independent_rows;
 } b2_exec_partition_spec;
 
 typedef struct {
     b2_exec_report execution;
     size_t decode_bytes, storage_metadata_bytes, decodes, decoded_bytes, cache_hits, read_spans;
-    size_t evaluated_groups, max_group_items;
+    size_t evaluated_groups, max_group_items, write_calls, written_bytes;
+    size_t output_buffer_bytes;
 } b2_exec_storage_report;
 
 typedef struct {
@@ -113,6 +118,8 @@ typedef struct {
     size_t capacity, offset;
     int64_t strides[16];
 } b2_exec_output_view;
+
+
 
 typedef int (*b2_exec_source_read_fn)(void *context, const size_t *indices, size_t count,
                                       void *dst, size_t dst_capacity, me_error *error);
@@ -142,12 +149,9 @@ typedef struct {
 } b2_exec_callback_report;
 
 #include "dsl_artifact_bridge.h"
-#ifdef B2_HAVE_B2ND_EXEC
 #include "b2nd_exec.h"
+typedef b2nd_exec_dtype_t b2_sort_dtype;
 #include "b2nd_exec_kernel.h"
-#ifdef B2_HAVE_MENUDET_ARTIFACT
-#include "miniexpr_artifact.h"
-#endif
 typedef me_fp_scope b2_exec_fp_scope;
 
 static int b2_exec_fp_begin(b2_exec_fp_scope *scope, me_fp_status *status, me_error *error) {
@@ -158,9 +162,12 @@ static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
     return me_fp_scope_end(scope, error);
 }
 
-static int b2_exec_available(void) {
-    return b2nd_exec_available() ? 1 : 0;
-}
+#include "miniexpr_reduce.h"
+#ifdef ME_MOMENTS_SIGNED_DENOMINATOR_API
+#define b2_degenerate_ddof_available() b2nd_exec_available()
+#else
+#define b2_degenerate_ddof_available() 0
+#endif
 
 static void b2_exec_copy_error(me_error *dst, const b2nd_exec_error_t *src) {
     if (!dst || !src) {
@@ -207,7 +214,7 @@ static void b2_exec_fill_plan_info(b2_exec_info *out, const b2nd_plan_info_t *in
     out->ninputs = info->ninputs;
     out->identity = info->identity ? 1 : 0;
     out->reduction = info->reduction ? 1 : 0;
-    out->reducer = info->reducer <= B2ND_REDUCTION_ALL ? (int)info->reducer : 0;
+    out->reducer = (int)info->reducer;
     out->partitionable = info->partitionable ? 1 : 0;
     out->has_jit = info->has_jit ? 1 : 0;
     out->fp_mode = b2_exec_fp_mode_name(info->fp_mode);
@@ -241,18 +248,7 @@ static void b2_exec_fill_schedule_info(b2_exec_info *out, const b2nd_schedule_in
     out->pairwise_sum = info->pairwise_sum ? 1 : 0;
 }
 
-static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t ninputs,
-                                uint32_t root, int execution, int compiler, int math_backend,
-                                int integer_powers, int fp_mode, int accuracy, void **out,
-                                size_t *failed_stage, uint32_t *failed_node,
-                                me_error *error, int staged) {
-    *out = NULL;
-    if (failed_stage) {
-        *failed_stage = SIZE_MAX;
-    }
-    if (failed_node) {
-        *failed_node = UINT32_MAX;
-    }
+static int b2_exec_nodes(const b2_exec_node *nodes, size_t count, b2nd_exec_node_t **out) {
     if (!count || count > B2ND_EXEC_MAX_NODES) {
         return ME_ERR_INVALID_ARG;
     }
@@ -281,6 +277,9 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
             memcpy(native[i].axes, nodes[i].axes, nodes[i].naxes * sizeof(int));
         }
         native[i].keepdims = nodes[i].keepdims != 0;
+        native[i].array_statistics = nodes[i].array_statistics != 0;
+        native[i].include_initial = nodes[i].include_initial != 0;
+        native[i].binary16_scan = nodes[i].binary16_scan != 0;
         native[i].has_initial = nodes[i].has_initial != 0;
         native[i].initial_dtype = (b2nd_exec_dtype_t)nodes[i].initial_dtype;
         native[i].initial_category = nodes[i].initial_weak
@@ -292,6 +291,25 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
         native[i].has_where = nodes[i].has_where != 0;
         native[i].where = (uint32_t)nodes[i].where;
     }
+    *out = native;
+    return ME_SUCCESS;
+}
+
+static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t ninputs,
+                                uint32_t root, int execution, int compiler, int math_backend,
+                                int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit, void **out,
+                                size_t *failed_stage, uint32_t *failed_node,
+                                me_error *error, int staged) {
+    *out = NULL;
+    if (failed_stage) {
+        *failed_stage = SIZE_MAX;
+    }
+    if (failed_node) {
+        *failed_node = UINT32_MAX;
+    }
+    b2nd_exec_node_t *native;
+    int rc = b2_exec_nodes(nodes, count, &native);
+    if (rc) return rc;
     b2nd_exec_graph_t graph = B2ND_EXEC_GRAPH_INITIALIZER;
     graph.nodes = native;
     graph.nnodes = count;
@@ -302,6 +320,13 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
     options.execution = (b2nd_exec_policy_t)execution;
     options.compiler = (b2nd_compiler_t)compiler;
     options.math_backend = (b2nd_math_backend_t)math_backend;
+    if (jit) {
+        options.compiler_path = jit->compiler;
+        options.compiler_flags = jit->cflags;
+        options.compiler_cache_dir = jit->cache_dir;
+        options.compiler_trace = jit->trace > 0;
+        options.compiler_output = jit->compiler_output > 0;
+    }
     options.integer_powers = integer_powers != 0;
     options.fp_mode = (b2nd_fp_mode_t)fp_mode;
     options.math_accuracy = (b2nd_math_accuracy_t)accuracy;
@@ -324,10 +349,10 @@ static int b2_exec_prepare_impl(const b2_exec_node *nodes, size_t count, size_t 
 
 static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
                            uint32_t root, int execution, int compiler, int math_backend,
-                           int integer_powers, int fp_mode, int accuracy,
+                           int integer_powers, int fp_mode, int accuracy, const me_jit_options *jit,
                            void **out, me_error *error) {
     return b2_exec_prepare_impl(nodes, count, ninputs, root, execution, compiler, math_backend,
-                                integer_powers, fp_mode, accuracy, out, NULL, NULL, error, 0);
+                                integer_powers, fp_mode, accuracy, jit, out, NULL, NULL, error, 0);
 }
 
 static void b2_exec_free(void *plan) {
@@ -365,7 +390,7 @@ static int b2_exec_convert_meta(const b2_exec_meta *inputs, size_t ninputs,
 }
 
 static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
-                              size_t tile, size_t budget, int pairwise_sum, void **out,
+                              size_t tile, size_t budget, int pairwise_sum, unsigned contraction, void **out,
                               me_error *error) {
     *out = NULL;
     b2nd_exec_input_meta_t metadata[B2ND_EXEC_MAX_INPUTS];
@@ -377,6 +402,8 @@ static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size
     sopts.tile_items = tile;
     sopts.max_mapped_bytes = budget;
     sopts.pairwise_sum = pairwise_sum != 0;
+    sopts.complex_contraction = (uint8_t)(contraction & 15);
+    sopts.complex_map_contraction = (uint8_t)(contraction >> 4);
     b2nd_schedule_t *schedule = NULL;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_schedule_create(
@@ -440,6 +467,13 @@ static void b2_exec_fill_report(b2_exec_report *report, const b2nd_exec_report_t
     report->direct_tiles = native->direct_tiles;
     report->mapped_bytes = native->mapped_bytes;
     report->fp.flags = native->fp.flags;
+    report->empty_statistic = native->empty_statistic;
+    report->invalid_dof = native->invalid_dof;
+    report->complex_map_ops = native->complex_map_ops;
+    report->complex_map_flags = native->complex_map_flags;
+    report->mean_divide_flags = native->mean_divide_flags;
+    report->cast_flags = native->cast_flags;
+    report->scan_arithmetic_flags = native->scan_arithmetic_flags;
     report->fp.supported = native->fp.supported;
     report->tasks = native->tasks;
     report->worker_bytes = native->worker_bytes;
@@ -461,6 +495,9 @@ static void b2_exec_fill_storage_report(b2_exec_storage_report *report,
     report->read_spans = native->read_spans;
     report->evaluated_groups = native->evaluated_groups;
     report->max_group_items = native->max_group_items;
+    report->write_calls = native->write_calls;
+    report->written_bytes = native->written_bytes;
+    report->output_buffer_bytes = native->output_buffer_bytes;
 }
 
 static void b2_exec_fill_cb_report(b2_exec_callback_report *report,
@@ -476,6 +513,17 @@ static void b2_exec_fill_cb_report(b2_exec_callback_report *report,
     report->written_bytes = native->written_bytes;
     report->index_buffer_bytes = native->index_buffer_bytes;
     report->output_buffer_bytes = native->output_buffer_bytes;
+}
+
+static int b2_select_views(void *plan, b2nd_array_t **arrays, const b2nd_view_t *views, const b2nd_source_t *readers,
+                           size_t count, const b2nd_segments_t *segments, int positions, b2nd_array_t *out, int64_t *matched,
+                           size_t capacity, size_t budget, b2_exec_storage_report *report) {
+    b2nd_exec_report_t native = B2ND_EXEC_REPORT_INITIALIZER;
+    int rc = b2nd_select_views(plan, arrays, views, readers, count, segments, positions, out, matched, capacity,
+                               budget, &native, NULL);
+    memset(report, 0, sizeof(*report));
+    b2_exec_fill_storage_report(report, &native);
+    return rc;
 }
 
 static void b2_exec_fill_view_operand(const b2_exec_view *v, b2nd_operand_t *op) {
@@ -575,7 +623,7 @@ static b2nd_run_options_t b2_exec_make_run_options(unsigned raise_mask, size_t d
 
 static int b2_exec_execute_arrays(const void *schedule, const void *const *inputs,
                                   const b2_exec_view *views, size_t ninputs,
-                                  void *output, size_t output_bytes, unsigned raise_mask,
+                                  const b2_exec_output_view *output, unsigned raise_mask,
                                   size_t decode_budget, size_t gather_budget,
                                   size_t workers, int has_worker_scratch, size_t worker_scratch,
                                   b2_exec_storage_report *report, me_error *error) {
@@ -586,10 +634,8 @@ static int b2_exec_execute_arrays(const void *schedule, const void *const *input
         return prep;
     }
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    prep = b2_exec_init_buffer_output(schedule, output, output_bytes, &out_op);
-    if (prep != ME_SUCCESS) {
-        return prep;
-    }
+    if (!output) return ME_ERR_INVALID_ARG;
+    b2_exec_init_view_output(output, 0, 0, &out_op);
     b2nd_run_options_t ropts = b2_exec_make_run_options(
         raise_mask, decode_budget, gather_budget, 0, workers, has_worker_scratch, worker_scratch);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
@@ -609,6 +655,7 @@ static int b2_exec_execute_to_array(const void *schedule, const void *const *inp
                                     void *output_array, unsigned raise_mask,
                                     size_t decode_budget, size_t gather_budget,
                                     size_t workers, int has_worker_scratch, size_t worker_scratch,
+                                    const uint8_t *blocks, size_t count, int prune,
                                     b2_exec_storage_report *report, me_error *error) {
     b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
     b2_exec_cb_wrap wraps[B2ND_EXEC_MAX_INPUTS];
@@ -620,7 +667,10 @@ static int b2_exec_execute_to_array(const void *schedule, const void *const *inp
     out_op.kind = B2ND_OUTPUT_ARRAY;
     out_op.as.array = (b2nd_array_t *)output_array;
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, decode_budget, gather_budget, 0, workers, has_worker_scratch, worker_scratch);
+        raise_mask, decode_budget, gather_budget, gather_budget, workers, has_worker_scratch, worker_scratch);
+    ropts.candidate_blocks = blocks;
+    ropts.candidate_count = count;
+    ropts.prune_chunks = prune != 0;
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -630,6 +680,25 @@ static int b2_exec_execute_to_array(const void *schedule, const void *const *inp
         b2_exec_copy_error(error, &pub_err);
     }
     b2_exec_fill_storage_report(report, &pub_rep);
+    return (int)st;
+}
+
+static int b2_exec_admit_array_output(const void *schedule, const void *const *inputs,
+                                      const b2_exec_view *views, size_t ninputs,
+                                      void *output_array, int *admitted, me_error *error) {
+    b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
+    b2_exec_cb_wrap wraps[B2ND_EXEC_MAX_INPUTS];
+    int prep = b2_exec_fill_operands(inputs, views, NULL, ninputs, ops, wraps);
+    if (prep != ME_SUCCESS) return prep;
+    b2nd_output_t output = B2ND_OUTPUT_INITIALIZER;
+    output.kind = B2ND_OUTPUT_ARRAY;
+    output.as.array = (b2nd_array_t *)output_array;
+    bool native_admitted = false;
+    b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
+    b2nd_exec_status_t st = b2nd_schedule_admit(
+        (const b2nd_schedule_t *)schedule, ops, ninputs, &output, &native_admitted, &pub_err);
+    if (st != B2ND_EXEC_SUCCESS) b2_exec_copy_error(error, &pub_err);
+    *admitted = native_admitted ? 1 : 0;
     return (int)st;
 }
 
@@ -651,7 +720,7 @@ static int b2_exec_execute_view_common(const void *schedule, const b2_exec_view 
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
     b2_exec_init_view_output(output, staging_budget, allow_alias, &out_op);
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, 0, max_gather_bytes, 0, workers, has_worker_scratch, worker_scratch);
+        raise_mask, 0, max_gather_bytes, max_gather_bytes, workers, has_worker_scratch, worker_scratch);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -735,10 +804,10 @@ static int b2_exec_execute_sources(const void *schedule, const b2_exec_source *s
 
 static int b2_exec_execute_sources_into(const void *schedule, const b2_exec_source *sources,
                                         const b2_exec_view *views, size_t ninputs,
-                                        const b2_exec_output_view *output, unsigned raise_mask,
-                                        size_t max_gather_bytes,
+                                        const b2_exec_output_view *output, b2nd_array_t *array, unsigned raise_mask,
+                                        size_t max_gather_bytes, size_t max_output_bytes,
                                         b2_exec_callback_report *report, me_error *error) {
-    if (!output) {
+    if (!output && !array) {
         return ME_ERR_INVALID_ARG;
     }
     b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
@@ -748,9 +817,14 @@ static int b2_exec_execute_sources_into(const void *schedule, const b2_exec_sour
         return prep;
     }
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    b2_exec_init_view_output(output, 0, 0, &out_op);
+    if (array) {
+        out_op.kind = B2ND_OUTPUT_ARRAY;
+        out_op.as.array = array;
+    } else {
+        b2_exec_init_view_output(output, 0, 0, &out_op);
+    }
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, 0, max_gather_bytes, 0, 1, 0, 0);
+        raise_mask, 0, max_gather_bytes, max_output_bytes, 1, 0, 0);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -763,18 +837,10 @@ static int b2_exec_execute_sources_into(const void *schedule, const b2_exec_sour
     return (int)st;
 }
 
-static int b2_exec_artifact_has_core(const void *artifact) {
-#ifdef B2_HAVE_MENUDET_ARTIFACT
-    return me_artifact_borrow_core((const me_artifact *)artifact) != NULL;
-#else
-    (void)artifact;
-    return 0;
-#endif
-}
-
-static int b2_exec_prepare_borrowed_common(const me_kernel *kernel, int reducer,
+static int b2_exec_prepare_core_kernel(const void *core_handle, int reducer,
                                              const b2_exec_reduce_opts *opts,
                                              void **out, me_error *error) {
+    const me_kernel *kernel = b2_core_kernel_unwrap(core_handle);
     *out = NULL;
     if (!kernel) {
         return ME_ERR_UNSUPPORTED;
@@ -812,25 +878,6 @@ static int b2_exec_prepare_borrowed_common(const me_kernel *kernel, int reducer,
     return (int)st;
 }
 
-static int b2_exec_prepare_core_kernel(const void *core_handle, int reducer,
-                                       const b2_exec_reduce_opts *opts,
-                                       void **out, me_error *error) {
-    return b2_exec_prepare_borrowed_common(b2_core_kernel_unwrap(core_handle), reducer, opts, out, error);
-}
-
-static int b2_exec_prepare_artifact_kernel(const void *artifact, int reducer,
-                                           const b2_exec_reduce_opts *opts,
-                                           void **out, me_error *error) {
-#ifdef B2_HAVE_MENUDET_ARTIFACT
-    return b2_exec_prepare_borrowed_common(me_artifact_borrow_core((const me_artifact *)artifact),
-                                           reducer, opts, out, error);
-#else
-    (void)artifact; (void)reducer; (void)opts; (void)error;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-#endif
-}
-
 static int b2_exec_specialize_partitions(const void *plan, const b2_exec_meta *inputs,
                                          size_t ninputs, const b2_exec_partition_spec *spec,
                                          size_t max_group_bytes, void **out, me_error *error) {
@@ -850,8 +897,11 @@ static int b2_exec_specialize_partitions(const void *plan, const b2_exec_meta *i
         memcpy(pspec.partitions, spec->partitions, sizeof(pspec.partitions));
         memcpy(pspec.sel_start, spec->sel_start, sizeof(pspec.sel_start));
         memcpy(pspec.sel_stop, spec->sel_stop, sizeof(pspec.sel_stop));
+        memcpy(pspec.sel_step, spec->sel_step, sizeof(pspec.sel_step));
+        memcpy(pspec.chunk_shape, spec->chunk_shape, sizeof(pspec.chunk_shape));
     }
     pspec.has_selection = spec->has_selection != 0;
+    pspec.independent_rows = spec->independent_rows != 0;
     b2nd_schedule_options_t sopts = B2ND_SCHEDULE_OPTIONS_INITIALIZER;
     sopts.max_mapped_bytes = max_group_bytes;
     sopts.partition_spec = &pspec;
@@ -869,12 +919,18 @@ static int b2_exec_specialize_partitions(const void *plan, const b2_exec_meta *i
 
 static int b2_exec_admit_partitions(const void *schedule, const void *const *arrays,
                                     const b2_exec_view *views, const b2_exec_source *sources,
-                                    size_t ninputs, int *admitted, me_error *error) {
+                                    size_t ninputs, int *admitted, b2nd_source_t *reader, me_error *error) {
     b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
     b2_exec_cb_wrap wraps[B2ND_EXEC_MAX_INPUTS];
     int prep = b2_exec_fill_operands(arrays, views, sources, ninputs, ops, wraps);
     if (prep != ME_SUCCESS) {
         return prep;
+    }
+    if (reader) {
+        if (sources) return ME_ERR_UNSUPPORTED;  /* Callback wrappers are local to this frame. */
+        int status = b2nd_bind_partitions(schedule, ops, ninputs, 1024 * 1024, reader);
+        *admitted = status == B2ND_EXEC_SUCCESS;
+        return status == B2ND_EXEC_ERR_UNSUPPORTED ? ME_SUCCESS : status;
     }
     bool native_admitted = false;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
@@ -893,7 +949,7 @@ static int b2_exec_admit_partitions(const void *schedule, const void *const *arr
 static int b2_exec_execute_partitions(const void *schedule, const void *const *arrays,
                                       const b2_exec_view *views, const b2_exec_source *sources,
                                       size_t ninputs, void *output, size_t output_bytes,
-                                      unsigned raise_mask, size_t max_decode_bytes,
+                                      b2nd_array_t *target, unsigned raise_mask, size_t max_decode_bytes,
                                       size_t max_gather_bytes, b2_exec_storage_report *report,
                                       me_error *error) {
     b2nd_operand_t ops[B2ND_EXEC_MAX_INPUTS];
@@ -903,12 +959,18 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
         return prep;
     }
     b2nd_output_t out_op = B2ND_OUTPUT_INITIALIZER;
-    prep = b2_exec_init_buffer_output(schedule, output, output_bytes, &out_op);
-    if (prep != ME_SUCCESS) {
-        return prep;
+    if (target) {
+        out_op.kind = B2ND_OUTPUT_ARRAY;
+        out_op.as.array = target;
+    } else {
+        prep = b2_exec_init_buffer_output(schedule, output, output_bytes, &out_op);
+        if (prep != ME_SUCCESS) return prep;
     }
+    blosc2_cparams cp;
+    size_t workers = (target && blosc2_ctx_get_cparams(target->sc->cctx, &cp) == 0 && cp.nthreads > 1)
+                         ? (size_t)cp.nthreads : 1;
     b2nd_run_options_t ropts = b2_exec_make_run_options(
-        raise_mask, max_decode_bytes, max_gather_bytes, 0, 1, 0, 0);
+        raise_mask, max_decode_bytes, max_gather_bytes, output_bytes, workers, 0, 0);
     b2nd_exec_report_t pub_rep = B2ND_EXEC_REPORT_INITIALIZER;
     b2nd_exec_error_t pub_err = B2ND_EXEC_ERROR_INITIALIZER;
     b2nd_exec_status_t st = b2nd_execute(
@@ -920,169 +982,16 @@ static int b2_exec_execute_partitions(const void *schedule, const void *const *a
     b2_exec_fill_storage_report(report, &pub_rep);
     return (int)st;
 }
-#else
-static int b2_exec_admit_partitions(const void *schedule, const void *const *arrays,
-                                    const b2_exec_view *views, const b2_exec_source *sources,
-                                    size_t ninputs, int *admitted, me_error *error) {
-    (void)schedule; (void)arrays; (void)views; (void)sources; (void)ninputs; (void)error;
-    *admitted = 0;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_arrays(const void *schedule, const void *const *inputs,
-                                  const b2_exec_view *views, size_t ninputs,
-                                  void *output, size_t output_bytes, unsigned raise_mask,
-                                  size_t decode_budget, size_t gather_budget,
-                                  size_t workers, int has_worker_scratch, size_t worker_scratch,
-                                  b2_exec_storage_report *report, me_error *error) {
-    (void)schedule; (void)inputs; (void)views; (void)ninputs; (void)output; (void)output_bytes;
-    (void)raise_mask; (void)decode_budget; (void)gather_budget; (void)workers;
-    (void)has_worker_scratch; (void)worker_scratch; (void)error;
-    memset(report, 0, sizeof(*report));
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_to_array(const void *schedule, const void *const *inputs,
-                                    const b2_exec_view *views, size_t ninputs,
-                                    void *output_array, unsigned raise_mask,
-                                    size_t decode_budget, size_t gather_budget,
-                                    size_t workers, int has_worker_scratch, size_t worker_scratch,
-                                    b2_exec_storage_report *report, me_error *error) {
-    (void)schedule; (void)inputs; (void)views; (void)ninputs; (void)output_array;
-    (void)raise_mask; (void)decode_budget; (void)gather_budget; (void)workers;
-    (void)has_worker_scratch; (void)worker_scratch; (void)error;
-    memset(report, 0, sizeof(*report));
-    return ME_ERR_UNSUPPORTED;
-}
-typedef union {
-    long double alignment;
-    unsigned char storage[256];
-} b2_exec_fp_scope;
-static int b2_exec_fp_begin(b2_exec_fp_scope *scope, me_fp_status *status, me_error *error) {
-    (void)scope; (void)status; (void)error;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_fp_end(b2_exec_fp_scope *scope, me_error *error) {
-    (void)scope; (void)error;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_available(void) { return 0; }
-static int b2_exec_prepare(const b2_exec_node *nodes, size_t count, size_t ninputs,
-                           uint32_t root, int execution, int compiler, int math_backend,
-                           int integer_powers, int fp_mode, int accuracy, void **out, me_error *error) {
-    (void)nodes; (void)count; (void)ninputs; (void)root; (void)execution; (void)error;
-    (void)compiler; (void)math_backend; (void)integer_powers;
-    (void)fp_mode; (void)accuracy;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-}
-static void b2_exec_free(void *plan) { (void)plan; }
-static void b2_exec_schedule_free(void *schedule) { (void)schedule; }
-static int b2_exec_describe(const void *plan, b2_exec_info *out) {
-    (void)plan; (void)out; return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_specialize(const void *plan, const b2_exec_meta *inputs, size_t ninputs,
-                              size_t tile, size_t budget, int pairwise_sum, void **out,
-                              me_error *error) {
-    (void)plan; (void)inputs; (void)ninputs; (void)tile; (void)budget;
-    (void)pairwise_sum; (void)error;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_schedule_describe(const void *schedule, b2_exec_info *out) {
-    (void)schedule; (void)out; return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_into(const void *schedule, const b2_exec_view *inputs, size_t ninputs,
-                                const b2_exec_output_view *output, unsigned raise_mask,
-                                size_t max_gather_bytes, size_t workers,
-                                int has_worker_scratch, size_t worker_scratch,
-                                b2_exec_report *report, me_error *error) {
-    (void)schedule; (void)inputs; (void)ninputs; (void)output; (void)raise_mask;
-    (void)max_gather_bytes; (void)workers; (void)has_worker_scratch;
-    (void)worker_scratch; (void)report; (void)error;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_alias(const void *schedule, const b2_exec_view *inputs, size_t ninputs,
-                                 const b2_exec_output_view *output, size_t staging_budget,
-                                 unsigned raise_mask, size_t max_gather_bytes,
-                                 size_t workers, int has_worker_scratch, size_t worker_scratch,
-                                 b2_exec_report *report, me_error *error) {
-    (void)schedule; (void)inputs; (void)ninputs; (void)output; (void)staging_budget;
-    (void)raise_mask; (void)max_gather_bytes; (void)workers;
-    (void)has_worker_scratch; (void)worker_scratch;
-    (void)report; (void)error;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_sources(const void *schedule, const b2_exec_source *sources,
-                                   const b2_exec_view *views, size_t ninputs,
-                                   void *output, size_t output_bytes,
-                                   const b2_exec_sink *sink, unsigned raise_mask,
-                                   size_t max_gather_bytes, size_t max_output_bytes,
-                                   b2_exec_callback_report *report, me_error *error) {
-    (void)schedule; (void)sources; (void)views; (void)ninputs; (void)output; (void)output_bytes;
-    (void)sink; (void)raise_mask; (void)max_gather_bytes; (void)max_output_bytes; (void)error;
-    memset(report, 0, sizeof(*report));
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_sources_into(const void *schedule, const b2_exec_source *sources,
-                                        const b2_exec_view *views, size_t ninputs,
-                                        const b2_exec_output_view *output, unsigned raise_mask,
-                                        size_t max_gather_bytes,
-                                        b2_exec_callback_report *report, me_error *error) {
-    (void)schedule; (void)sources; (void)views; (void)ninputs; (void)output;
-    (void)raise_mask; (void)max_gather_bytes; (void)error;
-    memset(report, 0, sizeof(*report));
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_artifact_has_core(const void *artifact) {
-    (void)artifact;
-    return 0;
-}
-static int b2_exec_prepare_core_kernel(const void *core_handle, int reducer,
-                                       const b2_exec_reduce_opts *opts,
-                                       void **out, me_error *error) {
-    (void)core_handle; (void)reducer; (void)opts; (void)error;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_prepare_artifact_kernel(const void *artifact, int reducer,
-                                           const b2_exec_reduce_opts *opts,
-                                           void **out, me_error *error) {
-    (void)artifact; (void)reducer; (void)opts; (void)error;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_specialize_partitions(const void *plan, const b2_exec_meta *inputs,
-                                         size_t ninputs, const b2_exec_partition_spec *spec,
-                                         size_t max_group_bytes, void **out, me_error *error) {
-    (void)plan; (void)inputs; (void)ninputs; (void)spec; (void)max_group_bytes; (void)error;
-    *out = NULL;
-    return ME_ERR_UNSUPPORTED;
-}
-static int b2_exec_execute_partitions(const void *schedule, const void *const *arrays,
-                                      const b2_exec_view *views, const b2_exec_source *sources,
-                                      size_t ninputs, void *output, size_t output_bytes,
-                                      unsigned raise_mask, size_t max_decode_bytes,
-                                      size_t max_gather_bytes, b2_exec_storage_report *report,
-                                      me_error *error) {
-    (void)schedule; (void)arrays; (void)views; (void)sources; (void)ninputs;
-    (void)output; (void)output_bytes; (void)raise_mask; (void)max_decode_bytes;
-    (void)max_gather_bytes; (void)error;
-    memset(report, 0, sizeof(*report));
-    return ME_ERR_UNSUPPORTED;
-}
-#endif
 #include "b2nd_exec_stages_bridge.h"
-static int b2_exec_map_borrow_available(void) {
-#if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_PLAN_BORROW_MAP_KERNEL_API)
-    return 1;
-#else
-    return 0;
-#endif
+static int b2_generate(b2nd_context_t *ctx, b2nd_array_t **out, const void *handle,
+                       const int64_t *diagonal, int flat) {
+    const me_kernel *kernel = b2_core_kernel_unwrap(handle);
+    return flat ? b2nd_generate_flat(ctx, out, kernel) : b2nd_generate(ctx, out, kernel, diagonal);
 }
 
 static int b2_exec_borrow_map_handle(const void *plan, const char *const *names,
     size_t ninputs, void **out, me_error *error) {
     *out = NULL;
-#if defined(B2_HAVE_B2ND_EXEC) && defined(B2ND_PLAN_BORROW_MAP_KERNEL_API)
     const me_kernel *kernel = b2nd_plan_borrow_map_kernel(plan);
     if (!kernel) return ME_ERR_UNSUPPORTED;
     b2_artifact_error native_error = {0};
@@ -1092,9 +1001,5 @@ static int b2_exec_borrow_map_handle(const void *plan, const char *const *names,
                  native_error.message[0] ? native_error.message : "Cannot borrow prepared map kernel");
     }
     return rc;
-#else
-    (void)plan; (void)names; (void)ninputs; (void)error;
-    return ME_ERR_UNSUPPORTED;
-#endif
 }
 #endif

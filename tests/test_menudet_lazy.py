@@ -9,11 +9,6 @@ import blosc2
 from blosc2 import blosc2_ext
 from blosc2.dsl_kernel import SourceKernel
 
-pytestmark = pytest.mark.skipif(
-    not getattr(blosc2_ext, "menudet_descriptor_available", lambda: False)(),
-    reason="Installed runtime has no draft descriptor ABI",
-)
-
 
 def kernel(source, *, scalar=False, nd=False, string=False):
     dtype = "unicode32" if string else "int64"
@@ -30,6 +25,28 @@ def kernel(source, *, scalar=False, nd=False, string=False):
     return blosc2.MenudetKernel.from_json(
         manifest(source, inputs, output, requires=requires, ndim=2 if nd else 0), jit=False
     )
+
+
+@pytest.mark.parametrize("scalar", [False, True])
+def test_logical_partitions_feed_another_request(monkeypatch, scalar):
+    values = np.arange(11 * 13, dtype=np.int64).reshape(11, 13)
+    a = blosc2.asarray(values, chunks=(4, 7), blocks=(2, 3))
+    formula = "block_sum(x)" if scalar else "x + block_sum(x)"
+    lazy = kernel(f"def k(x):\n    return {formula}\n", scalar=scalar).lazy({"x": a}, partitions=(3, 5))
+    expected = lazy[:]
+    key = (slice(None, None, -2), slice(1, None))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("The outer expression materialized a Menudet operand through Python")
+
+    monkeypatch.setattr(type(lazy), "__getitem__", forbidden)
+    np.testing.assert_array_equal(lazy.sum(axis=0), expected.sum(axis=0))
+    expr = lazy + 1
+    np.testing.assert_array_equal(expr[key], (expected + 1)[key])
+    assert expr._native_execution_report["route"] == "c-blosc2-typed-sources"
+    np.testing.assert_array_equal(expr.sum(item=key, axis=1), (expected + 1)[key].sum(axis=1))
+    a[:] = 0
+    np.testing.assert_array_equal(expr[:], np.ones_like(expected))
 
 
 def test_storage_uses_menudet_kind(tmp_path):
@@ -55,44 +72,15 @@ def test_safe_graph_native_partition_buffers_release_without_cyclic_gc(monkeypat
     data = np.arange(4096, dtype="int64")
     source = blosc2.asarray(data, chunks=(128,), blocks=(32,))
     lazy = native.lazy({"x": source}, partitions=(128,))
-    refs, extents = [], []
-    original = blosc2.MenudetKernel.evaluate_block
+    refs = []
+    original = blosc2_ext._execute_selected_schedule
 
-    def evaluate(self, operands, **kwargs):
-        if self is native:
-            assert kwargs["block_shape"] == (128,)
-            assert operands["x"].nbytes <= 128 * data.dtype.itemsize
-            refs.append(weakref.ref(operands["x"]))
-            extents.append(kwargs["block_shape"])
-        result = original(self, operands, **kwargs)
-        if self is native:
-            refs.append(weakref.ref(result))
+    def execute(*args, **kwargs):
+        result = original(*args, **kwargs)
+        refs.append(weakref.ref(result[0]))
         return result
 
-    monkeypatch.setattr(blosc2.MenudetKernel, "evaluate_block", evaluate)
-    # Lane-local recipes may use native readers instead of materializing groups.
-    # Keep the same lifetime/memory assertions for both execution routes.
-    from blosc2.storage_readers import StorageReader
-
-    original_read = StorageReader.read
-    original_sources = blosc2.MenudetKernel.evaluate_sources
-
-    def read(self, indices):
-        result = original_read(self, indices)
-        if self.value is source:
-            assert result.nbytes <= 128 * data.dtype.itemsize
-            refs.append(weakref.ref(result))
-            extents.append(result.shape)
-        return result
-
-    def evaluate_sources(self, *args, **kwargs):
-        result = original_sources(self, *args, **kwargs)
-        if self is native:
-            refs.append(weakref.ref(result[0] if kwargs.get("return_report") else result))
-        return result
-
-    monkeypatch.setattr(StorageReader, "read", read)
-    monkeypatch.setattr(blosc2.MenudetKernel, "evaluate_sources", evaluate_sources)
+    monkeypatch.setattr(blosc2_ext, "_execute_selected_schedule", execute)
     expr = blosc2.lazyexpr("x + 2", {"x": lazy}, evaluation="safe")
     expected = data.reshape(-1, 128).sum(axis=1) + 2 if scalar else data + 3
     enabled = gc.isenabled()
@@ -100,13 +88,12 @@ def test_safe_graph_native_partition_buffers_release_without_cyclic_gc(monkeypat
     try:
         for _ in range(4):
             np.testing.assert_array_equal(expr[2:5], expected[2:5])
-            report = getattr(lazy, "_source_execution_report", {})
-            if report.get("route") == "c-blosc2-logical-partitions":
-                assert report["evaluated_groups"] == (3 if scalar else 1)
-                assert report["max_group_items"] <= 128
-                assert report["gather_bytes"] <= 128 * data.dtype.itemsize
-            else:
-                assert extents
+            report = expr._native_execution_report
+            assert report["route"] == "c-blosc2-typed-sources"
+            assert report["read_items"] == 3
+            blocks = lazy.partitions[0] // source.blocks[0]
+            assert sum(report["source_block_decodes"].values()) == blocks * (3 if scalar else 1)
+            assert refs
             assert all(ref() is None for ref in refs)
     finally:
         if enabled:

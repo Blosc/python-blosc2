@@ -45,12 +45,9 @@ def test_public_string_kernel_and_expression_routes(benchmark, monkeypatch, comp
     assert result.chunks == a.chunks
     assert result.blocks == a.blocks
     assert result.cparams.clevel == benchmark[compression].clevel
-    if blosc2.blosc2_ext.menudet_prefilter_inputs_eligible(
-        {"company": a, "ptype": b}, output_dtype=kernel.output_dtype
-    ):
-        report = benchmark["blosc2_kernel"].execution_report
-        assert report["route"] == "menudet-prefilter"
-        assert report["evaluated_blocks"] == 33
+    report = benchmark["blosc2_kernel"].execution_report
+    assert report["route"] == "c-blosc2-logical-partitions"
+    assert report["evaluated_groups"] == 33
     for task in ("filter", "transform"):
         result = benchmark[f"blosc2_{task}"](a, b, cp)
         np.testing.assert_array_equal(result[:], benchmark[f"numpy_{task}"](co, pt))
@@ -82,7 +79,7 @@ def test_route_control_script_is_loadable():
         str(Path(__file__).resolve().parents[1] / "bench/chicago-taxi/compare-string-kernel-routes.py")
     )
     assert callable(route_control["main"])
-    assert route_control["legacy_label"] is not None
+    assert route_control["lazyudf_label"] is not None
 
 
 def test_numpy_reference_fallback_without_vectorized_slice(benchmark, monkeypatch):

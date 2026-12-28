@@ -49,6 +49,14 @@ class StrRow:
     s: str = blosc2.field(blosc2.string(max_length=8, null_value=""))
 
 
+@pytest.mark.parametrize("view", [False, True])
+def test_descending_text_keeps_secondary_order(view):
+    rows = [(6, ""), (4, "a"), (5, "b"), (3, "a"), (1, ""), (2, "b")]
+    table = CTable(StrRow, new_data=rows)
+    ordered = table.sort_by(["s", "key"], ascending=[False, True], view=view)
+    assert ordered["key"][:].tolist() == [2, 5, 3, 4, 1, 6]
+
+
 @pytest.mark.parametrize("ascending", [True, False])
 def test_dict_rank_sort_and_window(tmp_path, ascending):
     """dictionary[str]: sort_by orders by decoded string (nulls last) and

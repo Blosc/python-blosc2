@@ -81,12 +81,19 @@ def test_raises_storage(contiguous, urlpath):
 @pytest.mark.parametrize(
     "cparams",
     [
-        blosc2.CParams(codec=blosc2.Codec.LZ4, filters=[blosc2.Filter.BITSHUFFLE]),
+        blosc2.CParams(
+            codec=blosc2.Codec.LZ4, second_codec=blosc2.Codec.BLOSCLZ, filters=[blosc2.Filter.BITSHUFFLE]
+        ),
         {"typesize": 4, "filters": [blosc2.Filter.TRUNC_PREC, blosc2.Filter.DELTA], "filters_meta": [0, 0]},
         blosc2.CParams(
             nthreads=5, filters=[blosc2.Filter.BITSHUFFLE, blosc2.Filter.BYTEDELTA], filters_meta=[0] * 3
         ),
-        {"codec": blosc2.Codec.LZ4HC, "typesize": 4, "filters": [blosc2.Filter.BYTEDELTA]},
+        {
+            "codec": blosc2.Codec.LZ4HC,
+            "second_codec": 1,
+            "typesize": 4,
+            "filters": [blosc2.Filter.BYTEDELTA],
+        },
     ],
 )
 def test_cparams_values(cparams):
@@ -129,6 +136,7 @@ def test_cparams_values(cparams):
 def test_cparams_defaults():
     cparams = blosc2.CParams()
     assert cparams.codec == blosc2.Codec.ZSTD
+    assert cparams.second_codec is None
     assert cparams.codec_meta == 0
     assert cparams.splitmode == blosc2.SplitMode.AUTO_SPLIT
     assert cparams.clevel == 1
@@ -143,6 +151,73 @@ def test_cparams_defaults():
     blosc2.set_nthreads(1)
     cparams = blosc2.CParams()
     assert cparams.nthreads == blosc2.nthreads
+
+
+def test_blizz_defaults(tmp_path):
+    codec = blosc2.Codec.BLIZZ
+    assert codec.value == 6
+    if codec not in blosc2.compressor_list():
+        pytest.skip("requires a C-Blosc2 build with Blizz")
+    assert blosc2.clib_info(codec)[0] == b"Blizz"
+    data = b"Blizz" * 200
+    assert blosc2.decompress(blosc2.compress(data, codec=codec)) == data
+    with pytest.raises(ValueError, match="Cannot compress"):
+        blosc2.compress(data, codec=codec, filter=blosc2.Filter.BITSHUFFLE)
+    params = blosc2.CParams(codec=6)
+    assert params.filters == [blosc2.Filter.NOFILTER] * 6
+    assert params.splitmode is blosc2.SplitMode.NEVER_SPLIT
+    data = np.arange(1024, dtype=np.int32)
+    for value in (6, codec):
+        chunk = blosc2.compress2(data, codec=value)
+        assert blosc2.get_clib(chunk) == "Blizz"
+        assert blosc2.decompress2(chunk) == data.tobytes()
+
+    path = tmp_path / "blizz.b2nd"
+    a = blosc2.arange(data.size, dtype=data.dtype, cparams={"codec": codec}, urlpath=path)
+    assert a.cparams.filters == params.filters
+    assert a.cparams.splitmode is params.splitmode
+    del a
+    reopened = blosc2.open(path)
+    assert reopened.cparams.codec is codec
+    np.testing.assert_array_equal(reopened[:], data)
+
+    src = blosc2.asarray(data, chunks=(512,), blocks=(128,))
+    result = (src + 1).compute(cparams={"codec": codec})
+    assert result.cparams.codec is codec
+    np.testing.assert_array_equal(result[:], data + 1)
+
+
+def test_second_codec_chunks(tmp_path):
+    # Repeat noisy BF16 weights out of phase with Blizz's midpoint probe.
+    words = np.random.default_rng(42).integers(0, 65536, 96, dtype="<u2")
+    bits = np.resize((words & 0x83FF) | 0x3C00, 16384).astype("<u2")
+    params = {
+        "codec": blosc2.Codec.BLIZZ,
+        "typesize": 2,
+        "filters": [],
+        "splitmode": blosc2.SplitMode.NEVER_SPLIT,
+    }
+    raw = bits.tobytes()
+    chunk = blosc2.compress2(raw, second_codec=blosc2.Codec.BLOSCLZ.value, **params)
+    assert chunk[30] & 0x1C == 0x04
+    assert blosc2.decompress2(chunk) == raw
+
+    path = tmp_path / "secondary.b2frame"
+    schunk = blosc2.SChunk(chunksize=len(raw), urlpath=path, cparams=blosc2.CParams(**params))
+    schunk.append_data(raw)
+    schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.LZ4HC)
+    assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
+    schunk.append_data(raw)
+    with pytest.raises(ValueError, match="second codec"):
+        schunk.cparams = blosc2.CParams(**params, second_codec=blosc2.Codec.BLIZZ)
+    assert schunk.cparams.second_codec is blosc2.Codec.LZ4HC
+    schunk.append_data(raw)
+    schunk.cparams = blosc2.CParams(**params, second_codec=None)
+    schunk.append_data(raw)
+    del schunk
+    reopened = blosc2.open(path)
+    assert [reopened.get_chunk(i)[30] & 0x1C for i in range(4)] == [0, 0x08, 0x08, 0]
+    assert all(reopened.decompress_chunk(i) == raw for i in range(4))
 
 
 def test_storage_uses_default_clevel():

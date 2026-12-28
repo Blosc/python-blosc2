@@ -48,9 +48,10 @@ def worker(package, side, tasks, threads):
     probe_shape = (min(side, 4), side, side)
     probe = blosc2.empty(probe_shape, dtype="float64", **storage)
     probe_lazy = blosc2.linspace(0, 1, shape=probe_shape, lazy=True, jit=True)
-    _, probe_report = probe_lazy.kernel._handle.evaluate_prefilter({}, out=probe)
+    probe_lazy.compute(out=probe)
     probe_metadata = {
-        "output_zero_fill_bytes": probe_report["output_zero_fill_bytes"],
+        "route": probe_lazy._source_execution_report["route"],
+        "padding_bytes": probe.schunk.nchunks * probe.schunk.chunksize - probe.nbytes,
         "physical_output_bytes": probe.schunk.nchunks * probe.schunk.chunksize,
     }
     del probe, probe_lazy
@@ -68,7 +69,7 @@ def worker(package, side, tasks, threads):
                 "blocks": arrays[0].blocks,
                 "threads": arrays[0].cparams.nthreads,
                 "cparams": str(arrays[0].cparams),
-                "zero_fill_probe": probe_metadata,
+                "storage_probe": probe_metadata,
             }
         ),
         flush=True,

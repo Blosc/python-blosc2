@@ -239,8 +239,8 @@ def test_channel_agrees_with_column_api(spec, annotation, values, null):
     assert col._nulls.is_nullable
     assert col._nulls.sentinel == null or is_nan_sentinel(null)
 
-    nonnull = np.concatenate(list(col._nulls.nonnull_chunks()))
-    assert len(nonnull) == len(values)
+    assert col.unique().tolist() == values
+    assert col.value_counts() == dict.fromkeys(values, 1)
 
 
 def test_null_pred_is_none_for_non_nullable():

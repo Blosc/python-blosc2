@@ -600,11 +600,7 @@ def test_native_text_frontend_and_json_equivalence():
     assert not report["fp_flags"]
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires the C-Blosc2 typed executor",
-)
-def test_typed_resident_min_against_graph(automatic_native_runtime):
+def test_typed_resident_min_against_graph(native_graph_runtime):
     values = np.arange(37, dtype=np.int64)
     with blosc2.expression_evaluation("safe"):
         expr = blosc2.lazyexpr("min(x)", {"x": values})
@@ -633,11 +629,7 @@ def test_typed_resident_min_against_graph(automatic_native_runtime):
     assert report["gathered_bytes"] == values[::2].nbytes
 
 
-@pytest.mark.skipif(
-    not getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)(),
-    reason="requires the C-Blosc2 typed executor",
-)
-def test_typed_resident_map_min_against_graph(automatic_native_runtime):
+def test_typed_resident_map_min_against_graph(native_graph_runtime):
     values = np.array([2**63 - 1, -7, 1, -(2**63), 9], dtype=np.int64)
     for expression in ("min(x + 1)", "min(x * -2)"):
         with blosc2.expression_evaluation("safe"):

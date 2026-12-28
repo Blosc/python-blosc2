@@ -194,20 +194,7 @@ class MenudetFunction:
         key = (
             tuple((name, dtype.str) for name, dtype in dtypes.items()),
             tuple(options.items()),
-            tuple(
-                (name, os.environ.get(name))
-                for name in (
-                    "ME_DSL_JIT",
-                    "BLOSC_ME_JIT",
-                    "ME_DSL_JIT_COMPILER",
-                    "ME_SIMD_MATH_BACKEND",
-                    "ME_DSL_FP_MODE",
-                    "CC",
-                    "CFLAGS",
-                    "ME_DSL_JIT_TCC_OPTIONS",
-                    "ME_DSL_JIT_LIBTCC_PATH",
-                )
-            ),
+            jit_config.specialization_environment(),
         )
         with self._lock:
             if key not in self._kernels:

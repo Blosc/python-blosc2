@@ -8,17 +8,9 @@ from conftest import orthogonal_cases
 
 
 @pytest.fixture
-def storage_runtime():
-    if not getattr(blosc2.blosc2_ext, "native_array_sources_available", lambda: False)():
-        pytest.skip("Native dependency does not provide bounded storage readers")
-
-
-@pytest.fixture
-def prefilter_runtime(storage_runtime):
+def prefilter_runtime():
     if blosc2.IS_WASM:
         pytest.skip("Native compressed prefilters are host-only; WASM uses bounded readers")
-    if not getattr(blosc2.blosc2_ext, "menudet_prefilter_available", lambda: False)():
-        pytest.skip("Native dependency does not provide Menudet prefilters")
 
 
 def make_kernel(source="def k(x, y):\n    return x + (y - 1)\n", inputs=None, output="float64", jit=True):
@@ -29,7 +21,7 @@ def make_kernel(source="def k(x, y):\n    return x + (y - 1)\n", inputs=None, ou
 
 
 @pytest.mark.parametrize("jit", [False, True])
-def test_bounded_full_reads(storage_runtime, jit, monkeypatch):
+def test_bounded_full_reads(jit, monkeypatch):
     tile = 4096
     size = 3 * tile + 17  # Several full tiles plus a partial tail.
     x_np, y_np = np.arange(size, dtype="float64"), np.ones(size)
@@ -51,7 +43,7 @@ def test_bounded_full_reads(storage_runtime, jit, monkeypatch):
     assert report["temporary_bytes"] <= tile * 24  # two values plus logical indices
 
 
-def test_lazy_and_compute_use_readers(storage_runtime, monkeypatch):
+def test_lazy_and_compute_use_readers(monkeypatch):
     x_np = np.arange(200_000, dtype="float64")
     x, y = blosc2.asarray(x_np, chunks=(8192,), blocks=(1024,)), np.ones(x_np.size)
     kernel = make_kernel()
@@ -80,7 +72,7 @@ def test_lazy_and_compute_use_readers(storage_runtime, monkeypatch):
         (slice(0, 0), slice(None)),
     ],
 )
-def test_partial_broadcasting(storage_runtime, item):
+def test_partial_broadcasting(item):
     x_np = np.arange(256.0).reshape(16, 16)
     y_np = np.arange(16.0).reshape(1, 16)
     kernel = make_kernel()
@@ -88,7 +80,7 @@ def test_partial_broadcasting(storage_runtime, item):
     np.testing.assert_array_equal(lazy[item], (x_np + (y_np - 1))[item])
 
 
-def test_strided_numpy_and_scalar_broadcast(storage_runtime):
+def test_strided_numpy_and_scalar_broadcast():
     x_np = np.arange(32.0).reshape(4, 8)
     y_np = x_np[:, ::-1]
     kernel = make_kernel()
@@ -100,10 +92,11 @@ def test_strided_numpy_and_scalar_broadcast(storage_runtime):
     np.testing.assert_array_equal(kernel.lazy({"x": scalar, "y": blosc2.asarray(y_np)})[:], 2 + y_np - 1)
 
 
-def test_reader_error_not_replayed(storage_runtime, monkeypatch):
+def test_reader_error_not_replayed(monkeypatch):
     kernel = make_kernel()
     x = blosc2.asarray(np.arange(200_000.0))
-    lazy = kernel.lazy({"x": x, "y": x})
+    reader = StorageReader(x, x.shape)
+    lazy = kernel.lazy({"x": reader, "y": reader}, partitions=(8192,))
     calls = []
     original = StorageReader.read
 
@@ -123,7 +116,7 @@ def test_reader_error_not_replayed(storage_runtime, monkeypatch):
     assert len(calls) == 2
 
 
-def test_preflight_without_reads(storage_runtime, monkeypatch):
+def test_preflight_without_reads(monkeypatch):
     kernel = make_kernel()
     x = blosc2.asarray(np.arange(4.0))
 
@@ -137,14 +130,14 @@ def test_preflight_without_reads(storage_runtime, monkeypatch):
         kernel.evaluate_sources({"x": x, "y": x}, tile_items=0)
 
 
-def test_block_dependency_preserves_original_groups(storage_runtime):
+def test_block_dependency_preserves_original_groups():
     kernel = make_kernel("def k(x):\n    return x - block_sum(x)\n", {"x": "float64"})
     assert not storage_reader_eligible(kernel)
     x = blosc2.asarray(np.arange(4.0))
     np.testing.assert_array_equal(kernel.lazy({"x": x})[:1], [-6])
 
 
-def test_context_and_final_cast_retain_original_path(storage_runtime):
+def test_context_and_final_cast_retain_original_path():
     cast = make_kernel("def k(x):\n    return x\n", {"x": "float64"}, "int32")
     assert not storage_reader_eligible(cast)
     author = SourceKernel.from_source("def k(x):\n    return x + _i0\n")
@@ -153,15 +146,14 @@ def test_context_and_final_cast_retain_original_path(storage_runtime):
     np.testing.assert_array_equal(context.lazy({"x": blosc2.asarray(np.ones(4))})[2:], [3, 4])
 
 
-def test_old_runtime_retains_existing_path(monkeypatch):
+def test_storage_reader_matches_shared_inputs():
     kernel = make_kernel(jit=False)
-    monkeypatch.setattr(blosc2.blosc2_ext, "native_array_sources_available", lambda: False, raising=False)
     x = blosc2.asarray(np.arange(4.0))
-    assert not storage_reader_eligible(kernel)
+    assert storage_reader_eligible(kernel)
     np.testing.assert_array_equal(kernel.lazy({"x": x, "y": x})[:], np.arange(4.0) * 2 - 1)
 
 
-def test_weak_intermediates_keep_original_error_domain(storage_runtime):
+def test_weak_intermediates_keep_original_error_domain():
     kernel = make_kernel("def k(x):\n    return x + (2 * 3)\n", {"x": "float64"})
     # New native metadata may prove the bounded constant expression safe.
     assert storage_reader_eligible(kernel) == (kernel.native_partitionable is True)
@@ -171,18 +163,16 @@ def test_weak_intermediates_keep_original_error_domain(storage_runtime):
     assert not storage_reader_eligible(kernel)
 
 
-def test_graph_partitionability_rejection_is_authoritative(storage_runtime):
-    from blosc2.resident_execution import resident_scalar_operations_safe
+def test_graph_partitionability_rejection_is_authoritative():
 
     kernel = make_kernel("def k(x):\n    return x + 1\n", {"x": "float64"})
     kernel.graph_partitionable = False
     assert not storage_reader_eligible(kernel)
-    assert not resident_scalar_operations_safe(kernel)
 
 
 @pytest.mark.parametrize(("compiler", "jit"), [("tcc", True), ("cc", True), ("cc", False)])
 def test_lazyexpr_nd_prefilter_honors_compiler(
-    prefilter_runtime, monkeypatch, compiler, jit, automatic_native_runtime
+    prefilter_runtime, monkeypatch, compiler, jit, native_graph_runtime
 ):
     values = np.linspace(-2, 2, 129 * 67, dtype=np.float32).reshape(129, 67)
     x = blosc2.asarray(values, chunks=(12, 67), blocks=(3, 67))
@@ -199,7 +189,7 @@ def test_lazyexpr_nd_prefilter_honors_compiler(
         result = lazy.compute(jit=jit, jit_backend=compiler, chunks=x.chunks, blocks=x.blocks)
     np.testing.assert_array_equal(result[:], np.where(values < -values, -values + 1, values - 1) * 2)
     report = lazy._native_execution_report
-    assert report["route"] == "menudet-prefilter"
+    assert report["route"] == "c-blosc2-typed-storage-sink"
     if jit:
         # Native JIT is best-effort: the compiler may be unavailable on this host.
         assert report["backend"] in {"menudet-jit", "menudet-interpreter"}
@@ -209,7 +199,7 @@ def test_lazyexpr_nd_prefilter_honors_compiler(
 
 
 def test_lazyexpr_prefilter_cache_tracks_compiler_options(
-    prefilter_runtime, monkeypatch, automatic_native_runtime
+    prefilter_runtime, monkeypatch, native_graph_runtime
 ):
     from blosc2.native_graph import configured_map_kernel
 
@@ -238,7 +228,7 @@ def test_lazyexpr_prefilter_cache_tracks_compiler_options(
     assert len(compiled) == 2
 
 
-def test_lazyexpr_configured_prefilter_preserves_fp_status(prefilter_runtime, automatic_native_runtime):
+def test_lazyexpr_configured_prefilter_preserves_fp_status(prefilter_runtime, native_graph_runtime):
     from blosc2.native_graph import lower_native_graph
 
     values = np.resize(np.array([0, -0.0, 1, 1e30, np.inf, np.nan], dtype=np.float32), (129, 67))
@@ -252,7 +242,7 @@ def test_lazyexpr_configured_prefilter_preserves_fp_status(prefilter_runtime, au
     assert lazy._native_execution_report["fp_flags"] == reference["fp_flags"]
 
 
-def test_chunk_crossing_span(storage_runtime):
+def test_chunk_crossing_span():
     values = np.arange(10003.0)
     x = blosc2.asarray(values, chunks=(3000,), blocks=(300,))
     kernel = make_kernel()
@@ -262,7 +252,7 @@ def test_chunk_crossing_span(storage_runtime):
 
 
 @pytest.mark.parametrize("jit", [False, True])
-def test_numerical_status_matches_resident_tiles(storage_runtime, jit):
+def test_numerical_status_matches_resident_tiles(jit):
     kernel = make_kernel("def k(x):\n    return sqrt(x)\n", {"x": "float64"}, jit=jit)
     values = np.linspace(-1, 1, 1001)
     expected, resident = kernel.evaluate_array({"x": values}, tile_items=128, return_report=True)
@@ -301,15 +291,12 @@ def test_compute_returns_prefilter_output_without_numpy_staging(
     assert result.chunks == x.chunks
     assert result.blocks == x.blocks
     assert result.cparams.clevel == 0
-    assert lazy._source_execution_report["route"] == "menudet-prefilter"
-    assert lazy._source_execution_report["evaluated_blocks"] == (size + 31) // 32
+    assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage-sink"
     report = lazy._source_execution_report
-    assert report["threads"] == threads
-    assert 2 <= report["native_decoder_contexts"] <= threads * 2
-    assert report["input_buffer_allocations"] == report["native_decoder_contexts"]
-    assert report["input_chunk_fetches"] == x.schunk.nchunks * 2
-    padded_items = x.schunk.nchunks * x.chunks[0] - size
-    assert report["output_zero_fill_bytes"] == padded_items * result.dtype.itemsize
+    assert report["tiles"] == (size + 31) // 32
+    assert 1 <= report["tasks"] <= threads
+    assert report["decodes"] == 2 * report["tiles"]
+    assert report["input_materialization_bytes"] == 0
     np.testing.assert_array_equal(original(result, slice(None)), values * 2 - 1)
     tail = np.frombuffer(result.schunk.decompress_chunk(result.schunk.nchunks - 1), dtype=result.dtype)
     live_items = size - (result.schunk.nchunks - 1) * result.chunks[0]
@@ -326,8 +313,6 @@ def slab_predicate(x: np.float32, y: np.float32) -> np.bool_:
     [((13, 9), (6, 9), (2, 9)), ((3, 9), (6, 9), (2, 9)), ((13, 3, 5), (6, 3, 5), (2, 3, 5))],
 )
 def test_row_slab_prefilter_preserves_order_and_tail(prefilter_runtime, monkeypatch, shape, chunks, blocks):
-    if not getattr(blosc2.blosc2_ext, "menudet_prefilter_row_slabs_available", lambda: False)():
-        pytest.skip("Native extension does not provide row-slab prefilters")
     values = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
     x = blosc2.asarray(values, chunks=chunks, blocks=blocks)
     y = blosc2.asarray(values[::-1].copy(), chunks=chunks, blocks=blocks)
@@ -345,16 +330,13 @@ def test_row_slab_prefilter_preserves_order_and_tail(prefilter_runtime, monkeypa
             stored = lazy.compute(cparams={"clevel": clevel, "nthreads": 2})
         assert stored.chunks == x.chunks
         assert stored.blocks == x.blocks
-        assert lazy._source_execution_report["route"] == "menudet-prefilter"
+        assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage-sink"
         np.testing.assert_array_equal(stored[:], expected)
         tail = np.frombuffer(stored.schunk.decompress_chunk(stored.schunk.nchunks - 1), dtype=bool)
         live = np.prod(shape) - (stored.schunk.nchunks - 1) * np.prod(stored.chunks)
         np.testing.assert_array_equal(tail[live:], False)
     np.testing.assert_array_equal(lazy[:], expected)
-    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    assert lazy._source_execution_report["route"] in (
-        ("c-blosc2-typed-storage",) if typed else ("menudet-prefilter", "single-chunk")
-    )
+    assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage"
     # Partial selections must retain coordinate-aware fallback semantics.
     np.testing.assert_array_equal(lazy[::-2, ...], expected[::-2, ...])
 
@@ -362,7 +344,6 @@ def test_row_slab_prefilter_preserves_order_and_tail(prefilter_runtime, monkeypa
 def test_noncontiguous_nd_grid_rejects_flattening(prefilter_runtime):
     values = np.arange(13 * 9, dtype=np.float32).reshape(13, 9)
     x = blosc2.asarray(values, chunks=(6, 6), blocks=(2, 3))
-    assert not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({"x": x})
     lazy = slab_predicate(x, x)
     np.testing.assert_array_equal(lazy[:], values < values)
 
@@ -400,7 +381,7 @@ def test_proven_loop_narrowing_uses_prefilter(prefilter_runtime, monkeypatch):
     assert result.blocks == x.blocks
     np.testing.assert_array_equal(result[:], expected)
     report = lazy._source_execution_report
-    assert report["route"] == "menudet-prefilter"
+    assert report["route"] == "c-blosc2-typed-storage-sink"
     assert report["fp_flags"] == status["flags"]
 
 
@@ -425,9 +406,9 @@ def test_integer_literal_compute_uses_prefilter(prefilter_runtime, monkeypatch, 
     assert result.cparams.codec == blosc2.Codec.LZ4
     assert result.cparams.clevel == 3
     report = lazy._source_execution_report
-    assert report["route"] == "menudet-prefilter"
-    assert report["evaluated_blocks"] == (values.size + 63) // 64
-    assert report["input_chunk_fetches"] == x.schunk.nchunks * 2
+    assert report["route"] == "c-blosc2-typed-storage-sink"
+    assert report["tiles"] == (values.size + 63) // 64
+    assert report["decodes"] == 2 * report["tiles"]
 
 
 @pytest.mark.parametrize("jit", [False, True])
@@ -448,35 +429,30 @@ def test_prefilter_direct_numpy_sink(prefilter_runtime, monkeypatch, jit, mixed)
     with monkeypatch.context() as patch:
         patch.setattr(blosc2.NDArray, "__getitem__", forbidden)
         for _ in range(2):
-            result, report = native._handle.evaluate_prefilter({"y": y, "x": x}, numpy_out=output)
+            from blosc2.resident_execution import prepare_kernel_schedule
+
+            inputs = {"y": y, "x": x}
+            result, report = prepare_kernel_schedule(native, inputs).execute_arrays(inputs, out=output)
             assert result is output
             np.testing.assert_array_equal(result, values + (other - 1))
     np.testing.assert_array_equal(guarded[[0, -1]], 123)
-    assert report["output_destination"] == "numpy"
-    assert report["output_zero_fill_bytes"] == 0
-    assert report["evaluated_blocks"] == 17
-    assert report["input_chunk_fetches"] == (5 if mixed else 10)
-    assert report["discarded_output_bytes"] < output.nbytes
+    assert report["route"] == "c-blosc2-typed-storage"
+    assert report["input_materialization_bytes"] == 0
 
 
-def test_prefilter_numpy_sink_contract(prefilter_runtime):
-    values = np.arange(257.0)
-    x = blosc2.asarray(values, chunks=(128,), blocks=(32,))
-    handle = make_kernel()._handle
+def test_typed_numpy_sink_contract(prefilter_runtime):
+    from blosc2.resident_execution import prepare_kernel_schedule
+
+    x = blosc2.asarray(np.arange(257.0), chunks=(128,), blocks=(32,))
     inputs = {"x": x, "y": x}
-    with pytest.raises(ValueError, match="both"):
-        handle.evaluate_prefilter(inputs, out=x, numpy_out=values)
-    with pytest.raises(ValueError, match="shape and result dtype"):
-        handle.evaluate_prefilter(inputs, numpy_out=np.empty(257, dtype="int64"))
-    with pytest.raises(ValueError, match="shape and result dtype"):
-        handle.evaluate_prefilter(inputs, numpy_out=np.empty(256))
-    for output in (np.empty(514)[::2], np.empty(257)):
-        output.flags.writeable = False
-        with pytest.raises(ValueError, match="writable, aligned and C-contiguous"):
-            handle.evaluate_prefilter(inputs, numpy_out=output)
-    with pytest.raises(ValueError, match="overlap"):
-        handle.evaluate_prefilter({"x": x, "y": values}, numpy_out=values)
-    assert not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible({"x": x, "y": values})
+    schedule = prepare_kernel_schedule(make_kernel(), inputs)
+    for out in (np.empty(257, dtype="int64"), np.empty(256)):
+        with pytest.raises(ValueError, match="dtype/shape"):
+            schedule.execute_arrays(inputs, out=out)
+    readonly = np.empty(257)
+    readonly.flags.writeable = False
+    with pytest.raises(ValueError):
+        schedule.execute_arrays(inputs, out=readonly)
 
 
 def test_prefilter_numpy_small_chunks_and_failure_recovery(prefilter_runtime, monkeypatch):
@@ -486,7 +462,7 @@ def test_prefilter_numpy_small_chunks_and_failure_recovery(prefilter_runtime, mo
     output = guarded[1:-1]
     failing = make_kernel("def k(x):\n    return x + (1 // 0)\n", {"x": "float64"})
     with pytest.raises(blosc2.MenudetError, match="evaluation_error"):
-        failing._handle.evaluate_prefilter({"x": x}, numpy_out=output)
+        failing.lazy({"x": x})[:]
 
     def forbidden(*args, **kwargs):
         pytest.fail("Small NumPy sink staged a Blosc2 result")
@@ -494,13 +470,16 @@ def test_prefilter_numpy_small_chunks_and_failure_recovery(prefilter_runtime, mo
     with monkeypatch.context() as patch:
         patch.setattr(blosc2.NDArray, "__getitem__", forbidden)
         native = make_kernel()
-        result, report = native._handle.evaluate_prefilter({"x": x, "y": x}, numpy_out=output)
-        fresh, _ = native._handle.evaluate_prefilter({"x": x, "y": x})
+        from blosc2.resident_execution import prepare_kernel_schedule
+
+        inputs = {"x": x, "y": x}
+        result, report = prepare_kernel_schedule(native, inputs).execute_arrays(inputs, out=output)
+        fresh = native.lazy(inputs)[:]
     assert result is output
     np.testing.assert_array_equal(result, values * 2 - 1)
     np.testing.assert_array_equal(fresh, result)
     np.testing.assert_array_equal(guarded[[0, -1]], 123)
-    assert report["output_zero_fill_bytes"] == 0
+    assert report["input_materialization_bytes"] == 0
 
 
 def test_compute_prefilter_preserves_storage_options(prefilter_runtime, tmp_path):
@@ -514,14 +493,14 @@ def test_compute_prefilter_preserves_storage_options(prefilter_runtime, tmp_path
     assert result.cparams.clevel == 5
     assert result.schunk.meta["test"] == "direct"
     report = lazy._source_execution_report
-    physical_bytes = result.schunk.nchunks * result.schunk.chunksize
-    assert report["output_zero_fill_bytes"] == physical_bytes - result.nbytes
+    assert report["route"] == "c-blosc2-typed-storage-sink"
+    assert report["input_materialization_bytes"] == 0
     np.testing.assert_array_equal(result[:], values * 2 - 1)
     np.testing.assert_array_equal(blosc2.open(path)[:], values * 2 - 1)
 
 
 @pytest.mark.parametrize("partial", [False, True])
-def test_compute_other_layouts_and_selections_keep_fallback(storage_runtime, partial):
+def test_compute_other_layouts_and_selections_stay_native(partial):
     values = np.arange(257.0)
     x = blosc2.asarray(values, chunks=(128,), blocks=(32,))
     lazy = make_kernel().lazy({"x": x, "y": x})
@@ -531,12 +510,11 @@ def test_compute_other_layouts_and_selections_keep_fallback(storage_runtime, par
     np.testing.assert_array_equal(result[:], expected[item] if partial else expected)
     assert result.chunks == (64,)
     assert result.blocks == (16,)
-    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    expected_route = "c-blosc2-logical-partitions" if typed and not partial else "bounded-readers"
+    expected_route = "c-blosc2-typed-source-sink" if partial else "c-blosc2-typed-storage-sink"
     assert lazy._source_execution_report["route"] == expected_route
 
 
-def test_compute_prefilter_fp_status(storage_runtime):
+def test_compute_prefilter_fp_status():
     values = np.linspace(-1, 1, 257)
     x = blosc2.asarray(values, chunks=(128,), blocks=(32,))
     kernel = make_kernel("def k(x):\n    return sqrt(x)\n", {"x": "float64"})
@@ -556,10 +534,9 @@ def test_prefilter_reuses_scratch_across_chunks_and_rebinding(prefilter_runtime)
     first = lazy.compute(**options)
     np.testing.assert_array_equal(first[:], values * 2 - 1)
     report = lazy._source_execution_report
-    assert report["evaluated_blocks"] == 34
-    assert 2 <= report["native_decoder_contexts"] <= 6
-    assert report["input_buffer_allocations"] == report["native_decoder_contexts"]
-    assert report["input_chunk_fetches"] == 8
+    assert report["tiles"] == 34
+    assert 0 < report["decode_bytes"] <= 2 * 3 * 300 * x.dtype.itemsize
+    assert report["decodes"] == 68
     x[:] = values + 10
     second = lazy.compute(**options)
     np.testing.assert_array_equal(second[:], (values + 10) * 2 - 1)
@@ -577,11 +554,13 @@ def test_prefilter_failure_is_raised_and_output_can_be_reused(prefilter_runtime,
     )
     for _ in range(3):
         with pytest.raises(blosc2.MenudetError, match="evaluation_error"):
-            failing._handle.evaluate_prefilter({"x": x}, out=output)
+            failing.lazy({"x": x}).compute(out=output)
     healthy = make_kernel()
-    result, report = healthy._handle.evaluate_prefilter({"x": x, "y": x}, out=output)
+    lazy = healthy.lazy({"x": x, "y": x})
+    result = lazy.compute(out=output)
+    report = lazy._source_execution_report
     assert result is output
-    assert report["evaluated_blocks"] == 9
+    assert report["tiles"] == 9
     np.testing.assert_array_equal(result[:], np.arange(257.0) * 2 - 1)
 
 
@@ -604,7 +583,7 @@ def test_prefilter_incompressible_output_and_concurrent_calls(prefilter_runtime,
 
 
 @pytest.mark.parametrize("clevel", [0, 1, 5])
-def test_compute_incompressible_output_on_all_runtimes(storage_runtime, clevel):
+def test_compute_incompressible_output_on_all_runtimes(clevel):
     # Keep serial value/compression coverage on WASM as well as the host-only
     # concurrent prefilter coverage above.
     values = np.random.default_rng(42).normal(size=10003)
@@ -614,19 +593,13 @@ def test_compute_incompressible_output_on_all_runtimes(storage_runtime, clevel):
     assert result.cparams.clevel == clevel
 
 
-def test_wasm_compute_keeps_bounded_reader_fallback(storage_runtime, monkeypatch):
+def test_wasm_compute_keeps_bounded_reader_fallback(monkeypatch):
     values = np.arange(257.0)
     x = blosc2.asarray(values, chunks=(128,), blocks=(32,))
     lazy = make_kernel(jit=False).lazy({"x": x, "y": x})
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Threadless WASM requested a host-only prefilter")
-
     monkeypatch.setattr(blosc2, "IS_WASM", True)
-    monkeypatch.setattr(blosc2.NDArray, "_execute_menudet_prefilter", forbidden)
     result = lazy.compute(chunks=(128,), blocks=(32,), cparams={"clevel": 0, "nthreads": 1})
     np.testing.assert_array_equal(result[:], values * 2 - 1)
-    typed = getattr(blosc2.blosc2_ext, "_b2nd_exec_available", lambda: False)()
-    assert lazy._source_execution_report["route"] == (
-        "c-blosc2-logical-partitions" if typed else "bounded-readers"
-    )
+    assert lazy._source_execution_report["route"] == "c-blosc2-typed-storage-sink"
+    assert lazy._source_execution_report["tasks"] == 1

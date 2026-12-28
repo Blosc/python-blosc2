@@ -4,7 +4,6 @@ Preparation captures compiler, FP and math preferences before any operand reads.
 Specialization and execution retain that immutable policy without adapter replay.
 """
 
-import ast
 import io
 import json
 import os
@@ -15,11 +14,12 @@ from functools import lru_cache
 import numpy as np
 
 from . import blosc2_ext
+from .expression_graph import expression_syntax
+from .jit_config import compiler_options_key
 from .menudet_kernel import MenudetError, menudet_execution_environment
 from .typed_exec import (
     TYPED_RESIDENT_DTYPES,
     TypedGraphNotAdmitted,
-    _make_typed_graph_adapter_cls,
     lower_typed_graph,
     prepare_typed_plan,
 )
@@ -107,16 +107,13 @@ def typed_graph_policy(jit, require_jit):
     environment = menudet_execution_environment()
     compiler = environment.pop("compiler", None)
     fp = environment.pop("fp", "strict")
-    # Match Menudet execution snapshots: environment overrides compute options.
+    # A recognized environment override wins. An explicit backend still works
+    # when the environment contains a misspelled value.
     math_backend = environment.pop("math", None) or policy["math_backend"]
-    if fp not in {"strict", "contract", "fast", "relaxed"} or math_backend not in {
-        None,
-        "auto",
-        "scalar",
-        "system",
-        "sleef",
-        "accelerate",
-    }:
+    backends = ("auto", "scalar", "system", "sleef", "accelerate")
+    if math_backend is not None and math_backend not in backends and policy["math_backend"]:
+        math_backend = policy["math_backend"]
+    if fp not in {"strict", "contract", "fast", "relaxed"} or math_backend not in (None, *backends):
         raise NotImplementedError("Unsupported typed graph FP or math policy")
     # Compiler selection is a preparation policy, not an unsupported FP override.
     if compiler is not None:
@@ -197,7 +194,21 @@ _JSON_BINARY_OPS = {
     "or": "or",
 }
 _JSON_UNARY_OPS = {"neg": "-", "pos": "+", "invert": "~", "not": "not "}
-_REDUCER_OPS = {"min", "sum", "prod", "max", "any", "all", "argmin", "argmax", "var", "std"}
+_REDUCER_OPS = {
+    "min",
+    "sum",
+    "prod",
+    "max",
+    "any",
+    "all",
+    "argmin",
+    "argmax",
+    "var",
+    "std",
+    "mean",
+    "cumulative_sum",
+    "cumulative_prod",
+}
 
 
 def _clean_graph_nodes(nodes):
@@ -211,10 +222,10 @@ def _clean_graph_nodes(nodes):
 
 
 def _expression_graph_document(expression, dtypes, optimization):
-    from .native_graph import _graph_document
+    from .native_graph import GraphAdapter, _graph_document
 
-    adapter = _make_typed_graph_adapter_cls()({}, input_dtypes=dtypes)
-    root = adapter.visit(ast.parse(expression, mode="eval").body)
+    adapter = GraphAdapter({}, input_dtypes=dtypes)
+    root = adapter.visit(expression_syntax(expression)[0].body)
     adapter.nodes = _clean_graph_nodes(adapter.nodes)
     return _graph_document(adapter, root, optimization)
 
@@ -419,7 +430,8 @@ def _analyze_graph_stages(nodes, root, allow_where):
         if len(node) > 13:
             uses[node[13]] += 1
     staged = any(
-        i != root and (6 <= node[0] <= 15 or (node[3] and uses[i] > 1)) for i, node in enumerate(nodes)
+        i != root and (6 <= node[0] <= 15 or 39 <= node[0] <= 41 or (node[3] and uses[i] > 1))
+        for i, node in enumerate(nodes)
     )
     if not allow_where and not staged and any(len(node) > 13 for node in nodes):
         raise NotImplementedError("Masked reductions keep adapter compatibility")
@@ -434,8 +446,6 @@ class TypedGraphHandle:
     def __init__(
         self, expression, input_dtypes, *, jit, require_jit, optimization="moderate", allow_where=True
     ):
-        if not getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
-            raise NotImplementedError("Build with the C-Blosc2 typed executor")
         if optimization not in {"moderate", "aggressive"}:
             raise ValueError("Unsupported graph optimization policy")
         policy, execution, compiler, math_backend = typed_graph_policy(jit, require_jit)
@@ -443,10 +453,8 @@ class TypedGraphHandle:
         dtypes = _normalize_typed_dtypes(input_dtypes)
         try:
             with blosc2_ext._TypedFPScope():
-                # Do not reuse an AST cached under a caller's rounding mode.
-                syntax = ast.parse(expression, mode="eval").body
                 nodes, names, root, reduction = lower_typed_graph(
-                    expression, {}, input_dtypes=dtypes, syntax=syntax, allow_stages=True
+                    expression, {}, input_dtypes=dtypes, allow_stages=True
                 )
         except (TypedGraphNotAdmitted, SyntaxError, RecursionError) as error:
             raise NotImplementedError("Expression is outside the typed resident family") from error
@@ -465,6 +473,7 @@ class TypedGraphHandle:
             integer_powers,
             policy["typed_fp_mode"],
             policy["typed_math_accuracy"],
+            compiler_options_key(policy),
         )
         self._fp_mode = policy["typed_fp_mode"]
         self._math_accuracy = policy["typed_math_accuracy"]
@@ -486,6 +495,7 @@ class TypedGraphHandle:
                 13: "argmax",
                 14: "var",
                 15: "std",
+                39: "mean",
             }.get(nodes[root][0])
             if reduction
             else None
@@ -552,69 +562,22 @@ class TypedGraphHandle:
             intermediate_budget=intermediate_budget or 64 * 1024 * 1024,
         )
         info = native.info()
-        return TypedGraphSchedule(native, self._names, info["shape"], info["output_shape"], self.info())
+        return TypedGraphSchedule(
+            native, self._names, info["shape"], info["output_shape"], self.info(), automatic=tile_items == 0
+        )
 
     def resident_artifact(self):
-        return None
+        if self._reducer is not None:
+            return None
+        return self._plan.borrow_map(self._names)
 
     def reduction_artifact(self):
-        # Reuse the native map rather than round-tripping through a recipe and
-        # compiling it again. The adapter pins the native plan, not this Python
-        # wrapper, so caching it cannot create an ownership cycle.
-        if hasattr(self, "_cached_reduction_artifact"):
-            return self._cached_reduction_artifact
-        if self.reduction_info() is None or not hasattr(self._plan, "borrow_map"):
+        # The borrowed kernel retains the native plan, never the Python graph.
+        if self._reducer is None:
             return None
-        artifact = self._plan.borrow_map(self._names)
-        if artifact is not None and self._plan.info()["identity"] and len(self._names) == 1:
-            artifact._identity_input = self._names[0]
-        self._cached_reduction_artifact = artifact
-        return artifact
-
-    def _prefilter_artifact(self):
-        if hasattr(self, "_cached_prefilter_artifact"):
-            return self._cached_prefilter_artifact
-        info = self.info()
-        if info["stages"] != 1 or getattr(blosc2_ext, "MenudetArtifactHandle", None) is None:
-            self._cached_prefilter_artifact = None
-            return None
-        doc = self._base_document()
-        if doc.get("format") != "menudet-graph-1" or doc["output"]["dtype"] != "auto":
-            self._cached_prefilter_artifact = None
-            return None
-        if self._reducer is not None:
-            root_node = doc["nodes"][doc["root"]]
-            if root_node.get("where") is not None or len(root_node.get("args", ())) != 1:
-                self._cached_prefilter_artifact = None
-                return None
-            map_root = root_node["args"][0]
-            map_dtype = info["map_dtype"]
-        else:
-            map_root = doc["root"]
-            map_dtype = info["inferred_dtype"]
-        from .menudet_kernel import MenudetError, MenudetKernel
-        from .native_graph import _graph_manifest_to_recipe
-
-        manifest = _canonical_map_artifact(
-            {**doc, "root": map_root},
-            map_dtype,
-            self._math_backend,
-            getattr(self, "_integer_powers", False) or doc.get("optimization") == "aggressive",
-            getattr(self, "_fp_mode", 1),
-            getattr(self, "_math_accuracy", 0),
-        )
-        recipe, input_types = _graph_manifest_to_recipe(manifest)
-        try:
-            handle = MenudetKernel.from_recipe(
-                recipe, input_types, jit=info["has_jit"], _retain_recipe=False
-            )._handle
-        except (NotImplementedError, MenudetError, TypeError, ValueError):
-            self._cached_prefilter_artifact = None
-            return None
-        if doc["nodes"][map_root]["op"] == "input":
-            handle._identity_input = doc["nodes"][map_root]["name"]
-        self._cached_prefilter_artifact = handle
-        return handle
+        if not hasattr(self, "_cached_reduction_artifact"):
+            self._cached_reduction_artifact = self._plan.borrow_map(self._names)
+        return self._cached_reduction_artifact
 
     def _base_document(self):
         if self._document is not None:
@@ -719,7 +682,8 @@ class _NativeSpanReader:
 
 
 class TypedGraphSchedule:
-    def __init__(self, native, names, shape, output_shape, plan_info):
+    def __init__(self, native, names, shape, output_shape, plan_info, *, automatic=False):
+        self.automatic = automatic
         self._native, self._names, self._shape, self._output_shape, self._plan_info = (
             native,
             names,
@@ -738,10 +702,13 @@ class TypedGraphSchedule:
             "schedule_metadata_bytes": native["schedule_metadata_bytes"],
             "iterator_scratch_bound": native["mapped_bytes"],
             "reducer_bytes": native["reducer_bytes"],
+            "tile_items": native["tile_items"],
             "pairwise_sum": native["pairwise_sum"],
         }
 
     def execute_arrays(self, inputs, raise_mask=0, *, out=None, workers=1, **budgets):
+        if self._plan_info["stages"] > 1 and not blosc2_ext._staged_workers:
+            return self.execute_sources(inputs, raise_mask, out=out, workers=workers, **budgets)
         if type(workers) is not int or workers < 1:
             raise ValueError("workers must be a positive integer")
         if set(inputs) != set(self._names):
@@ -763,7 +730,17 @@ class TypedGraphSchedule:
             workers=workers,
             **budgets,
         )
+        if self._plan_info["stages"] > 1 and report.get("decodes"):
+            stored = [name for name, value in inputs.items() if isinstance(value, blosc2_ext.NDArray)]
+            # Only a single stored input can be identified from the aggregate counter.
+            if len(stored) == 1:
+                report["source_chunk_decodes"] = {stored[0]: report["decodes"]}
         return result, _normalize_exec_report(report, self._plan_info, self.info())
+
+    def admit_array_output(self, inputs, out):
+        if set(inputs) != set(self._names):
+            raise ValueError("Typed graph input names do not match the schedule")
+        return self._native.admit_array_output(tuple(inputs[name] for name in self._names), out)
 
     def _bind_legacy_reader(self, name, value, readers, native_spans):
         if name not in readers:
@@ -837,6 +814,25 @@ class TypedGraphSchedule:
             raise ValueError("Generic source/sink callbacks require workers=1")
         if set(inputs) != set(self._names):
             raise ValueError("Typed graph input names do not match the schedule")
+        if self._plan_info["stages"] > 1:
+            if sink is not None or isinstance(out, blosc2_ext.NDArray):
+                raise NotImplementedError("Staged execution requires resident output")
+            from .ndarray import NDArray
+
+            if any(type(v) is NDArray for v in inputs.values()):
+                result = blosc2_ext._execute_selected_schedule(
+                    self, inputs, {}, out=out, source_options={"raise_mask": raise_mask, **budgets}
+                )
+                if result is None:
+                    raise NotImplementedError("Staged input requires a native reader")
+                output, report = result
+                report["decodes"] = sum(report["source_chunk_decodes"].values())
+                if report["decodes"]:
+                    report["reader_bytes"] = sum(
+                        v.size * v.dtype.itemsize for v in inputs.values() if type(v) is NDArray
+                    )
+                    report["maximum_reader_items"] = self.info()["tile_items"]
+                return output, report
         result, report = self._native.execute_sources(
             tuple(inputs[name] for name in self._names),
             raise_mask,

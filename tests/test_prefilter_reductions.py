@@ -5,10 +5,9 @@ import pytest
 
 import blosc2
 from blosc2.graph_plan import NativeGraph
-from blosc2.native_graph import _parallel_compressed_reduction
 
 
-@pytest.mark.skipif(blosc2.IS_WASM, reason="Requires native prefilters")
+@pytest.mark.skipif(blosc2.IS_WASM, reason="Requires native storage")
 @pytest.mark.parametrize(
     ("op", "mapped", "case"),
     [
@@ -24,12 +23,7 @@ from blosc2.native_graph import _parallel_compressed_reduction
         ("all", False, "finite"),
     ],
 )
-def test_prefilter_reduction(op, mapped, case, monkeypatch):
-    import blosc2.native_graph as native_graph
-
-    if op in {"min", "max"} and not blosc2.blosc2_ext.menudet_shared_reduction_rules_available():
-        pytest.skip("Requires native shared extrema primitives")
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
+def test_storage_reduction(op, mapped, case):
     values = np.arange(1, 400004, dtype=np.float64)
     if case == "nan":
         if op == "any":  # Only the NaN can make this true.
@@ -45,48 +39,48 @@ def test_prefilter_reduction(op, mapped, case, monkeypatch):
     previous = blosc2.nthreads
     try:
         blosc2.set_nthreads(4)
-        actual, report = _parallel_compressed_reduction(plan, {"a": array}, values.shape, 65536)
+        expr = blosc2.lazyexpr(expression, {"a": array})
+        actual = expr.compute(jit=False, _getitem=True)
+        report = expr._native_execution_report
         expected = plan.evaluate({"a": values})
         assert actual.tobytes() == expected.tobytes()
-        assert report["route"] == "parallel-prefilter-reduction"
-        assert report["identity_map_skipped"] == (not mapped)
+        assert report["route"] == "c-blosc2-typed-storage"
+        assert report["input_materialization_bytes"] == 0
         assert report["reduction_buffer_bytes"] <= 1024 * 1024
     finally:
         blosc2.set_nthreads(previous)
 
 
-@pytest.mark.skipif(blosc2.IS_WASM, reason="Requires native prefilters")
-def test_partial_storage_cap_retains_streaming_route(monkeypatch):
-    import blosc2.native_graph as native_graph
-
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
+@pytest.mark.skipif(blosc2.IS_WASM, reason="Requires native storage")
+def test_partial_storage_cap_retains_streaming_route():
     values = np.arange(262145, dtype="float64")
     # Small blocks exceed the partial-buffer cap without a large input.
     array = blosc2.asarray(values, chunks=(8192,), blocks=(1,))
-    plan = NativeGraph.from_expression("max(a)", {"a": "float64"}, jit=False)
+    expr = blosc2.lazyexpr("max(a)", {"a": array})
     previous = blosc2.nthreads
     try:
         blosc2.set_nthreads(2)
-        result, report = _parallel_compressed_reduction(plan, {"a": array}, values.shape, 65536)
+        result = expr.compute(jit=False, _getitem=True)
+        report = expr._native_execution_report
         assert result == 262144
-        assert report["route"] == "parallel-graph-bounded-readers"
+        assert report["route"] == "c-blosc2-typed-storage"
+        assert report["input_materialization_bytes"] == 0
     finally:
         blosc2.set_nthreads(previous)
 
 
 @pytest.mark.skipif(blosc2.IS_WASM, reason="Requires native parallel scheduling")
-def test_small_chunks_use_parallel_regions(monkeypatch):
-    import blosc2.native_graph as native_graph
-
-    monkeypatch.setattr(native_graph, "MINIMUM_COMPRESSED_GRAPH_ITEMS", 1)
+def test_small_chunks_use_parallel_regions():
     values = np.arange(400003, dtype=np.float64)
     array = blosc2.asarray(values, chunks=(16384,), blocks=(1024,))
-    plan = NativeGraph.from_expression("min(a)", {"a": "float64"}, jit=False)
+    expr = blosc2.lazyexpr("min(a)", {"a": array})
     previous = blosc2.nthreads
     try:
         blosc2.set_nthreads(4)
-        result, report = _parallel_compressed_reduction(plan, {"a": array}, values.shape, 65536)
+        result = expr.compute(jit=False, _getitem=True)
+        report = expr._native_execution_report
         assert result == 0
-        assert report["route"] == "parallel-graph-bounded-readers"
+        assert report["route"] == "c-blosc2-typed-storage"
+        assert report["input_materialization_bytes"] == 0
     finally:
         blosc2.set_nthreads(previous)

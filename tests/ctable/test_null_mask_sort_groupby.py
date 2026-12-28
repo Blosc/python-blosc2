@@ -766,46 +766,24 @@ def test_group_by_min_over_a_bool_value_column():
     assert as_list(g["hi"]) == [True, True]
 
 
-def fast_path_taken(t, keys, **aggs):
-    """Whether ``group_by(keys).agg(**aggs)`` is served by a fast path."""
-    gb = t.group_by(keys)
-    specs = gb._normalize_aggs((), aggs)
-    return gb._mask_null_columns(specs), gb._try_fast_paths(specs, False) is not None
-
-
-def test_null_free_mask_columns_keep_every_groupby_fast_path():
-    """Decision 9 again: the deoptimization is scoped to columns with nulls."""
+@pytest.mark.parametrize("null_column", [None, "v", "k"])
+def test_group_request_binds_only_present_masks(monkeypatch, null_column):
     t = table(
         [(1, 2), (1, 3), (2, 4)],
         k=blosc2.int64(null_storage="mask"),
         v=blosc2.int64(null_storage="mask"),
     )
-    assert fast_path_taken(t, ["k"], total=("v", "sum")) == ([], True)
+    if null_column:
+        t[null_column][0] = None
+    original = blosc2.blosc2_ext._group_reduce_native
+    calls = []
 
+    def spy(columns, *args):
+        calls.append([name for name, col in zip(("k", "v"), columns, strict=True) if col[1] is not None])
+        return original(columns, *args)
 
-def test_a_mask_value_column_keeps_the_dense_single_key_path():
-    """It is plain NumPy and already asks ``_null_mask``; it just needs the sidecar.
-
-    Only the Cython kernels have to give up, because a kernel is handed a
-    ``skip_nan`` flag rather than a validity array.  Keeping this path matters:
-    deferring a mask value column all the way to the generic hash-and-merge path
-    cost ~4.5x on a 2M-row sum.
-    """
-    t = table(
-        [(1, 2), (1, 3), (2, 4)],
-        k=blosc2.int64(),
-        v=blosc2.int64(null_storage="mask"),
-    )
-    t["v"][0] = None
-    assert fast_path_taken(t, ["k"], total=("v", "sum")) == (["v"], True)
-
-
-def test_a_mask_key_column_leaves_the_fast_paths():
-    """Its recoded chunk is a ``_CodedKeyChunk``, not an array of dense ints."""
-    t = table(
-        [(1, 2), (1, 3), (2, 4)],
-        k=blosc2.int64(null_storage="mask"),
-        v=blosc2.int64(),
-    )
-    t["k"][0] = None
-    assert fast_path_taken(t, ["k"], total=("v", "sum")) == (["k"], False)
+    monkeypatch.setattr(blosc2.blosc2_ext, "_group_reduce_native", spy)
+    result = t.group_by(["k"]).agg(total=("v", "sum"), n=("v", "count"))
+    assert calls == [[null_column] if null_column else []]
+    assert as_list(result["total"]) == [3 if null_column else 5, 4]
+    assert as_list(result["n"]) == [1 if null_column else 2, 1]

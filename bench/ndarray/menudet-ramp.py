@@ -29,15 +29,20 @@ def main():
                 for repetition in range(args.repeats + 1):
                     begin = perf_counter()
                     lazy = ndarray._menudet_ramp(
-                        start, step, dtype, shape,
-                        execution={"jit": backend != "interpreter",
-                                   "jit_backend": None if backend == "interpreter" else backend},
+                        start,
+                        step,
+                        dtype,
+                        shape,
+                        execution={
+                            "jit": backend != "interpreter",
+                            "jit_backend": None if backend == "interpreter" else backend,
+                        },
                     )
                     setup_time = perf_counter() - begin
                     output = blosc2.empty(shape, dtype=dtype)
                     begin = perf_counter()
                     try:
-                        lazy.kernel._handle.evaluate_prefilter({}, out=output)
+                        lazy.compute(out=output)
                     except blosc2.MenudetError as error:
                         print(shape, dtype, backend, "FAILED:", error, flush=True)
                         break
@@ -48,8 +53,15 @@ def main():
                         setup.append(setup_time * 1000)
                         evaluation.append(evaluation_time * 1000)
                 else:
-                    print(shape, dtype, backend, "has_jit=", lazy.kernel.has_jit,
-                          f"setup={median(setup):.3f} ms eval={median(evaluation):.3f} ms", flush=True)
+                    print(
+                        shape,
+                        dtype,
+                        backend,
+                        "has_jit=",
+                        lazy.kernel.has_jit,
+                        f"setup={median(setup):.3f} ms eval={median(evaluation):.3f} ms",
+                        flush=True,
+                    )
 
 
 if __name__ == "__main__":
