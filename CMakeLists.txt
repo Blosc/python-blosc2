@@ -288,8 +288,21 @@ if(USE_SYSTEM_BLOSC2)
     target_link_libraries(blosc2_ext PRIVATE PkgConfig::Blosc2)
     target_link_libraries(stores_ext PRIVATE PkgConfig::Blosc2)
 else()
-    set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
-    set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
+    if(EMSCRIPTEN)
+        # Browser/Pyodide environments do not compile or link C consumers
+        # against C-Blosc2; avoid shipping duplicate static/shared libraries
+        # and headers inside the wasm32 wheel.
+        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
+        set(SHARED_LIB OFF CACHE BOOL "Build a shared library version of the blosc library.")
+        set(BUILD_STATIC ON CACHE BOOL "Build a static version of the blosc library." FORCE)
+        set(BUILD_SHARED OFF CACHE BOOL "Build a shared library version of the blosc library." FORCE)
+        set(BLOSC_INSTALL OFF)
+    else()
+        set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
+        set(SHARED_LIB ON CACHE BOOL "Build a shared library version of the blosc library.")
+        # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
+        set(BLOSC_INSTALL ON)
+    endif()
     set(BUILD_TESTS OFF CACHE BOOL "Build C-Blosc2 tests")
     set(BUILD_EXAMPLES OFF CACHE BOOL "Build C-Blosc2 examples")
     set(BUILD_BENCHMARKS OFF CACHE BOOL "Build C-Blosc2 benchmarks")
@@ -303,8 +316,6 @@ else()
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
     set(Blosc2_INSTALL_CMAKEDIR ${CMAKE_INSTALL_LIBDIR}/cmake/blosc2) # directory for cmake files
     set(CMAKE_INSTALL_BINDIR blosc2/lib) # directory for libblosc2.dll on windows
-    # we will put the binaries of the C-Blosc2 library into the wheels according to PEP
-    set(BLOSC_INSTALL ON)
     include(FetchContent)
     FetchContent_Declare(blosc2
         GIT_REPOSITORY https://codeberg.org/Blosc/c-blosc2.git
@@ -325,10 +336,17 @@ else()
             "the selected source reports ${BLOSC2_PC_VERSION}.")
     endif()
     include_directories("${blosc2_SOURCE_DIR}/include")
-    # Both extensions exchange SChunks and must share C-Blosc2's initialized
-    # codec/I/O registries rather than carry independent static copies.
-    target_link_libraries(blosc2_ext PRIVATE blosc2_shared)
-    target_link_libraries(stores_ext PRIVATE blosc2_shared)
+    if(EMSCRIPTEN)
+        # Pyodide loads extension modules directly and cannot resolve a
+        # sibling libblosc2.so, so link C-Blosc2 statically into each module.
+        target_link_libraries(blosc2_ext PRIVATE blosc2_static)
+        target_link_libraries(stores_ext PRIVATE blosc2_static)
+    else()
+        # Both extensions exchange SChunks and must share C-Blosc2's initialized
+        # codec/I/O registries rather than carry independent static copies.
+        target_link_libraries(blosc2_ext PRIVATE blosc2_shared)
+        target_link_libraries(stores_ext PRIVATE blosc2_shared)
+    endif()
 
     # scikit-build-core's wheel writer follows symlinks, so each of the three
     # names C-Blosc2 installs for the shared library (the VERSION real file
@@ -341,30 +359,32 @@ else()
     # target -- so drop VERSION and keep the two that are used:
     # libblosc2.<SOVERSION>, the SONAME a linked application loads, and the
     # bare name that -lblosc2 resolves.  Two copies instead of three.
-    if(TARGET blosc2_shared)
-        set_property(TARGET blosc2_shared PROPERTY VERSION)
-    endif()
+    if(NOT EMSCRIPTEN)
+        if(TARGET blosc2_shared)
+            set_property(TARGET blosc2_shared PROPERTY VERSION)
+        endif()
 
-    # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
-    # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
-    #  - it is declared after FetchContent_MakeAvailable(), so it runs after
-    #    C-Blosc2's own install rule;
-    #  - it uses install(CODE) rather than install(FILES), because the latter
-    #    goes through file(INSTALL), which skips the copy when source and
-    #    destination share a timestamp -- and both .pc files are generated
-    #    within the same second, so the upstream one would silently survive.
-    # The version is read from the bundled header rather than from
-    # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
-    install(CODE "
-        set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
-        configure_file(
-            \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
-            \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
-            @ONLY)
-    ")
+        # Overwrite the blosc2.pc that C-Blosc2 just installed with a relocatable
+        # one; see cmake/blosc2-relocatable.pc.in.  Two things make this work:
+        #  - it is declared after FetchContent_MakeAvailable(), so it runs after
+        #    C-Blosc2's own install rule;
+        #  - it uses install(CODE) rather than install(FILES), because the latter
+        #    goes through file(INSTALL), which skips the copy when source and
+        #    destination share a timestamp -- and both .pc files are generated
+        #    within the same second, so the upstream one would silently survive.
+        # The version is read from the bundled header rather than from
+        # BLOSC2_BUNDLED_VERSION, which may be pinned to a bare commit hash.
+        install(CODE "
+            set(BLOSC2_PC_VERSION \"${BLOSC2_PC_VERSION}\")
+            configure_file(
+                \"${PROJECT_SOURCE_DIR}/cmake/blosc2-relocatable.pc.in\"
+                \"\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_LIBDIR}/pkgconfig/blosc2.pc\"
+                @ONLY)
+        ")
+    endif()
 endif()
 
-if(UNIX)
+if(UNIX AND NOT EMSCRIPTEN)
   set_target_properties(blosc2_ext stores_ext PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path/lib,\$ORIGIN/lib>"
