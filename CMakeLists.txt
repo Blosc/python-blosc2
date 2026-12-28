@@ -180,7 +180,7 @@ elseif(WIN32 AND (CMAKE_VS_PLATFORM_NAME STREQUAL "ARM64"
 endif()
 
 FetchContent_Declare(miniexpr
-    GIT_REPOSITORY https://codeberg.org/Blosc/miniexpr.git
+    GIT_REPOSITORY https://github.com/Blosc/miniexpr.git
     GIT_TAG ${B2_MINIEXPR_REVISION}
     # SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../miniexpr
 )
