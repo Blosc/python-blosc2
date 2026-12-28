@@ -20,6 +20,7 @@ from .blosc2_ext cimport (
     blosc2_meta_get,
     blosc2_meta_add,
     blosc2_meta_update,
+    blosc2_init,
     blosc2_schunk_copy,
     blosc2_schunk_from_buffer,
     blosc2_schunk_free,
@@ -52,6 +53,11 @@ import os
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 cimport numpy as np
+
+# With static C-Blosc2 linkage each extension owns its own copy of C-Blosc2's
+# global state (I/O callbacks, codec registries).  Initialize it here as
+# blosc2_ext does for its copy.
+blosc2_init()
 
 cdef class StoreOwnershipManager:
     cdef dict _items
