@@ -151,6 +151,7 @@ def evaluate_dsl_udf(udf, item, *, getitem, options):  # noqa: C901 -- explicit 
                 for text in (
                     "return cardinality",
                     "declared elementwise result disagrees with block scalar source",
+                    "declared elementwise cardinality disagrees with block scalar source",
                 )
             ):
                 raise RuntimeError(f"Menudet compilation failed for DSL kernel: {error}") from error

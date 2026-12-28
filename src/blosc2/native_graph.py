@@ -369,22 +369,31 @@ def _execute_resident_kernel(kernel, inputs, shape, workers, *, out=None, plan=N
 class _ConfiguredResidentSchedule:
     """Keep graph validation, but execute the option-aware map artifact directly."""
 
-    def __init__(self, schedule, kernel, *, plan):
+    def __init__(self, schedule, kernel, *, plan, inputs):
+        from . import blosc2_ext
+
         self.schedule = schedule
         self.kernel = kernel
         self.plan = plan
         self.partitionable = plan.partitionable
         self._info = schedule.info()
         self.shape = self._info["shape"]
+        self.typed = None
+        if getattr(blosc2_ext, "_b2nd_exec_available", lambda: False)():
+            from .resident_execution import prepare_kernel_schedule
+
+            self.typed = prepare_kernel_schedule(kernel, inputs)
 
     def info(self):
         return self._info
 
     def execute(self, inputs, *, out=None, workers=1):
         shape = self.shape
+        if workers > 1 and not self.partitionable:
+            raise ValueError("A rejected graph cannot use partitioned resident execution")
+        if self.typed is not None:
+            return self.typed.execute(inputs, out=out, workers=workers, max_worker_scratch=64 * 1024 * 1024)
         if workers > 1:
-            if not self.partitionable:
-                raise ValueError("A rejected graph cannot use partitioned resident execution")
             result, report = _execute_resident_kernel(
                 self.kernel, inputs, shape, workers, out=out, plan=self.plan
             )
@@ -473,7 +482,7 @@ def prepare_resident(
             kernel = configured_map_kernel(plan, jit, tuple(policy.items()), _graph_configuration(jit))
             if kernel.output_dtype != info["dtype"]:
                 return None
-            schedule = _ConfiguredResidentSchedule(schedule, kernel, plan=plan)
+            schedule = _ConfiguredResidentSchedule(schedule, kernel, plan=plan, inputs=inputs)
     except (NotImplementedError, blosc2.MenudetError, TypeError, ValueError):
         return None
     return signature, plan, schedule
@@ -859,15 +868,13 @@ def compute_native_prefilter_if_eligible(  # noqa: C901 -- metadata-only layout/
         # Graph preparation currently accepts math policy, not compiler options.
         # Preserve its NumPy semantic profile and weak captures, then import the
         # validated map artifact through the option-aware Menudet compiler.
-        plan, inputs, reduction = lower_native_graph(
-            expr, jit=False if configured else jit, allow_output=True
-        )
+        plan, inputs, reduction = lower_native_graph(expr, jit=False, allow_output=True)
         if reduction or plan.info()["stages"] != 1:
             return None
         kernel = (
             configured_map_kernel(plan, jit, tuple(policy.items()), _graph_configuration(jit))
             if configured
-            else resident_map_kernel(plan)
+            else resident_map_kernel(plan, jit=jit, configuration=_graph_configuration(jit))
         )
     except NotImplementedError:
         return None
@@ -982,7 +989,7 @@ def _compute_native_stored_output(expr, output, options, *, jit=True):
     return output
 
 
-def _parallel_resident_reduction(plan, inputs, shape, tile_items):
+def _parallel_resident_reduction(plan, inputs, shape, tile_items, *, integer_sum=False):
     """Automatic whole-domain reductions; strict native execution keeps serial order."""
     from concurrent.futures import wait
 
@@ -1000,8 +1007,8 @@ def _parallel_resident_reduction(plan, inputs, shape, tile_items):
     axes = info["axes"]
     if axes is not None and {a % len(shape) for a in axes} != set(range(len(shape))):
         return None
-    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
-    output_kind = "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
+    input_kinds = "biuf" if info["op"] in TRUTH_GRAPH_REDUCERS or integer_sum else "f"
+    output_kinds = "iu" if integer_sum else "b" if info["op"] in TRUTH_GRAPH_REDUCERS else "f"
     if any(
         type(value) is not np.ndarray
         or value.shape != shape
@@ -1026,7 +1033,7 @@ def _parallel_resident_reduction(plan, inputs, shape, tile_items):
         schedule = plan.specialize(
             {name: (value.dtype, value.shape) for name, value in arrays.items()}, worker_tile_items
         )
-        if schedule.info()["dtype"].kind != output_kind:
+        if schedule.info()["dtype"].kind not in output_kinds:
             return None
         schedules.append((schedule, arrays))
     futures = []
@@ -1165,36 +1172,19 @@ def _compressed_execution_layout(plan, inputs, shape, *, reduction=True):
         reduction
         and (
             op in PREFILTER_GRAPH_REDUCERS
-            or (op == "sum" and _pairwise_prefilter_kernel(plan, inputs, shape) is not None)
+            or (op == "sum" and blosc2.blosc2_ext.menudet_pairwise_sum_available())
         )
     ):
         return None
     return first, workers, op
 
 
-def _pairwise_prefilter_kernel(plan, inputs, shape):
-    """Metadata-only admission; execution failures must never replay another route."""
-    import blosc2
-
-    if not getattr(blosc2.blosc2_ext, "menudet_pairwise_sum_available", lambda: False)():
-        return None
-    first = next(value for value in inputs.values() if type(value) is blosc2.NDArray)
-    if len(shape) != 1 or first.chunks[0] % first.blocks[0]:
-        return None
+def _reduction_prefilter_artifact(plan):
     artifact = plan._handle.reduction_artifact()
-    if artifact is None:
-        return None
-    signature = artifact.descriptor_info()
-    dtype = signature["output_dtype"]
-    if dtype not in (np.dtype("float32"), np.dtype("float64")) or set(signature["inputs"]) != set(inputs):
-        return None
-    if not blosc2.blosc2_ext.menudet_prefilter_inputs_eligible(inputs, allow_numpy=True, output_dtype=dtype):
-        return None
-    schedule = plan.specialize({name: (value.dtype, value.shape) for name, value in inputs.items()})
-    info = schedule.info()
-    if info["dtype"] != dtype:
-        return None
-    return artifact, info["shape"]
+    if artifact is not None:
+        return artifact
+    fallback = getattr(plan._handle, "_prefilter_artifact", None)
+    return None if fallback is None else fallback()
 
 
 def _prefilter_graph_reduction(plan, inputs, shape, op, first):
@@ -1218,7 +1208,7 @@ def _prefilter_graph_reduction(plan, inputs, shape, op, first):
         # These inexpensive reducers benefit more from streaming independent
         # chunk regions than from oversubscribing each sequential chunk.
         return None
-    artifact = plan._handle.reduction_artifact()
+    artifact = _reduction_prefilter_artifact(plan)
     if artifact is None:
         return None
     signature = artifact.descriptor_info()
@@ -1331,7 +1321,7 @@ def compute_prefilter_moments_if_eligible(
         plan, inputs, reduction = lower_native_graph(expr, jit=jit is not False)
         if reduction or plan.info()["stages"] != 1:
             return None
-        artifact = plan._handle.reduction_artifact()
+        artifact = _reduction_prefilter_artifact(plan)
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
@@ -1420,7 +1410,7 @@ def compute_prefilter_argreduce_if_eligible(  # noqa: C901 -- metadata-only admi
         plan, inputs, is_reduction = lower_native_graph(expr, jit=jit)
         if is_reduction or plan.info()["stages"] != 1:
             return None
-        artifact = plan._handle.reduction_artifact()
+        artifact = _reduction_prefilter_artifact(plan)
     except NotImplementedError:
         return None
     except blosc2.MenudetError as error:
@@ -1470,22 +1460,6 @@ def _parallel_compressed_reduction(plan, inputs, shape, tile_items):
     if layout is None:
         return None
     first, workers, op = layout
-    pairwise = _pairwise_prefilter_kernel(plan, inputs, shape) if op == "sum" else None
-    if pairwise is not None:
-        artifact, result_shape = pairwise
-        result = np.empty((), dtype=artifact.descriptor_info()["output_dtype"])
-        result, report = artifact.evaluate_prefilter(
-            inputs, _reduction_op="sum", _reduction_out=result, _pairwise_sum=True
-        )
-        jit = plan.info()["has_jit"]
-        report.update(
-            route="parallel-prefilter-pairwise-sum",
-            stages=1,
-            jit_stages=int(jit),
-            interpreter_stages=int(not jit),
-            input_materialization_bytes=0,
-        )
-        return result.reshape(result_shape), report
     if op in PREFILTER_GRAPH_REDUCERS:
         reduced = _prefilter_graph_reduction(plan, inputs, shape, op, first)
         if reduced is not None:
@@ -1861,13 +1835,89 @@ def configured_map_kernel(plan, jit, configuration, environment):
     return kernel
 
 
+def _graph_manifest_to_recipe(manifest):
+    input_types = {item["name"]: item["dtype"] for item in manifest["inputs"]}
+    recipe = {
+        "version": 1,
+        "language_version": manifest["language"]["version"],
+        "source": manifest["source"],
+        "entry_point": manifest["entry_point"],
+        "inputs": list(input_types),
+        "input_constraints": {name: {"dtype": dtype} for name, dtype in input_types.items()},
+        "constants": manifest["constants"],
+        "output": {k: v for k, v in manifest["output"].items() if k != "contract"},
+        "cardinality": manifest["output"]["contract"],
+        "ndim": manifest["context"]["ndim"],
+        "casting": manifest["semantics"]["casting"],
+        "metadata": manifest.get("metadata", {}),
+        "semantics": {
+            k: manifest["semantics"][k] for k in ("integer_powers",) if k in manifest["semantics"]
+        },
+    }
+    return recipe, input_types
+
+
+def _kernel_from_graph_artifact(
+    plan, artifact, manifest, specialize_captures, captures, capture_proof, use_jit
+):
+    from .menudet_kernel import MenudetError, MenudetKernel
+
+    if specialize_captures and captures:
+        tree = ast.fix_missing_locations(capture_proof().visit(ast.parse(manifest["source"])))
+        manifest["source"] = ast.unparse(tree) + "\n"
+        manifest["constants"] = []
+    recipe, input_types = _graph_manifest_to_recipe(manifest)
+    try:
+        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=use_jit, _retain_recipe=False)
+    except MenudetError as error:
+        if not (specialize_captures and captures) or error.status not in {
+            "invalid_source",
+            "invalid_signature",
+        }:
+            raise
+        specialize_captures = False
+        raw = json.loads(artifact)
+        recipe["source"] = raw["source"]
+        recipe["constants"] = raw["constants"]
+        kernel = MenudetKernel.from_recipe(recipe, input_types, jit=use_jit, _retain_recipe=False)
+    kernel._artifact = kernel._expression_artifact = artifact.encode("utf-8")
+    if not specialize_captures:
+        kernel._info["source"] = ast.unparse(capture_proof().visit(ast.parse(kernel.source)))
+    kernel.graph_partitionable = bool(plan.info().get("partitionable", False))
+    return kernel
+
+
+def _extract_weak_map_captures(artifact):
+    captures = {}
+    specialize_captures = True
+    for constant in json.loads(artifact).get("constants", []):
+        if constant["category"] != "weak":
+            return None, False
+        if constant["encoding"] == "decimal" and constant["dtype"] == "int64":
+            value = int(constant["value"])
+        elif constant["encoding"] == "boolean" and constant["dtype"] == "bool":
+            value = constant["value"]
+        elif constant["encoding"] == "ieee754-hex" and constant["dtype"] == "float64":
+            value = struct.unpack(">d", bytes.fromhex(constant["value"]))[0]
+            specialize_captures = False
+        else:
+            return None, False
+        captures[constant["name"]] = value
+    return captures, specialize_captures
+
+
+_RESIDENT_JIT_UNSET = object()
+
+
 @lru_cache(maxsize=128)
-def resident_map_kernel(plan):
+def resident_map_kernel(plan, *, jit=_RESIDENT_JIT_UNSET, configuration=None):
     from . import blosc2_ext
     from .menudet_kernel import MenudetError, MenudetKernel, menudet_execution_snapshot
 
+    del configuration  # Part of the lru_cache key for environment-sensitive JIT lookups.
+    use_jit = plan.has_jit if jit is _RESIDENT_JIT_UNSET else jit
     handle = getattr(plan._handle, "resident_artifact", lambda: None)()
-    if handle is not None:
+    if handle is not None and jit is _RESIDENT_JIT_UNSET:
         # The borrowed handle retains the plan and its validated weak-capture semantics.
         kernel = MenudetKernel.__new__(MenudetKernel)
         kernel._handle = kernel._expression_handle = handle
@@ -1881,21 +1931,9 @@ def resident_map_kernel(plan):
         kernel.graph_partitionable = bool(plan.info().get("partitionable", False))
         return kernel
     artifact = plan.map_json()
-    captures = {}
-    specialize_captures = True
-    for constant in json.loads(artifact).get("constants", []):
-        if constant["category"] != "weak":
-            return None
-        if constant["encoding"] == "decimal" and constant["dtype"] == "int64":
-            value = int(constant["value"])
-        elif constant["encoding"] == "boolean" and constant["dtype"] == "bool":
-            value = constant["value"]
-        elif constant["encoding"] == "ieee754-hex" and constant["dtype"] == "float64":
-            value = struct.unpack(">d", bytes.fromhex(constant["value"]))[0]
-            specialize_captures = False
-        else:
-            return None
-        captures[constant["name"]] = value
+    captures, specialize_captures = _extract_weak_map_captures(artifact)
+    if captures is None:
+        return None
 
     class CaptureProof(ast.NodeTransformer):
         def visit_Name(self, node):
@@ -1907,27 +1945,25 @@ def resident_map_kernel(plan):
             return node
 
     manifest = json.loads(artifact)
+    if getattr(blosc2_ext, "MenudetArtifactHandle", None) is not None:
+        return _kernel_from_graph_artifact(
+            plan, artifact, manifest, specialize_captures, captures, CaptureProof, use_jit
+        )
     if specialize_captures:
-        # Integer and boolean weak captures can be represented exactly as source
-        # literals, giving graph maps the same arithmetic shape as direct kernels.
         tree = ast.fix_missing_locations(CaptureProof().visit(ast.parse(manifest["source"])))
         manifest["source"] = ast.unparse(tree) + "\n"
         manifest["constants"] = []
     try:
         kernel = MenudetKernel.from_json(
             json.dumps(manifest, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")),
-            jit=plan.has_jit,
+            jit=use_jit,
         )
     except MenudetError as error:
         if not specialize_captures or error.status not in {"invalid_source", "invalid_signature"}:
             raise
-        # Literal specialization is an optimization only. Keep the original,
-        # already-validated artifact for source forms that cannot be re-imported.
         specialize_captures = False
-        kernel = MenudetKernel.from_json(artifact, jit=plan.has_jit)
+        kernel = MenudetKernel.from_json(artifact, jit=use_jit)
     if not specialize_captures:
-        # Keep IEEE payload bits in the executable artifact; the substituted
-        # source is used only by metadata-only storage eligibility checks.
         kernel._info["source"] = ast.unparse(CaptureProof().visit(ast.parse(kernel.source)))
     kernel.graph_partitionable = bool(plan.info().get("partitionable", False))
     return kernel
@@ -2003,7 +2039,9 @@ def _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=None
         workers = (
             min(blosc2.nthreads, 32)
             if (
-                not blosc2.IS_WASM
+                plan.partitionable
+                and plan.info()["stages"] == 1
+                and not blosc2.IS_WASM
                 and getattr(blosc2.blosc2_ext, "menudet_resident_available", lambda: False)()
             )
             else 1
@@ -2084,8 +2122,13 @@ def _graph_document(adapter, root, optimization="moderate"):
 class GraphAdapter:
     """Python syntax -> declarative nodes; no type/shape/reduction planning."""
 
-    def __init__(self, operands):
+    def __init__(self, operands, *, input_dtypes=None):
         self.operands, self.arrays, self.nodes, self.bindings = operands, {}, [], {}
+        # Metadata-only restricted-expression preparation must not fabricate
+        # placeholder arrays or read operand values to enter the shared lowerer.
+        for name, dtype in (input_dtypes or {}).items():
+            self.arrays[name] = np.dtype(dtype)
+            self.bindings[name] = self.add("input", name=name, dtype=np.dtype(dtype).name)
 
     def add(self, op, **payload):
         index = len(self.nodes)
@@ -2195,11 +2238,19 @@ class GraphAdapter:
                 for keyword in node.keywords:
                     if keyword.arg in options:
                         raise ValueError("Duplicate native reduction keyword")
-                    options[keyword.arg] = (
-                        self.visit(keyword.value)
-                        if keyword.arg == "where"
-                        else ast.literal_eval(keyword.value)
-                    )
+                    if keyword.arg == "where":
+                        options[keyword.arg] = self.visit(keyword.value)
+                    elif keyword.arg == "dtype" and isinstance(keyword.value, ast.Name):
+                        options[keyword.arg] = keyword.value.id
+                    elif (
+                        keyword.arg == "dtype"
+                        and isinstance(keyword.value, ast.Attribute)
+                        and isinstance(keyword.value.value, ast.Name)
+                        and keyword.value.value.id in {"np", "numpy"}
+                    ):
+                        options[keyword.arg] = keyword.value.attr
+                    else:
+                        options[keyword.arg] = ast.literal_eval(keyword.value)
                 return self.reduction(name, value, options)
             if node.keywords:
                 raise ValueError("Native elementwise functions do not accept keywords")
@@ -2369,7 +2420,124 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         selection += (slice(None),) * (len(shape) - len(selection))
         if reduction:
             raise ValueError("Native reduction partial reads are not yet eligible; select operands first")
-    if reduction and not selection and any(type(value) is blosc2.NDArray for value in inputs.values()):
+    from .resident_execution import MINIMUM_WORKER_ITEMS, typed_storage_inputs_eligible
+
+    typed = plan.info()["executor"] == "c-blosc2"
+    compressed = any(type(value) is blosc2.NDArray for value in inputs.values())
+    # The typed native array binding excludes postfilters, non-native endianness,
+    # and unreviewed codecs/filters. Bundled BYTEDELTA inputs are admitted.
+    storage_ok = (not compressed) or typed_storage_inputs_eligible(inputs)
+    full_selection = not selection or all(
+        isinstance(s, slice) and s.indices(n) == (0, n, 1) for s, n in zip(selection, shape, strict=True)
+    )
+    red_info = plan.reduction_info() or {}
+    pinfo = plan.info()
+    use_pairwise = (
+        typed
+        and (compressed or parallel_reductions)
+        and reduction
+        and plan.stages == 1
+        and red_info.get("op") == "sum"
+        and not red_info.get("has_where")
+        and not red_info.get("axes")
+        and pinfo.get("inferred_dtype", pinfo.get("dtype")) in (np.dtype("float32"), np.dtype("float64"))
+        and pinfo.get("map_dtype", pinfo.get("inferred_dtype", pinfo.get("dtype")))
+        == pinfo.get("inferred_dtype", pinfo.get("dtype"))
+    )
+    sum_dtype = pinfo.get("inferred_dtype", pinfo.get("dtype"))
+    map_dtype = pinfo.get("map_dtype", sum_dtype)
+    integer_sum = (
+        typed
+        and parallel_reductions
+        and not compressed
+        and full_selection
+        # Worker dispatch and partial merging cost more than a short integer scan.
+        and math.prod(shape) >= 2_000_000
+        and red_info.get("op") == "sum"
+        and map_dtype.kind in "iu"
+        and sum_dtype.kind in "iu"
+        and np.can_cast(map_dtype, sum_dtype, casting="safe")
+    )
+    typed_result = (
+        _parallel_resident_reduction(plan, inputs, shape, tile_items, integer_sum=True)
+        if integer_sum
+        else None
+    )
+    if (
+        typed_result is None
+        and typed
+        and full_selection
+        and storage_ok
+        and not (compressed and plan.stages > 1)
+    ):
+        # Hand off the whole logical domain before any compatibility helper can
+        # partition it in Python or create a discarded compression destination.
+        count = math.prod(shape)
+        can_parallel = plan.partitionable or use_pairwise
+        workers = (
+            max(1, min(blosc2.nthreads, 32, count // MINIMUM_WORKER_ITEMS))
+            if parallel_reductions and can_parallel and plan.stages == 1 and not blosc2.IS_WASM
+            else 1
+        )
+        # Account for mapped and worst-case gathered widths together. Decode
+        # buffers have their own native cap and must not consume this allowance.
+        budget = 64 * 1024 * 1024
+        width = np.dtype(pinfo.get("map_dtype", schedule.info()["dtype"])).itemsize
+        width += sum(value.dtype.itemsize for value in inputs.values())
+        target = 4096 if compressed or reduction else 65536
+        tile = (
+            min(target, max(1, count // workers), max(1, budget // workers // width))
+            if tile_items == 1024
+            else tile_items
+        )
+        if use_pairwise and workers > 1:
+            # Parallel pairwise sum requires tile_items = (2^k) * 128.
+            max_tile = min(target, max(128, budget // workers // width))
+            pw_tile = 128
+            while pw_tile * 2 <= max_tile and pw_tile * 2 <= count:
+                pw_tile *= 2
+            tile = pw_tile
+        schedule = plan.specialize(
+            {name: (value.dtype, value.shape) for name, value in inputs.items()},
+            tile,
+            pairwise_sum=use_pairwise,
+        )
+        if compressed:
+            typed_result = schedule.execute_arrays(
+                inputs, out=output, workers=workers, max_worker_scratch=budget
+            )
+        elif plan.stages > 1:
+            # Staged execution owns separate per-stage mapped/gather budgets.
+            typed_result = schedule.execute(inputs, out=output)
+        else:
+            typed_result = schedule.execute(inputs, out=output, workers=workers, max_worker_scratch=budget)
+        result, report = typed_result
+        report.update(
+            tile_items=tile,
+            requested_workers=workers,
+            threads=report.get("tasks", 1),
+            output_copy_bytes=0,
+            output_zero_fill_bytes=0,
+        )
+        if use_pairwise:
+            report["summation"] = "fixed-pairwise"
+            report["identity_map_skipped"] = bool(pinfo.get("identity", False))
+            report["input_materialization_bytes"] = 0
+        if compressed:
+            report.update(
+                maximum_reader_items=tile if report.get("decodes", 0) else 0,
+                reader_bytes=sum(
+                    value.size * value.dtype.itemsize
+                    for value in inputs.values()
+                    if type(value) is blosc2.NDArray
+                )
+                if report.get("decodes", 0)
+                else 0,
+            )
+    if typed_result is not None:
+        result, report = typed_result
+        arrays = inputs
+    elif reduction and not selection and compressed:
         streamed = (
             _parallel_compressed_reduction(plan, inputs, shape, tile_items) if parallel_reductions else None
         )
@@ -2390,7 +2558,7 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
             "frontend": getattr(plan, "_frontend", "declarative-json"),
         }
         return result
-    if (
+    elif (
         not reduction
         and getitem
         and parallel_reductions
@@ -2414,37 +2582,40 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
                 "frontend": getattr(plan, "_frontend", "declarative-json"),
             }
             return result
-    arrays = {}
-    for name, value in inputs.items():
+    if typed_result is None:
+        arrays = {}
+        for name, value in inputs.items():
+            if selection:
+                source_item = tuple(
+                    slice(None) if n == 1 and isinstance(s, slice) else 0 if n == 1 else s
+                    for n, s in zip(value.shape, selection[len(shape) - len(value.shape) :], strict=True)
+                )
+                arrays[name] = np.asarray(value[source_item])
+            else:
+                arrays[name] = value if isinstance(value, np.ndarray) else value[()]
         if selection:
-            source_item = tuple(
-                slice(None) if n == 1 and isinstance(s, slice) else 0 if n == 1 else s
-                for n, s in zip(value.shape, selection[len(shape) - len(value.shape) :], strict=True)
+            schedule = plan.specialize(
+                {name: (value.dtype, value.shape) for name, value in arrays.items()}, tile_items
             )
-            arrays[name] = np.asarray(value[source_item])
-        else:
-            arrays[name] = value if isinstance(value, np.ndarray) else value[()]
-    if selection:
-        schedule = plan.specialize(
-            {name: (value.dtype, value.shape) for name, value in arrays.items()}, tile_items
+        parallel = (
+            _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=output)
+            if not typed
+            and tile_items == 1024
+            and (reduction or math.prod(shape) >= _MINIMUM_PARALLEL_ITEMS)
+            else None
         )
-    parallel = (
-        _parallel_resident_graph(plan, inputs, shape, selection, reduction, out=output)
-        if tile_items == 1024 and (reduction or math.prod(shape) >= _MINIMUM_PARALLEL_ITEMS)
-        else None
-    )
-    if reduction and parallel_reductions:
-        parallel = _parallel_resident_reduction(plan, arrays, shape, tile_items)
-    if parallel is None:
-        if (
-            output is not None
-            and getattr(blosc2.blosc2_ext, "native_graph_output_available", lambda: False)()
-        ):
-            result, report = schedule.execute(arrays, out=output)
+        if not typed and reduction and parallel_reductions:
+            parallel = _parallel_resident_reduction(plan, arrays, shape, tile_items)
+        if parallel is None:
+            if (
+                output is not None
+                and getattr(blosc2.blosc2_ext, "native_graph_output_available", lambda: False)()
+            ):
+                result, report = schedule.execute(arrays, out=output)
+            else:
+                result, report = schedule.execute(arrays)
         else:
-            result, report = schedule.execute(arrays)
-    else:
-        result, report = parallel
+            result, report = parallel
     if output is not None and result is not output:
         # Admission checked shape/dtype/layout and aliasing before any execution.
         # Preserve the existing destination identity, without replaying kernels.
@@ -2462,7 +2633,9 @@ def compute_native_graph(  # noqa: C901 -- metadata-only selection and options p
         "plan_cache": compile_plan.cache_info()._asdict(),
         "frontend": getattr(plan, "_frontend", "declarative-json"),
         "input_materialization_bytes": sum(
-            v.nbytes for k, v in arrays.items() if not isinstance(inputs[k], np.ndarray)
+            v.nbytes
+            for k, v in arrays.items()
+            if isinstance(v, np.ndarray) and not isinstance(inputs[k], np.ndarray)
         ),
     }
     if getitem or reduction:

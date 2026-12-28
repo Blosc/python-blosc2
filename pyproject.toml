@@ -164,6 +164,16 @@ manylinux-aarch64-image = "manylinux_2_28"
 # starts at 3.15 and that Cython cannot emit yet.  So cp314t/cp315t keep
 # building as normal cp3XXt wheels with no extra configuration.
 wheel.py-api = "cp311"
+wheel.exclude = [
+    "blosc2/*.pyx",
+    "blosc2/b2nd_exec.pxi",
+    "blosc2/b2nd_exec_bridge.h",
+    "blosc2/b2nd_exec_stages_bridge.h",
+    "blosc2/matmul_kernels.c",
+    "blosc2/block_reductions.h",
+    "blosc2/pairwise_sum_bridge.h",
+    "blosc2/dsl_*_bridge.h",
+]
 
 [tool.scikit-build.sdist]
 exclude = ["bench*", ".github*"]
