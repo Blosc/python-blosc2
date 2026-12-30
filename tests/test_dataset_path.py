@@ -17,7 +17,7 @@ def container(tmp_path):
         x: int
 
     filename = tmp_path / "selectors.b2z"
-    with blosc2.TreeStore(filename, mode="w", threshold=0) as tree:
+    with blosc2.TreeStore(filename, mode="w", threshold=0, _c_api=False) as tree:
         tree["group/array"] = blosc2.arange(8)
         tree["group/table"] = blosc2.CTable(Row, [(1,), (2,)], create_summary_index=False)
     url = f"memory://{tmp_path.name}/selectors.b2z"

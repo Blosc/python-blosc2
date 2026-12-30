@@ -913,19 +913,20 @@ def storage_options_fingerprint(storage_options: dict | None) -> str:
 
 
 @cache
-def _basename_cache_mapper():
+def _basename_cache_mapper(suffix=""):
     """Keep a localized file's recognizable, dispatchable basename."""
     from fsspec.implementations.cache_mapper import AbstractCacheMapper
 
     class BasenameCacheMapper(AbstractCacheMapper):
         def __call__(self, path: str) -> str:
-            return cache_path_component(urllib.parse.unquote(pathlib.PurePosixPath(path).name))
+            name = cache_path_component(urllib.parse.unquote(pathlib.PurePosixPath(path).name))
+            return name if not suffix or name.endswith(suffix) else name + suffix
 
     return BasenameCacheMapper()
 
 
 def localize_fsspec_url(
-    urlpath: str, cache_storage: str | pathlib.Path, storage_options: dict | None = None
+    urlpath: str, cache_storage: str | pathlib.Path, storage_options: dict | None = None, *, suffix: str = ""
 ) -> str:
     """Materialize the container at *urlpath* under *cache_storage*, return its local path.
 
@@ -946,14 +947,18 @@ def localize_fsspec_url(
         # cached copy of an array that changed remotely -- the worst failure mode
         # this feature has, and worth one HEAD per open to avoid.
         opts = {
-            "cache_storage": fsspec_cache_path(urlpath, cache_storage, storage_options=storage_options),
+            "cache_storage": fsspec_cache_path(
+                urlpath, cache_storage, suffix=suffix, storage_options=storage_options
+            ),
             "check_files": True,
-            "cache_mapper": _basename_cache_mapper(),
+            "cache_mapper": _basename_cache_mapper(suffix),
         }
         with fsspec.filesystem("filecache", fs=fs, **opts).open(path, "rb") as f:
             return f.name
 
-    localdir = fsspec_cache_path(urlpath, cache_storage)
+    # Native stores identify directory containers by their .b2d suffix too.
+    suffix = ".b2d" if path.rstrip("/").endswith(".b2d") else ""
+    localdir = fsspec_cache_path(urlpath, cache_storage, suffix=suffix)
     manifest = pathlib.Path(localdir + ".json")
     # tokenize(info) is what fs.ukey() hashes, so this asks each backend what
     # identifies a file rather than guessing which fields it exposes -- size and
@@ -2545,7 +2550,7 @@ def ndarray_from_cframe(
 
 
 def from_cframe(
-    cframe: bytes | str, copy: bool = True, *, deserialize: str = "safe"
+    cframe: bytes | str, copy: bool = True, *, deserialize: str = "safe", **kwargs
 ) -> (
     blosc2.EmbedStore
     | blosc2.NDArray
@@ -2590,11 +2595,13 @@ def from_cframe(
     from blosc2.deserialization import DeserializeMode, normalize_deserialize
     from blosc2.exceptions import UnsafeDeserializationError
 
+    # The kwargs extra argument for this specific function was originally thought for the EmbedStore _c_api params and _serialize_version
+
     deserialize = normalize_deserialize(deserialize)
     schunk = schunk_from_cframe(cframe, copy=False, deserialize=deserialize)
     # Check the metalayer to determine the type
     if "b2embed" in schunk.meta:
-        return blosc2.estore_from_cframe(cframe, copy=copy, deserialize=deserialize)
+        return blosc2.estore_from_cframe(cframe, copy=copy, deserialize=deserialize, **kwargs)
     if "listarray" in schunk.meta:
         return blosc2.ListArray(_from_schunk=schunk_from_cframe(cframe, copy=copy, deserialize=deserialize))
     if "batcharray" in schunk.meta:

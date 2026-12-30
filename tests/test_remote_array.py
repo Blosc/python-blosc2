@@ -880,7 +880,8 @@ def test_save_returns_written_path(tmp_path):
     assert original.save(destination, overwrite=True) == str(destination)
 
 
-def test_dict_store_externalizes_disk_remote_array(tmp_path):
+@pytest.mark.parametrize("native", [False, True])
+def test_dict_store_externalizes_disk_remote_array(tmp_path, native):
     from blosc2.dict_store import DictStore
 
     url, data = _remote_array("dictstore-external.b2nd")
@@ -893,12 +894,12 @@ def test_dict_store_externalizes_disk_remote_array(tmp_path):
     assert DictStore._external_ext(array) == ".b2nd"
 
     store_path = tmp_path / "store.b2d"
-    with blosc2.DictStore(store_path, mode="w") as store:
+    with blosc2.DictStore(store_path, mode="w", _c_api=native) as store:
         store["/leaf"] = array
     # The local DISK carrier, not the remote URL, is what gets externalized.
-    assert (store_path / "leaf.b2nd").is_file()
+    assert (store_path / "-leaf.b2nd").is_file()
 
-    with blosc2.DictStore(store_path, mode="r", deserialize="full") as store:
+    with blosc2.DictStore(store_path, mode="r", deserialize="full", _c_api=native) as store:
         np.testing.assert_array_equal(store["/leaf"][:], data)
 
 

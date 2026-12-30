@@ -388,7 +388,16 @@ class StoreBrowser:
             options["max_cache_bytes"] = 64 << 20 if max_cache_bytes is None else max_cache_bytes
             if cache_dir is not None:
                 options["cache_dir"] = cache_dir
-        return blosc2.open(urlpath, mode="r", remote_service=remote_service, **options)
+        store = blosc2.open(urlpath, mode="r", remote_service=remote_service, **options)
+        if isinstance(store, blosc2.TreeStore):
+            # Local browsing includes inline CTables, whose storage still needs
+            # the Python TreeStore. Remote discovery has its own object dispatch.
+            from blosc2.tree_store import TreeStorePython
+
+            if not isinstance(store, TreeStorePython):
+                store.close()
+                store = blosc2.open(urlpath, mode="r", _c_api=False, **options)
+        return store
 
     def _release_remote_leaf(self):
         if self._remote_leaf is not None:

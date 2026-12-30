@@ -117,9 +117,9 @@ def test_treestore_and_cframe_preserve_sources(tmp_path):
     )
 
     path = tmp_path / "table-tree.b2z"
-    with blosc2.TreeStore(path, mode="w") as tree:
+    with blosc2.TreeStore(path, mode="w", _c_api=False) as tree:
         tree["table"] = table
-    with blosc2.TreeStore(path, mode="r", deserialize="full") as tree:
+    with blosc2.TreeStore(path, mode="r", deserialize="full", _c_api=False) as tree:
         reopened = tree["table"]
         assert isinstance(reopened._cols["remote"], blosc2.RemoteArray)
         np.testing.assert_array_equal(reopened.remote[:], values)

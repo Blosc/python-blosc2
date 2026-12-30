@@ -66,7 +66,7 @@ try:
     # ------------------------------------------------------------------
     # 2. Write a .b2d bundle mixing CTables and NDArrays
     # ------------------------------------------------------------------
-    with blosc2.TreeStore(b2d_path, mode="w") as ts:
+    with blosc2.TreeStore(b2d_path, mode="w", _c_api=False) as ts:
         # NDArrays sit alongside CTables — same assignment syntax
         ts["/raw/calibration"] = calibration
         ts["/raw/timestamps"] = timestamps
@@ -83,7 +83,7 @@ try:
     # 3. Read the .b2d bundle back
     # ------------------------------------------------------------------
     print("\nReading .b2d bundle:")
-    with blosc2.open(b2d_path, mode="r") as ts:
+    with blosc2.open(b2d_path, mode="r", _c_api=False) as ts:
         # CTable is returned transparently
         s = ts["/tables/sensors"]
         print(f"  /tables/sensors  : {type(s).__name__}, {len(s):,} rows")
@@ -102,7 +102,7 @@ try:
     # ------------------------------------------------------------------
     # 4. Pack the .b2d bundle into a single .b2z archive
     # ------------------------------------------------------------------
-    with blosc2.TreeStore(b2d_path, mode="r") as ts:
+    with blosc2.TreeStore(b2d_path, mode="r", _c_api=False) as ts:
         ts.to_b2z(filename=b2z_path)
 
     print(f"\nPacked to .b2z: {b2z_path}")
@@ -111,7 +111,7 @@ try:
     # 5. Read directly from the .b2z archive (offset-based, no extraction)
     # ------------------------------------------------------------------
     print("\nReading .b2z archive:")
-    with blosc2.open(b2z_path, mode="r") as ts:
+    with blosc2.open(b2z_path, mode="r", _c_api=False) as ts:
         s2 = ts["/tables/sensors"]
         print(f"  /tables/sensors : {type(s2).__name__}, {len(s2):,} rows")
 
@@ -122,7 +122,7 @@ try:
     # ------------------------------------------------------------------
     # 6. Append a new row to a CTable inside the bundle
     # ------------------------------------------------------------------
-    with blosc2.TreeStore(b2d_path, mode="a") as ts:
+    with blosc2.TreeStore(b2d_path, mode="a", _c_api=False) as ts:
         s3 = ts["/tables/sensors"]
         s3.append(Sensor(sensor_id=99, temperature=-10.0, day=1))
         print(f"\nAfter append: /tables/sensors has {len(s3):,} rows")
@@ -132,7 +132,7 @@ try:
     # ------------------------------------------------------------------
     # 7. Delete a CTable from the bundle
     # ------------------------------------------------------------------
-    with blosc2.TreeStore(b2d_path, mode="a") as ts:
+    with blosc2.TreeStore(b2d_path, mode="a", _c_api=False) as ts:
         del ts["/tables/events"]
         print(f"\nAfter deleting /tables/events, keys: {sorted(ts.keys())}")
 

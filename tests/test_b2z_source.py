@@ -15,6 +15,41 @@ from blosc2.core import parse_container_url
 fsspec = pytest.importorskip("fsspec")
 
 
+def test_embed_store_index_versions():
+    from blosc2.b2z_source import embed_store_entries
+
+    expected = {
+        "/local": {"offset": 4, "length": 8},
+        "/reference": {"urlbase": "https://example.invalid/", "path": "array"},
+    }
+    assert embed_store_entries({"current_offset": 12, "embed_map": expected}) == expected
+    assert (
+        embed_store_entries([12, {"/local": [4, 8], "/reference": ["https://example.invalid/", "array"]}])
+        == expected
+    )
+    assert embed_store_entries(None) == {}
+
+
+@pytest.mark.parametrize(
+    "index",
+    [
+        {},
+        [0, []],
+        [True, {}],
+        [3, {"/bad": [-1, 2]}],
+        [3, {"/bad": [2, 2]}],
+        [3, {"/bad": [0, 0]}],
+        [3, {"bad\0key": [0, 1]}],
+        [3, {"/bad": ["url", 1]}],
+    ],
+)
+def test_embed_store_index_rejects_malformed_entries(index):
+    from blosc2.b2z_source import embed_store_entries
+
+    with pytest.raises(ValueError, match="EmbedStore"):
+        embed_store_entries(index)
+
+
 def memory_archive(data=None, *, compression=zipfile.ZIP_STORED, zip64=False):
     if data is None:
         data = np.random.default_rng(42).integers(0, 256, (200, 1000), dtype="uint8")

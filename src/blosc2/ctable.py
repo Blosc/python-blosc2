@@ -6882,7 +6882,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
         )
         if can_physical_pack:
             self._flush_varlen_columns()
-            store = blosc2.TreeStore(storage._root, mode="r")
+            store = blosc2.TreeStore(storage._root, mode="r", _c_api=False)
             try:
                 return store.to_b2z(filename=urlpath, overwrite=overwrite)
             finally:
@@ -6947,7 +6947,7 @@ class CTable(_CTableIndexingMixin, Generic[RowT]):
             and (preserve_sources or not self._source_bound)
         )
         if can_physical_unpack:
-            store = blosc2.TreeStore(storage._root, mode="r")
+            store = blosc2.TreeStore(storage._root, mode="r", _c_api=False)
             try:
                 return store.to_b2d(urlpath, overwrite=overwrite)
             finally:

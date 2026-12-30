@@ -1266,7 +1266,7 @@ class FileTableStorage(TableStorage):
 
     def _open_store(self) -> blosc2.TreeStore:
         if self._store is None:
-            kwargs: dict[str, Any] = {"mode": self._mode}
+            kwargs: dict[str, Any] = {"mode": self._mode, "_c_api": False}
             if self._mode != "r":
                 # Force table internals to be stored as proper external leaves so
                 # reopened arrays stay live and mutable through the TreeStore.

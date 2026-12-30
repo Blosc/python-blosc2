@@ -596,6 +596,60 @@ class B2ZBatchSource:
         return chunk[:cbytes]
 
 
+def member_meta(archive, info):
+    """Read fixed metalayers through a bounded ZIP member window."""
+    from blosc2.proxy_source import _read_frame_header, _read_frame_metalayers
+
+    offset, length = archive.member_window(info)
+
+    def read_range(start, size):
+        if not 0 <= start <= length or size < 0:
+            raise ValueError("Invalid B2Z frame range")
+        return archive._read_archive(offset + start, min(size, length - start))
+
+    raw, header, _ = _read_frame_header(read_range)
+    if not len(raw) <= header[2] <= length:
+        raise ValueError("Frame exceeds B2Z member bounds")
+    return _read_frame_metalayers(raw, header)
+
+
+def embed_store_entries(metadata):
+    """Normalize V1/V2 EmbedStore indexes without opening their leaf frames."""
+    if metadata is None:
+        return {}
+    if isinstance(metadata, dict):
+        current = metadata.get("current_offset")
+        entries = metadata.get("embed_map")
+    elif isinstance(metadata, (list, tuple)) and len(metadata) == 2:
+        current, entries = metadata
+    else:
+        raise ValueError("Invalid EmbedStore index")
+    if type(current) is not int or current < 0 or not isinstance(entries, dict):
+        raise ValueError("Invalid EmbedStore index")
+    result = {}
+    for key, value in entries.items():
+        if not isinstance(key, str) or not key or "\0" in key:
+            raise ValueError("Invalid EmbedStore index key")
+        if isinstance(value, dict):
+            if "offset" in value and "length" in value:
+                first, second = value["offset"], value["length"]
+            else:
+                first, second = value.get("urlbase"), value.get("path")
+        elif isinstance(value, (list, tuple)) and len(value) == 2:
+            first, second = value
+        else:
+            raise ValueError("Invalid EmbedStore index entry")
+        if type(first) is int and type(second) is int:
+            if first < 0 or second <= 0 or first + second > current:
+                raise ValueError("Invalid EmbedStore index bounds")
+            result[key] = {"offset": first, "length": second}
+        elif isinstance(first, str) and isinstance(second, str):
+            result[key] = {"urlbase": first, "path": second}
+        else:
+            raise ValueError("Invalid EmbedStore index entry")
+    return result
+
+
 def member_vlmeta(archive, info):
     """Read a member's frame trailer without loading its embedded payload."""
     from blosc2.proxy_source import _parse_trailer_vlmeta

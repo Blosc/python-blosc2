@@ -65,6 +65,7 @@ add_custom_command(
   COMMAND Python::Interpreter -m cython
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx" --output-file blosc2_ext.c
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pyx"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/dsl_artifact_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_bridge.h"
           "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/b2nd_exec_stages_bridge.h"
@@ -78,6 +79,15 @@ add_custom_command(
   DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/utf8_ext.pyx"
   VERBATIM)
 
+add_custom_command(
+  OUTPUT stores_ext.c
+  COMMAND Python::Interpreter -m cython
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx" --output-file stores_ext.c
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pyx"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/stores_ext.pxd"
+          "${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2/blosc2_ext.pxd"
+  VERBATIM)
+
 # ...and add it to the target
 Python_add_library(blosc2_ext MODULE ${B2_SABI} WITH_SOABI blosc2_ext.c)
 target_include_directories(blosc2_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2)
@@ -89,10 +99,15 @@ Python_add_library(utf8_ext MODULE ${B2_SABI} WITH_SOABI utf8_ext.c)
 # explicitly since numpy/*.h otherwise targets an older API version by
 # default for source compatibility.
 target_compile_definitions(utf8_ext PRIVATE NPY_TARGET_VERSION=NPY_2_0_API_VERSION)
+Python_add_library(stores_ext MODULE ${B2_SABI} WITH_SOABI stores_ext.c)
 
 # We need to link against NumPy
 target_link_libraries(blosc2_ext PRIVATE Python::NumPy)
 target_link_libraries(utf8_ext PRIVATE Python::NumPy)
+target_link_libraries(stores_ext PRIVATE Python::NumPy)
+target_include_directories(stores_ext PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/blosc2
+    $<TARGET_PROPERTY:miniexpr_static,INTERFACE_INCLUDE_DIRECTORIES>
+)
 
 # Fetch and build miniexpr library
 include(FetchContent)
@@ -178,6 +193,7 @@ endif()
 
 target_compile_features(blosc2_ext PRIVATE c_std_11)
 target_compile_features(utf8_ext PRIVATE c_std_11)
+target_compile_features(stores_ext PRIVATE c_std_11)
 if(WIN32 AND CMAKE_C_COMPILER_ID STREQUAL "Clang")
     execute_process(
         COMMAND "${CMAKE_C_COMPILER}" -print-resource-dir
@@ -219,6 +235,8 @@ if(EMSCRIPTEN)
     # and headers inside the wasm32 wheel.
     set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
     set(SHARED_LIB OFF CACHE BOOL "Build a shared library version of the blosc library.")
+    set(BUILD_STATIC ON CACHE BOOL "Build a static version of the blosc library." FORCE)
+    set(BUILD_SHARED OFF CACHE BOOL "Build a shared library version of the blosc library." FORCE)
     set(BLOSC_INSTALL OFF)
 else()
     set(STATIC_LIB ON CACHE BOOL "Build a static version of the blosc library.")
@@ -269,7 +287,11 @@ if(BLOSC2_PC_VERSION VERSION_LESS BLOSC2_MIN_VERSION)
         "the selected source reports ${BLOSC2_PC_VERSION}.")
 endif()
 include_directories("${blosc2_SOURCE_DIR}/include")
+# Link C-Blosc2 statically into each extension: blosc2_ext resolves miniexpr
+# symbols through the static archive's link interface, and Pyodide loads
+# extension modules directly without a sibling libblosc2.so.
 target_link_libraries(blosc2_ext PRIVATE blosc2_static)
+target_link_libraries(stores_ext PRIVATE blosc2_static)
 
 # scikit-build-core's wheel writer follows symlinks, so each of the three
 # names C-Blosc2 installs for the shared library (the VERSION real file
@@ -306,10 +328,9 @@ if(NOT EMSCRIPTEN)
     ")
 endif()
 
-# TODO
-# CHECK THIS
-if(UNIX)
-  set_target_properties(blosc2_ext PROPERTIES
+if(UNIX AND NOT EMSCRIPTEN)
+  set_target_properties(blosc2_ext stores_ext PROPERTIES
+    BUILD_WITH_INSTALL_RPATH TRUE
     INSTALL_RPATH "$<IF:$<PLATFORM_ID:Darwin>,@loader_path/lib,\$ORIGIN/lib>"
   )
 endif()
@@ -326,7 +347,7 @@ endif()
 
 # Python extension -> site-packages/blosc2
 install(
-  TARGETS blosc2_ext utf8_ext
+  TARGETS blosc2_ext utf8_ext stores_ext
   LIBRARY DESTINATION ${SKBUILD_PLATLIB_DIR}/blosc2
 )
 

@@ -80,7 +80,8 @@ class Reading:
     value: float = 0.0
 
 
-with blosc2.TreeStore("example_tree.b2z", mode="a") as ts:
+# Inline CTable storage still uses the Python backend.
+with blosc2.TreeStore("example_tree.b2z", mode="a", _c_api=False) as ts:
     # Create a small CTable in memory and store it inline
     t = blosc2.CTable(Reading)
     for i in range(5):
@@ -93,7 +94,7 @@ with blosc2.TreeStore("example_tree.b2z", mode="a") as ts:
     # Object internals are hidden from normal traversal
     print("/readings/_meta in ts:", "/readings/_meta" in ts)  # False
 
-with blosc2.open("example_tree.b2z", mode="r") as ts:
+with blosc2.open("example_tree.b2z", mode="r", _c_api=False) as ts:
     # CTable is returned transparently; no special open call needed
     readings = ts["/readings"]
     print(f"CTable type: {type(readings).__name__}, rows: {len(readings)}")
@@ -101,13 +102,13 @@ with blosc2.open("example_tree.b2z", mode="r") as ts:
     print("value column    :", list(readings["value"][:]))
 
 # Append a row to an inline CTable via append mode
-with blosc2.TreeStore("example_tree.b2z", mode="a") as ts:
+with blosc2.TreeStore("example_tree.b2z", mode="a", _c_api=False) as ts:
     readings = ts["/readings"]
     readings.append(Reading(sensor_id=99, value=-1.0))
     readings.close()  # explicit close before outer store repacks
     print("After append, rows:", len(ts["/readings"]))
 
 # Delete the CTable object root (removes all internal leaves)
-with blosc2.TreeStore("example_tree.b2z", mode="a") as ts:
+with blosc2.TreeStore("example_tree.b2z", mode="a", _c_api=False) as ts:
     del ts["/readings"]
     print("After deleting /readings:", sorted(ts.keys()))

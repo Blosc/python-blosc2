@@ -612,7 +612,7 @@ def test_open_nonexistent_raises():
 def test_open_wrong_kind_raises(tmp_path):
     """A path with a _meta.b2f that is not a ctable raises ValueError."""
     path = str(tmp_path / "fake_table")
-    store = blosc2.TreeStore(path, mode="w", threshold=0)
+    store = blosc2.TreeStore(path, mode="w", threshold=0, _c_api=False)
     sc = blosc2.SChunk()
     sc.vlmeta["kind"] = "something_else"
     store["/_meta"] = sc

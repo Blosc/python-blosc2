@@ -65,6 +65,20 @@ Unknown array attributes are ``None``; open the array to retrieve them.
 Unsupported nodes stay discoverable and raise ``NotImplementedError`` when
 selected. Missing paths raise ``KeyError``.
 
+B2Z files written by either the Python or C-backed DictStore/TreeStore are
+supported. Discovery accepts both EmbedStore index versions. DictStore's flat
+``%HH`` member names are decoded to logical paths, while range reads retain the
+physical member names; TreeStore keeps hierarchical member paths. TreeStore
+group attributes are readable from both embedded and external metadata carriers.
+Native DictStore attributes are exposed on the root group. All attributes use
+safe deserialization.
+
+Remote array reads require unencrypted, ZIP_STORED external NDArray members.
+Embedded array payloads remain discoverable as ``unsupported``; reading their
+group metadata does not make those payloads remotely readable. Transport and
+range reads are handled by Python/fsspec, with native Blosc2 decoding, without
+requiring changes to the C store API.
+
 Group ``attrs`` mappings are read-only. ``source`` returns the credential-free
 container descriptor and full group path. ``traffic`` is one shared source
 counter across all views, including discovery; do not add counts from aliases.

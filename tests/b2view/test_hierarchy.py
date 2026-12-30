@@ -508,7 +508,7 @@ def test_b2z_empty_groups_and_ctable_boundaries(tmp_path, threshold):
     path = tmp_path / "objects.b2z"
     table = blosc2.CTable(Row)
     table.append(Row(3))
-    with blosc2.TreeStore(path, mode="w", threshold=threshold) as store:
+    with blosc2.TreeStore(path, mode="w", threshold=threshold, _c_api=False) as store:
         store["/table"] = table
         store.get_subtree("/empty").attrs["empty"] = True
         store["/ordinary/_meta"] = blosc2.SChunk(data=b"ordinary user data")

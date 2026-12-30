@@ -32,7 +32,7 @@ def make_ctable(n=5):
 
 
 def make_store(path):
-    with blosc2.TreeStore(str(path), mode="w") as store:
+    with blosc2.TreeStore(str(path), mode="w", _c_api=False) as store:
         store["/group/arr"] = np.arange(12).reshape(3, 4)
         store["/table"] = make_ctable(6)
 
@@ -219,7 +219,7 @@ class TaggedRow:
 def test_read_cell_decodes_expensive_column_on_demand(tmp_path):
     path = tmp_path / "tagged.b2z"
     rows = [(0, [0]), (1, [1, 10]), (2, [2, 20, 200]), (3, None)]
-    with blosc2.TreeStore(str(path), mode="w") as store:
+    with blosc2.TreeStore(str(path), mode="w", _c_api=False) as store:
         store["/t"] = blosc2.CTable(TaggedRow, new_data=rows)
 
     with StoreBrowser(str(path)) as browser:
@@ -235,7 +235,7 @@ def test_read_cell_decodes_expensive_column_on_demand(tmp_path):
 def test_read_cell_honors_filter_view_row_space(tmp_path):
     path = tmp_path / "tagged_filter.b2z"
     rows = [(0, [0]), (1, [1, 10]), (2, [2, 20]), (3, [3, 30])]
-    with blosc2.TreeStore(str(path), mode="w") as store:
+    with blosc2.TreeStore(str(path), mode="w", _c_api=False) as store:
         store["/t"] = blosc2.CTable(TaggedRow, new_data=rows)
 
     with StoreBrowser(str(path)) as browser:
@@ -426,7 +426,7 @@ def test_plot_series_2d_column_with_layout(tmp_path):
 
 def test_plot_series_ctable_column_honors_row_filter(tmp_path):
     path = tmp_path / "plotct.b2z"
-    with blosc2.TreeStore(str(path), mode="w") as store:
+    with blosc2.TreeStore(str(path), mode="w", _c_api=False) as store:
         store["/table"] = make_ctable(100)
 
     with StoreBrowser(str(path)) as browser:

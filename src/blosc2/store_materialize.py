@@ -24,7 +24,7 @@ def materialize_store(source, destination, *, overwrite=False):
 
     with tempfile.TemporaryDirectory(prefix="materialize-", dir=parent) as staging:
         working = os.path.join(staging, "tree.b2d")
-        with blosc2.TreeStore(working, mode="w", threshold=0) as target:
+        with blosc2.TreeStore(working, mode="w", threshold=0, _c_api=False) as target:
             if isinstance(source, blosc2.RemoteStore):
                 _copy_remote_group(source, target, "/", set(), 0, staging)
             else:
@@ -33,7 +33,7 @@ def materialize_store(source, destination, *, overwrite=False):
             staged = working
         else:
             staged = os.path.join(staging, "tree.b2z")
-            with blosc2.TreeStore(working, mode="r") as packed:
+            with blosc2.TreeStore(working, mode="r", _c_api=False) as packed:
                 packed.to_b2z(filename=staged)
         publish_materialized(staged, destination, overwrite, staging)
     return destination
@@ -112,15 +112,14 @@ def _copy_local_group(store, target, path, active, depth, staging):
     for child in store.get_children("/"):
         name = child.rsplit("/", 1)[-1]
         child_path = _join(path, name)
-        full = store._translate_key_to_full(child)
-        info = store._object_info(full)
-        if isinstance(info, dict) and info.get("kind") == "remote_store":
-            with store[child] as linked:
+        value = store[child]
+        if isinstance(value, blosc2.RemoteStore):
+            with value as linked:
                 _copy_remote_group(linked, target, child_path, active, depth + 1, staging)
-        elif isinstance(info, dict) and info.get("kind") == "ctable":
-            with contextlib.closing(store[child]) as table:
+        elif isinstance(value, blosc2.CTable):
+            with contextlib.closing(value) as table:
                 _copy_table(table, target, child_path)
-        elif isinstance(value := store[child], blosc2.TreeStore):
+        elif isinstance(value, blosc2.TreeStore):
             _copy_local_group(value, target, child_path, active, depth, staging)
         else:
             if isinstance(value, blosc2.RemoteArray):
