@@ -2,7 +2,7 @@
 
 This page collects small idioms that make a measurable difference in speed or memory (often both). Each one is backed by a small benchmark in [`bench/optim_tips/`](https://github.com/Blosc/python-blosc2/tree/main/bench/optim_tips), which you can run yourself — see the [bench/optim_tips README](https://github.com/Blosc/python-blosc2/tree/main/bench/optim_tips/README.md).
 
-Numbers below were measured on an Apple M4 Pro Mac Mini (macOS, Python 3.14); absolute values will differ on your machine, but the direction and rough magnitude of each effect should not.
+Unless otherwise noted, we measured these examples on an Apple M4 Pro Mac Mini (macOS, Python 3.14). Results depend on the machine and workload.
 
 ## Build large arrays with blosc2's own constructors
 
@@ -488,13 +488,13 @@ arr = blosc2.open(path, mmap_mode="r")
 
 Across 8,000 scattered slice reads, `mmap_mode="r"` was **~1.2x faster**. The higher peak on the mmap side is an accounting artifact, not extra memory: RSS charges the mapped pages the process touched, which are the same page-cache pages the plain-`open()` path reads through — just billed to the kernel there.
 
-A single warm-cache process, as benchmarked here, is actually the *worst* case for showing mmap off — the payoff multiplies with several readers on the same file, which is the next tip.
+The next tip shows how the speedup changes when several processes make these same scattered reads.
 
 *Benchmark for this tip: [`tip_06_mmap_read.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_06_mmap_read.py)*
 
 ## Many readers on one file? mmap in every one of them
 
-When several processes read the same blosc2 file concurrently, open it with `mmap_mode="r"` in *each* reader. Every regular-I/O access pays a syscall plus a copy from the OS page cache into private buffers, and that per-access overhead compounds under kernel contention — while mmap readers all go straight to a single, shared set of mapped pages. So the speedup *grows* with the number of readers, and physical memory stays at roughly one copy of the file no matter how many readers attach.
+When several processes read the same unchanged Blosc2 file, try `mmap_mode="r"` in each reader. They can all access the same file-backed pages directly, avoiding a system call and a private buffer copy for each block read.
 
 ```python
 # Avoid: each reader process pays syscalls + private buffer copies
@@ -506,11 +506,13 @@ arr = blosc2.open(path, mmap_mode="r")  # reader 1..N
 
 ![Concurrent readers: regular I/O vs mmap](optim_tips/tip_10_mmap_many_readers.png)
 
-With 8 concurrent readers doing random slice reads over a 269 MB array, mmap was **~1.1x faster** in wall time and used ~5% less total CPU; with one reader the two are level. Don't be alarmed if mmap readers *look* heavier in RSS — each process charges the shared mapped pages it touched, but they exist once physically; per-process private memory is identical in both modes. The full discussion, including the measurement table, is in the [Sharing containers across processes](sharing_across_processes.md) guide's colophon; see that guide too for the multi-reader/NFS/Windows caveats.
+All speedups in this section are relative to regular file I/O with the same number of concurrent readers.
 
-*That margin was much wider before C-Blosc2 3.3.1, which stopped reopening the frame file on every chunk access: the regular path caught up, mmap did not regress.*
+With eight readers fetching 300 random 1.6 MB slices each, mmap gave a **1.1× speedup** and used about 5% less total CPU time. Since C-Blosc2 3.3.1, regular I/O reuses a file handle across chunk reads, which narrows the gap on this workload.
 
-*Benchmark for this tip: [`tip_10_mmap_many_readers.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py)*
+Small, frequent reads can benefit more. With eight processes each reading 8,000 scattered 2 KB slices, the read loop ran **2.33× faster on an Apple M2** and **3.87× faster on an M4 Pro**. See {ref}`the comparison across reader counts <mmap-scattered-readers>` for the chart, timing methods and memory accounting.
+
+*Benchmarks for this tip: [large slices](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py) and [small, scattered reads](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10b_mmap_scattered.py).*
 
 ## Reading cold data from disk? Turn on read-ahead
 
@@ -558,7 +560,7 @@ t = blosc2.open("data.b2z", mmap_mode="r")
 
 ![Reading a .b2z in place vs extracting it first](optim_tips/tip_09_b2z_read_in_place.png)
 
-On a 10M-row table, opening in place and summing a column was **~3.4x faster** than extract-then-open — both sides `mmap_mode="r"`, so the only difference is the unpacking — at identical peak memory, and it leaves no unpacked copy behind. (This is one-shot filesystem work, measured with a single call, so the ratio varies with the filesystem and cache state.) The multi-reader advantages are the same as in the [memory-map tip above](#memory-map-read-only-opens), only with a single mapping serving the whole dataset.
+On a 10M-row table, opening in place and summing a column was **~3.4x faster** than extract-then-open — both sides `mmap_mode="r"`, so the only difference is the unpacking — at identical peak memory, and it leaves no unpacked copy behind. (This is one-shot filesystem work, measured with a single call, so the ratio varies with the filesystem and cache state.) The multi-reader advantages are the same as in the {ref}`memory-map tip above <memory-map-read-only-opens>`, only with a single mapping serving the whole dataset.
 
 One asymmetry to keep in mind: `.b2z` is optimized for reading, while a *writable* `.b2z` is staged in a temporary directory and rezipped on close — for write-heavy workloads, build the table as `.b2d` and pack it with {meth}`to_b2z() <blosc2.CTable.to_b2z>` when it's ready to publish.
 

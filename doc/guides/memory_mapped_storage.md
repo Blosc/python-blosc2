@@ -90,9 +90,8 @@ process has accessed. Regular file I/O reads those same cached pages
 into a process buffer, but the cached pages are not counted in the
 reader’s RSS.
 
-This is a modest case for mmap, as we are comparing single readers.
-Mmap has a larger advantage when working with multiple concurrent
-readers.
+This test uses one reader. See [Concurrency with mmap](#concurrency-with-mmap)
+for the same access pattern with up to eight readers.
 
 The {ref}`Optimization Tips <memory-map-read-only-opens>` guide
 explains the result, and [`tip_06_mmap_read.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_06_mmap_read.py)
@@ -147,31 +146,37 @@ Passing `locking=True` with `mmap_mode` raises `ValueError`, while the
 global variable `BLOSC_LOCKING` is ignored for mapped containers.
 ```
 
-For concurrent read-only access, `mmap_mode="r"` is recommended.
-Regular-I/O access leads to each process copying the OS page cache data
-for each block read individually, whereas mmap allows each process to
-map onto the page cache data and effectively share the corresponding
-blocks:
+For concurrent reads of an unchanged file, try `mmap_mode="r"`. Regular
+I/O copies each compressed block from the OS page cache into a private
+buffer. With mmap, all readers can access the same cached pages directly.
 
 ![mmap_concurrency.png](mmap_concurrency.png)
 
-The chart below quantifies this effect. It compares reads with regular
-I/O and mmap across 1-8 concurrent readers on the same Apple M4 Pro
-machine, an unchanged 269 MB NDarray, and a warm OS cache. The
-difference gets larger as more readers are added:
+The size and frequency of requests affect how much time mmap saves.
+All speedups in this section are relative to regular file I/O with the
+same number of concurrent readers.
+In the [large-slice benchmark](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py),
+each process reads 300 random 1.6 MB slices from the same 269 MB array
+on an Apple M4 Pro with a warm OS cache. The timings include process startup.
 
-![tip_10_mmap_many_readers.png](optim_tips/tip_10_mmap_many_readers.png)
+![Eight readers took 0.35 s with regular I/O and 0.33 s with mmap.](optim_tips/tip_10_mmap_many_readers.png)
 
-With 8 concurrent readers, mmap yields ~1.1x faster wall time and 5%
-less total CPU. The improvement accounts for regular file I/O requiring
-a syscall and buffer copy for every block read. Although the speed
-improvement is modest, we recommend using `mmap_mode="r"` for concurrent
-read-only access. And although the benchmark above did not measure the
-memory difference, mmap readers share one set of file-backed pages and
-avoid the temporary private buffer copies made by regular I/O.
+At eight readers, mmap gave a **1.1× speedup** and used about 5% less total CPU
+time. Larger slices spread the cost of each request over more data.
 
-See {ref}`Sharing Containers Across Processes <colophon-how-much-does-mmap-help-many-readers>`
-for more details, and run [`tip_10_mmap_many_readers.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py) to reproduce.
+The [scattered-read benchmark](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10b_mmap_scattered.py)
+uses the small slices from the single-reader example above. Each process
+reads 8,000 scattered 2 KB slices from one shared array. We timed just the
+read loop with a warm cache and took the median speedup over 12 paired trials.
+
+![The mmap speedup grew from about 1.4× with one reader to 2.33× on the M2 and 3.87× on the M4 Pro with eight readers.](optim_tips/tip_10b_mmap_scattered.png)
+
+With eight readers, mmap sped up these small reads by **2.33× on the M2**
+and **3.87× on the M4 Pro**. Avoiding system calls and buffer copies matters
+more for frequent small requests, especially when readers contend for the
+same file. See
+{ref}`Small, scattered reads <mmap-scattered-readers>` for a comparison
+using the same array and timing method for both slice sizes.
 
 ```{note}
 When comparing reader memory, we typically compare RSS (RAM occupied by

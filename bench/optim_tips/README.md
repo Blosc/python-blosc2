@@ -20,6 +20,23 @@ so timings and peak-memory readings aren't skewed by whichever variant happens t
 run first in the same process. Re-running a script regenerates its PNG in place;
 commit the updated PNG alongside any script change so the guide stays in sync.
 
+Tip 10b times the scattered reads from tip 6 with 1, 4 and 8 processes.
+Run `python tip_10b_mmap_scattered.py` for local timings. Add `--separate-files`
+to give each process an identical copy of the file. Use `--compare-sizes` to
+time both access patterns on tip 10's random array with eight readers.
+The workers open the files, start together and repeat the same reads in
+both modes. Each trial divides regular I/O wall time by mmap wall time.
+The script reports the median speedup over 12 paired trials.
+
+To regenerate the two-machine chart, run the first two commands on the
+respective machines, then collect both JSON files on one machine for plotting.
+
+```sh
+python tip_10b_mmap_scattered.py --label "Apple M2" --output /tmp/m2.json
+python tip_10b_mmap_scattered.py --label "Apple M4 Pro" --output /tmp/m4pro.json
+python tip_10b_mmap_scattered.py --plot /tmp/m2.json /tmp/m4pro.json
+```
+
 Tip 11 is a qualification experiment rather than a two-arm recommendation. It
 compares a public `@menudet` integer hash, two explicitly internal
 legacy controls, a serial Menudet materialization control, and NumPy PCG64 staging

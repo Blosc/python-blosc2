@@ -161,16 +161,57 @@ Not supported in either mechanism: network filesystems (NFS). Locking additional
 (colophon-how-much-does-mmap-help-many-readers)=
 ## Colophon: how much does mmap help many readers?
 
-The advice above to open shared files with `mmap_mode="r"` is easy to quantify. The chart below shows waves of concurrent reader processes, each performing 300 random ~1.6 MB slice reads over the same 269 MB on-disk `NDArray` (poorly compressible data, warm OS cache — Apple M4 Pro; run [`tip_10_mmap_many_readers.py`](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py) to reproduce):
+For an unchanged file, try `blosc2.open(path, mmap_mode="r")` in each reader.
+The benefit depends on how much work each read does and how many processes share the file.
+All speedups in this section are relative to regular file I/O with the
+same number of concurrent readers.
 
-![Grouped bars, wall time for 1, 4 and 8 concurrent readers: regular I/O grows from 0.28 s to 0.35 s, mmap_mode="r" from 0.27 s to 0.32 s.](optim_tips/tip_10_mmap_many_readers.png)
+### Large slices
+
+On an Apple M4 Pro, each process read 300 random 1.6 MB slices from the same
+269 MB `NDArray` with a warm OS cache. This [benchmark](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10_mmap_many_readers.py)
+times each group of processes through exit, including Python startup and opening the file.
+
+![At eight readers, regular I/O took 0.35 s and mmap took 0.33 s.](optim_tips/tip_10_mmap_many_readers.png)
 
 | Readers | regular I/O (wall) | `mmap_mode="r"` (wall) | speedup |
 |---|---|---|---|
-| 1 | 0.28 s | 0.27 s | 1.0x |
-| 4 | 0.32 s | 0.31 s | 1.0x |
-| 8 | 0.35 s | 0.32 s | 1.1x |
+| 1 | 0.28 s | 0.27 s | 1.0× |
+| 4 | 0.32 s | 0.31 s | 1.0× |
+| 8 | 0.35 s | 0.33 s | 1.1× |
 
-Two things stand out. First, the wall-time gap is now small, and it closed from the *regular-I/O* side: earlier releases opened and closed the file on every chunk access in every reader, and that per-access cost compounded under kernel contention, so mmap led by several times at 8 readers. Since C-Blosc2 3.3.1 a frame keeps one read handle open and reads through it positionally, which removes most of it — set `BLOSC_MAX_CACHED_READERS=0` to disable the handle cache and watch the old gap reappear (1.1x, 1.3x, 1.6x at 1, 4 and 8 readers). mmap still avoids the remaining per-block read syscall and the copy out of the page cache, worth ~5% of total CPU here, and it is still the right default for shared read-only files. Second, the memory side is just as favorable, though harder to see: all mmap readers are served by a *single* set of clean, file-backed pages — physical memory stays at roughly one copy of the file no matter how many readers attach, the transient private buffer copies of the I/O path disappear, and under memory pressure the OS can simply drop and re-fault mapped pages instead of swapping.
+At eight readers, mmap saved about 5% of total CPU time. Since C-Blosc2 3.3.1,
+regular I/O reuses a file handle across chunk reads. Disabling that cache with
+`BLOSC_MAX_CACHED_READERS=0` increased the speedups to 1.1×, 1.3× and 1.6×
+at one, four and eight readers respectively.
 
-One measurement caveat when you check this yourself: mmap readers *look* heavier in `RSS` (each process charges the shared mapped pages it has touched), while regular-I/O readers look slim only because the page cache that serves them is invisible to per-process accounting. Per-process *private* memory (USS) is what to compare — it is essentially identical in both modes.
+(mmap-scattered-readers)=
+### Small, scattered reads
+
+In the [scattered-read benchmark](https://github.com/Blosc/python-blosc2/blob/main/bench/optim_tips/tip_10b_mmap_scattered.py),
+each process reads and sums 8,000 random `5 × 50` slices of a shared
+`float64` array (2 KB per result). The workers open the file, then start
+the timed read loop together. Each bar shows the median speedup over 12
+paired trials with a warm OS cache (Python-Blosc2 4.18.0, C-Blosc2 3.10.1).
+
+![For one, four and eight readers, mmap speedups were 1.42×, 1.65× and 2.33× on the M2 and 1.40×, 1.62× and 3.87× on the M4 Pro.](optim_tips/tip_10b_mmap_scattered.png)
+
+At eight readers, mmap sped up the read loop by **2.33× on the M2** and
+**3.87× on the M4 Pro**, cutting total CPU time by 57% and 73% respectively.
+For short reads, system calls and buffer copies can account for much of
+the work. With mmap, Blosc2 reads compressed bytes directly from shared pages.
+
+In a separate test on the M4 Pro, giving each of eight readers its own
+file copy (`--separate-files`) cut regular I/O time from 364 ms to 181 ms.
+With mmap both runs took about 96 ms. This suggests that contention on
+the shared file contributed to the speedup.
+
+The two charts use different arrays and timing methods. On the same 269 MB
+array as the first chart, timing only the read loop with eight M4 Pro readers
+gave **1.73×** for the small requests and **1.17×** for the large ones.
+Use `--compare-sizes` to run this comparison.
+
+**Measuring memory.** Each reader's resident set size (RSS) includes the
+mapped pages it has touched, even when other readers share those pages.
+Regular I/O leaves the page cache out of RSS. Compare private memory (USS)
+instead. It was nearly identical for both modes in the large-slice test.
