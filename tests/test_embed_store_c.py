@@ -23,6 +23,8 @@ def store(request, tmp_path):
 
 def test_mapping_and_native_version(store):
     assert store.version() == 2
+    assert "b2embed" in store.storage.meta
+    assert "absent" not in store.storage.meta
     assert store.storage.meta["b2embed"] == {"version": 2}
     store["plain"] = np.arange(3)
     store["/á/data"] = blosc2.ones(2)

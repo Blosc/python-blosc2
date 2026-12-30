@@ -292,8 +292,7 @@ cdef class EmbedStoreMeta:
         if b"\0" in name:
             raise ValueError("Metalayer names cannot contain NUL")
         self.owner._require_initialized()
-        cdef int rc = blosc2_meta_exists(self.owner.estore.schunk, name)
-        return <bint> rc >= 0
+        return blosc2_meta_exists(self.owner.estore.schunk, name) >= 0
 
     def get(self, key):
         cdef bytes name = key.encode("utf-8") if isinstance(key, str) else key
