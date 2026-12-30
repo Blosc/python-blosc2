@@ -3050,7 +3050,9 @@ def positive(
     ----------
     `np.positive <https://numpy.org/doc/stable/reference/generated/numpy.positive.html#numpy.positive>`_
     """
-    return blosc2.LazyExpr(new_op=(0, "+", x1))
+    if np.isscalar(x1):
+        x1 = np.asarray(x1)
+    return blosc2.LazyExpr(new_op=(x1, "positive", None))
 
 
 def negative(

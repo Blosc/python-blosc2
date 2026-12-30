@@ -562,6 +562,11 @@ cdef bint _record_half_nan_first = np.argsort(
     np.array([(1,), (np.nan,)], dtype=[("key", "f2")]), kind="stable"
 )[0] == 1
 
+# NumPy 2.6 compares subarray elements by value. Older versions compare raw bytes.
+cdef bint _record_subarray_by_value = np.argsort(
+    np.array([([1],), ([-1],)], dtype=[("key", "i1", (1,))]), kind="stable"
+)[0] == 1
+
 
 cdef b2nd_exec_dtype_t _order_type(dtype) except *:
     if dtype.kind in "Mm":
@@ -1012,7 +1017,10 @@ def _order_fields(dtype, offset):
     if dtype.names:
         return [key for name in dtype.names
                 for key in _order_fields(dtype.fields[name][0], offset + dtype.fields[name][1])]
-    # NumPy compares subarray fields as one opaque byte string.
+    if _record_subarray_by_value and dtype.subdtype and dtype.itemsize:
+        base = dtype.base
+        return [key for byte in range(0, dtype.itemsize, base.itemsize)
+                for key in _order_fields(base, offset + byte)]
     return [(np.dtype(f"S{dtype.itemsize}") if dtype.kind == "V" else dtype, offset)]
 
 

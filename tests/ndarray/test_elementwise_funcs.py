@@ -347,6 +347,15 @@ def test_unary_funcs(np_func, blosc_func, dtype, shape, chunkshape):
     _test_unary_func_impl(np_func, blosc_func, dtype, shape, chunkshape)
 
 
+@pytest.mark.skipif("?->?" not in np.positive.types, reason="NumPy lacks boolean unary plus")
+def test_boolean_positive_preserves_dtype():
+    values = np.array([True, False, True])
+    x = blosc2.asarray(values, chunks=(2,))
+    for expr in (+x, np.positive(x), blosc2.lazyexpr("+x", {"x": x})):
+        np.testing.assert_array_equal(expr.compute()[:], np.positive(values), strict=True)
+    assert blosc2.positive(np.bool_(True)).dtype == np.dtype(bool)
+
+
 @pytest.mark.parametrize("dtype", [np.int8, np.int32])
 def test_rounding_preserves_numpy_version_dtype(dtype):
     values = np.arange(6, dtype=dtype)

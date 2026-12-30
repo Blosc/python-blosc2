@@ -1909,12 +1909,7 @@ def test_ctable_utf8_index_stale_on_change():
 
 
 def test_utf8_rejects_a_lone_nul_null_value():
-    """NumPy will not match a lone NUL against StringDType, so nulls would vanish."""
-    import numpy as np
-
-    probe = np.array(["\x00"], dtype=np.dtypes.StringDType())
-    assert not (probe == "\x00")[0], "numpy started matching lone NUL; the guard can go"
-
+    """Keep persisted sentinels readable on NumPy versions that miss a lone NUL."""
     with pytest.raises(ValueError, match="NUL"):
         blosc2.utf8(null_value="\x00")
     # A NUL that is not the whole string is fine — numpy matches those.

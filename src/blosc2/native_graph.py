@@ -4164,7 +4164,9 @@ class GraphAdapter:
                 return self.add(
                     "constant", **scalar_descriptor(-value if isinstance(node.op, ast.USub) else value)
                 )
-            op = {ast.USub: "neg", ast.UAdd: "pos", ast.Invert: "invert", ast.Not: "not"}[type(node.op)]
+            if isinstance(node.op, ast.UAdd):
+                return self.visit(node.operand)
+            op = {ast.USub: "neg", ast.Invert: "invert", ast.Not: "not"}[type(node.op)]
             return self.add(op, args=[self.visit(node.operand)])
         if isinstance(node, ast.BinOp):
             op = {
@@ -4263,14 +4265,14 @@ class GraphAdapter:
                 args.extend(self.add("constant", **scalar_descriptor(np.intp(v))) for v in arms)
                 return self.add("select", args=args)
             args = [self.visit(arg) for arg in node.args]
-            if name == "copy":
+            if name in ("copy", "positive"):
                 if len(args) != 1:
-                    raise ValueError("Native copy requires exactly one value")
+                    raise ValueError(f"Native {name} requires exactly one value")
                 return args[0]
             if name == "where":
                 return self.add("select", args=args)
-            if name in ("positive", "negative"):
-                return self.add("pos" if name == "positive" else "neg", args=args)
+            if name == "negative":
+                return self.add("neg", args=args)
             if name == "clip" and len(args) == 3:
                 lower = self.add("function", name="maximum", args=args[:2])
                 return self.add("function", name="minimum", args=[lower, args[2]])
