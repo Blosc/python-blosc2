@@ -1218,7 +1218,7 @@ async def test_enter_decodes_skipped_cell(tmp_path):
 
     path = str(tmp_path / "tagged.b2z")
     rows = [(i, list(range(i + 1))) for i in range(6)]
-    with blosc2.TreeStore(path, mode="w") as store:
+    with blosc2.TreeStore(path, mode="w", _c_api=False) as store:
         store["/t"] = blosc2.CTable(TaggedRow, new_data=rows)
 
     app = B2ViewApp(path, start_path="/t", start_panel="data")
