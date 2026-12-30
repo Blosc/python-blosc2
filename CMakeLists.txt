@@ -17,7 +17,7 @@ project(python-blosc2)
 # Update to the latest minimum C-Blosc2 version, and to the actual bundled one
 set(BLOSC2_MIN_VERSION 4.0.0)
 # Paired native execution revision; C/Cython consumers rebuild together.
-set(BLOSC2_BUNDLED_VERSION 62cfe0c8bab60805c468d78282d226a8a63daf69)
+set(BLOSC2_BUNDLED_VERSION d77c95e89b167b7d09a0c916d6d9226752ed501c)
 
 if(WIN32 AND NOT CMAKE_C_COMPILER_ID STREQUAL "Clang")
     message(FATAL_ERROR "Windows builds require clang-cl. Set CC/CXX to clang-cl or configure CMake with -T ClangCL.")
@@ -131,7 +131,7 @@ if(EMSCRIPTEN)
 else()
   set(MINIEXPR_INSTALL_CORE ON)
 endif()
-set(B2_MINIEXPR_REVISION 6c76356059cf8054b0a403f98ee7b4b31987b514)
+set(B2_MINIEXPR_REVISION bc8c04eb29403d02b2bb285e44331c717c535954)
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(MINIEXPR_BUILD_SHARED OFF CACHE BOOL "Build miniexpr shared library" FORCE)
