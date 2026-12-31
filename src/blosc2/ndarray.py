@@ -5199,7 +5199,9 @@ class NDArray(blosc2_ext.NDArray, Operand):
             )  # handles negative indices -> positive internally
             # check scalar booleans, which add 1 dim to beginning but which cause problems for ndindex.as_subindex
             if (
-                key.shape == () and hasattr(key, "dtype") and np.issubdtype(key.dtype, np.bool_)
+                getattr(key, "shape", None) == ()
+                and hasattr(key, "dtype")
+                and np.issubdtype(key.dtype, np.bool_)
             ):  # check ORIGINAL key after decompression
                 if key:
                     _slice = ndindex.ndindex(()).expand(self.shape)  # just get whole array

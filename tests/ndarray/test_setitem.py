@@ -211,6 +211,10 @@ def setitem_values(sel):
         ((4, 6), (2, 3), (slice(None, None, -1), slice(0, 6, 2))),
         ((4, 6), (2, 3), (1, slice(5, 0, -2))),
         ((4, 6), (2, 3), np.array([0, 3])),
+        ((4, 6), (2, 3), [0, 3]),
+        ((4, 6), (2, 3), ([0, 3], slice(1, 5))),
+        ((4, 6), (2, 3), (np.array([0, 3]), slice(1, 5))),
+        ((4, 6), (2, 3), (1, [1, 4])),
         ((4, 6), (2, 3), np.array([True, False, True, True])),
         ((6, 8, 10), (3, 4, 5), (slice(1, 5), 2, slice(0, 10))),
         ((40, 50), (10, 10), (slice(None), slice(None))),  # chunk-wise fill and copy
