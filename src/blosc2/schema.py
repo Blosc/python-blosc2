@@ -791,14 +791,10 @@ class UTF8Spec(_NullableSpecMixin, SchemaSpec):
         if null_value is not None and not isinstance(null_value, str):
             raise TypeError(f"utf8 null_value must be str, got {type(null_value).__name__!r}")
         if null_value == "\x00":
-            # NumPy 2.4 compares a lone NUL against StringDType as no-match:
-            # np.array(["\x00"], dtype=StringDType()) == "\x00" is False, while
-            # "\x00x" and "a\x00b" both compare correctly.  Every null mask here
-            # is such a comparison, so this sentinel would silently stop marking
-            # anything as null.  Reject it rather than mis-handle it.
+            # Persisted schemas must also work on NumPy versions before 2.6.
             raise ValueError(
-                "utf8 null_value cannot be a single NUL character: NumPy does not "
-                "match it against StringDType arrays, so nulls would go undetected. "
+                "utf8 null_value cannot be a single NUL character: older NumPy versions "
+                "can miss it in StringDType arrays, leaving nulls undetected. "
                 "Use a longer sentinel (the default is '__BLOSC2_NULL__')."
             )
         self._init_nulls(nullable=nullable, null_value=null_value, null_storage=null_storage)
